@@ -206,3 +206,43 @@ test('public photos stop serving when a vehicle leaves available and return when
   assert.equal(back.status, 200);
   for (const route of routes) assert.equal((await get(route)).statusCode, 200, route);
 });
+test('staff photo route serves a vehicle in any status to its own tenant only (#213)', async () => {
+  const {handler, raw, call, add} = await setup();
+  const vehicle = await add({});
+  const other = await add({stockNumber: 'OTHER', vin: '1HGCM82633A004354'});
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2GQAAAAASUVORK5CYII=';
+  const uploadId = randomUUID();
+  assert.equal((await call(`/vehicles/${vehicle.id}/photos`, 'POST', {uploadId, version: 1, part: 0, bytes: png})).status, 202);
+  const uploaded = await call(`/vehicles/${vehicle.id}/photos`, 'POST', {uploadId, version: 1, parts: 1, type: 'image/png', name: 'front.png', thumb: png, display: png});
+  assert.equal(uploaded.status, 201);
+  const upload = uploaded.data.photos.find((photo: any) => photo.source === 'upload');
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
+  const prepped = await call(`/vehicles/${vehicle.id}`, 'PUT', {version: uploaded.data.version, photoPrep: {derivatives: [{index: 0, display: jpeg, thumb: jpeg, hero: jpeg, feed: jpeg}]}});
+  assert.equal(prepped.status, 200);
+  const derived = prepped.data.photos.find((photo: any) => photo.derivedFrom);
+  const staff = (file: string, tenant = 'A', vehicleId = vehicle.id) => raw(`/vehicles/${vehicleId}/photo-files/${file}`, 'GET', {}, tenant);
+  const files = [upload.id, `${upload.id}-thumb`, derived.id, `${derived.id}-thumb`, `${derived.id}-hero`, `${derived.id}-feed`];
+  // Available: staff reads work alongside the public route.
+  for (const file of files) {
+    const result = await staff(file);
+    assert.equal(result.statusCode, 200, file);
+    assert.equal(result.headers['cache-control'], 'no-store');
+  }
+  assert.equal((await staff(upload.id)).body, png);
+  let version = prepped.data.version as number;
+  for (const status of ['sold', 'reserved', 'in recon'] as const) {
+    const updated = await call(`/vehicles/${vehicle.id}`, 'PUT', {...input, status, version});
+    assert.equal(updated.status, 200, status);
+    version = updated.data.version;
+    // The public route stays gated while staff reads keep working.
+    assert.equal((await handler({path: `/public/A/photos/${upload.id}`, method: 'GET'})).statusCode, 404, status);
+    for (const file of files) assert.equal((await staff(file)).statusCode, 200, `${status} ${file}`);
+    // Another tenant, the wrong vehicle, and a missing photo all 404; no
+    // claims at all is a 401; non-GET is a 405.
+    assert.equal((await staff(upload.id, 'B')).statusCode, 404, status);
+    assert.equal((await staff(upload.id, 'A', other.id)).statusCode, 404, status);
+    assert.equal((await staff(`${vehicle.id}_${randomUUID()}`)).statusCode, 404, status);
+    assert.equal((await handler({path: `/vehicles/${vehicle.id}/photo-files/${upload.id}`, method: 'GET'})).statusCode, 401, status);
+    assert.equal((await raw(`/vehicles/${vehicle.id}/photo-files/${upload.id}`, 'POST', {})).statusCode, 405, status);
+  }
+});

@@ -2,6 +2,7 @@ import { effectiveVehiclePhotos, PHOTO_PREP_SKILL, type VehicleView } from '@fre
 import { approvalFields, prepareBackgroundMedia, preparePhotoInputs, reviewHtml, scopeHtml, type PhotoPrepScope, type PrepReview } from './assistant-photo-prep';
 import { escapeHtml as e } from './format';
 import { renderMarkdown } from './markdown';
+import { hydrateStaffPhotos } from './vehicle-photos';
 
 export interface AssistantContext {surface: 'vehicle' | 'contact' | 'lead' | 'deal' | 'vehicles' | 'leads' | 'contacts'; id?: string}
 export function assistantContextFromHash(hash: string): AssistantContext | null {
@@ -128,6 +129,7 @@ function paint(focus = false, preserveScroll = false): void {
     : '';
   panel.innerHTML = trayHtml(state, turns, pool, busy, draft, skills, prep);
   bindPhotoPrep(panel);
+  hydrateStaffPhotos(panel);
   if (skillsError) { const note = document.createElement('p'); note.className = 'assistant-error'; note.textContent = skillsError; panel.querySelector('.assistant-body')?.prepend(note); }
   document.body.classList.toggle('assistant-dock-open', open);
   panel.inert = !open;

@@ -1,4 +1,4 @@
-import { clearVehiclePhotoParts, preparePhotoApproval, projectedPhotoUrls, publicBaseUrl, readVehiclePhotoUpload, removeVehiclePhotos, requireVehiclePhotoStore, selectVehiclePhotos, stageVehiclePhotoPart, VEHICLE_PHOTO_BODY_LIMIT, vehiclePhotoBase, vehiclePhotoPartKeys } from './vehicle-photos.js';
+import { clearVehiclePhotoParts, preparePhotoApproval, projectedPhotoUrls, publicBaseUrl, readVehiclePhotoUpload, removeVehiclePhotos, requireVehiclePhotoStore, selectVehiclePhotos, serveVehiclePhoto, stageVehiclePhotoPart, VEHICLE_PHOTO_BODY_LIMIT, vehiclePhotoBase, vehiclePhotoPartKeys } from './vehicle-photos.js';
 import { createDealerSiteHandler, websiteSettings } from './dealer-site.js';
 import { createPublicInventoryHandler } from './public-inventory.js';
 import { searchRecords } from './repository.js';
@@ -287,6 +287,16 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
           }
           await clearVehiclePhotoParts(store, keys);
           return response(201, {data: view(vehicle, date, photoBase)});
+        }
+        // Staff photo reads (#213): authenticated and tenant-scoped, so a
+        // vehicle's uploaded photos stay visible to its own dealership's
+        // staff in any status, while the public route keeps its
+        // available-only gate. Read-only; requireWrite does not apply.
+        const staffPhotoRoute = /^\/vehicles\/([^/]+)\/photo-files\/([\w-]{1,128})$/.exec(path);
+        if (staffPhotoRoute) {
+          if (method !== 'GET') throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
+          return serveVehiclePhoto(repository, staffPhotoRoute[2], documents?.forTenant(principal.tenantId),
+            {staff: true, vehicleId: requireId(staffPhotoRoute[1])});
         }
         if (path !== '/vehicles' && !/^\/vehicles\/[^/]+$/.test(path)) throw new ApiError(404, 'NOT_FOUND', 'Endpoint not found.');
         const id = path === '/vehicles' ? undefined : requireId(path.split('/')[2]);

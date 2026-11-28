@@ -52,6 +52,14 @@ export function vehiclePhotoUrl(photo: VehiclePhoto, tenantId: string, base = ''
   const suffix = size === 'thumb' || (size !== 'display' && photo.derivedFrom) ? `-${size}` : '';
   return `${base}/public/${encodeURIComponent(tenantId)}/photos/${encodeURIComponent(photo.id + suffix)}`;
 }
+/** Authenticated staff variant of vehiclePhotoUrl (#213): the API serves
+ * uploaded photos to the owning tenant's staff for vehicles in any status,
+ * while the public route above stays gated on public visibility. */
+export function staffVehiclePhotoUrl(photo: VehiclePhoto, vehicleId: string, base = '', size: VehiclePhotoSize = 'display'): string {
+  if (photo.source === 'url') return photo.url;
+  const suffix = size === 'thumb' || (size !== 'display' && photo.derivedFrom) ? `-${size}` : '';
+  return `${base}/vehicles/${encodeURIComponent(vehicleId)}/photo-files/${encodeURIComponent(photo.id + suffix)}`;
+}
 export interface VehicleInput {
   photos?: VehiclePhoto[];
   photoUrls?: string[];

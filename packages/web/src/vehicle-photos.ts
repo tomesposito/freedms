@@ -1,12 +1,62 @@
-import { effectiveVehiclePhotos, MAX_VEHICLE_PHOTO_BYTES, MAX_VEHICLE_PHOTOS, VEHICLE_PHOTO_PART_BYTES, vehiclePhotoUrl, type VehiclePhoto, type VehicleView } from '@freedms/shared';
+import { effectiveVehiclePhotos, MAX_VEHICLE_PHOTO_BYTES, MAX_VEHICLE_PHOTOS, VEHICLE_PHOTO_PART_BYTES, staffVehiclePhotoUrl, vehiclePhotoUrl, type VehiclePhoto, type VehicleView } from '@freedms/shared';
+import { fetchWithRetry } from './api-client';
+import { freshToken, getToken } from './auth';
 import { escapeHtml as e } from './format';
 
 type Api = <T>(path: string, method?: string, body?: unknown) => Promise<T>;
 type QueuedPhoto = {source: 'queued'; file: File; preview: string};
 
 function src(photo: VehiclePhoto, vehicle: VehicleView, base: string, size: 'display' | 'thumb') {
-  const url = vehiclePhotoUrl(photo, vehicle.tenantId, base, size);
+  // Staff see a vehicle's photos in any status (#213): uploads on a vehicle
+  // that is not publicly visible are addressed through the authenticated
+  // staff route and hydrated by hydrateStaffPhotos, since an <img> tag
+  // cannot send the bearer token. Available vehicles keep the public URL.
+  const url = photo.source === 'upload' && vehicle.status !== 'available'
+    ? staffVehiclePhotoUrl(photo, vehicle.id, base, size)
+    : vehiclePhotoUrl(photo, vehicle.tenantId, base, size);
   return photo.source === 'upload' || /^https?:\/\//i.test(url) ? url : '';
+}
+
+/** True only for staff photo URLs this app constructed under its own API
+ * base. Photo URLs are dealer-supplied data: an external URL that merely
+ * contains '/photo-files/' must never be fetched with the session token,
+ * or the token would leak to that server. Read lazily: import.meta.env is
+ * undefined outside the Vite runtime. */
+export function isStaffPhotoUrl(url: string): boolean {
+  const apiBase = (import.meta.env?.VITE_API_URL || '/api').replace(/\/$/, '');
+  return url.startsWith(`${apiBase}/vehicles/`) && url.includes('/photo-files/');
+}
+
+/** Fetch one staff photo with the session token and return its blob. */
+export async function fetchStaffPhoto(url: string): Promise<Blob> {
+  if (!isStaffPhotoUrl(url)) throw new Error('Photo unavailable');
+  await freshToken();
+  const response = await fetchWithRetry(url, {headers: getToken() ? {authorization: `Bearer ${getToken()}`} : {}});
+  if (!response.ok) throw new Error('Photo unavailable');
+  return response.blob();
+}
+
+const staffObjectUrls = new Map<string, Promise<string>>();
+/** Swap every staff photo URL under root for an authenticated object URL.
+ * Object URLs are cached per page load and never revoked: the set is
+ * bounded by the photos a dealer actually views in a session. A failed
+ * fetch is evicted, so reopening the view retries instead of staying
+ * broken until a reload. */
+export function hydrateStaffPhotos(root: ParentNode): void {
+  root.querySelectorAll<HTMLImageElement | HTMLAnchorElement>('img, a').forEach(element => {
+    const attribute = element instanceof HTMLImageElement ? 'src' : 'href';
+    const url = element.getAttribute(attribute);
+    if (!url || !isStaffPhotoUrl(url) || element.dataset.staffPhoto === url) return;
+    element.dataset.staffPhoto = url;
+    let pending = staffObjectUrls.get(url);
+    if (!pending) {
+      pending = fetchStaffPhoto(url).then(blob => URL.createObjectURL(blob));
+      staffObjectUrls.set(url, pending);
+      pending.catch(() => { if (staffObjectUrls.get(url) === pending) staffObjectUrls.delete(url); });
+    }
+    void pending.then(objectUrl => { if (element.dataset.staffPhoto === url) element.setAttribute(attribute, objectUrl); })
+      .catch(() => { if (element.dataset.staffPhoto === url) delete element.dataset.staffPhoto; });
+  });
 }
 export function inventoryPhoto(vehicle: VehicleView, base: string) {
   const photo = effectiveVehiclePhotos(vehicle)[0];
@@ -189,6 +239,7 @@ export function mountVehiclePhotos(card: HTMLElement, initial: VehicleView | und
       button.onclick = () => move(Number(button.dataset.index), Number(button.dataset.move)));
     card.querySelectorAll<HTMLButtonElement>('[data-delete]').forEach(button =>
       button.onclick = () => void save(photos.filter((_, index) => index !== Number(button.dataset.delete))));
+    hydrateStaffPhotos(card);
   }
   card.addEventListener('dragover', event => { if (event.dataTransfer?.types.includes('Files')) event.preventDefault(); });
   card.addEventListener('drop', event => {

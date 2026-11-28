@@ -1,7 +1,32 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { VehicleView } from '@freedms/shared';
+import { staffVehiclePhotoUrl, vehiclePhotoUrl, type VehiclePhoto, type VehicleView } from '@freedms/shared';
 import { fetchAllVehicles } from '../src/vehicles.js';
+import { isStaffPhotoUrl } from '../src/vehicle-photos.js';
+
+test('only app-constructed staff URLs are fetched with credentials (#213 review)', () => {
+  assert.equal(isStaffPhotoUrl('/api/vehicles/v1/photo-files/v1_123e4567-e89b-12d3-a456-426614174000'), true);
+  assert.equal(isStaffPhotoUrl('/api/vehicles/v1/photo-files/v1_123e4567-e89b-12d3-a456-426614174000-thumb'), true);
+  // Dealer-supplied external photo URLs must never receive the bearer token,
+  // even when their path contains '/photo-files/'.
+  assert.equal(isStaffPhotoUrl('https://attacker.example/photo-files/front.jpg'), false);
+  assert.equal(isStaffPhotoUrl('https://attacker.example/api/vehicles/v1/photo-files/x'), false);
+  assert.equal(isStaffPhotoUrl('//attacker.example/api/vehicles/v1/photo-files/x'), false);
+  assert.equal(isStaffPhotoUrl('/api/public/A/photos/v1_123e4567-e89b-12d3-a456-426614174000'), false);
+  assert.equal(isStaffPhotoUrl('https://cdn.example.com/cars/front.jpg'), false);
+});
+
+test('staff photo URLs mirror the public suffix rules on the authenticated route (#213)', () => {
+  const upload: VehiclePhoto = {source: 'upload', id: 'veh_123e4567-e89b-12d3-a456-426614174000', name: 'front.png', type: 'image/png', size: 10, createdAt: '2026-10-22T00:00:00.000Z'};
+  const derived: VehiclePhoto = {...upload, id: 'veh_123e4567-e89b-12d3-a456-426614174001', derivedFrom: upload.id};
+  assert.equal(staffVehiclePhotoUrl(upload, 'veh', '/api'), '/api/vehicles/veh/photo-files/veh_123e4567-e89b-12d3-a456-426614174000');
+  assert.equal(staffVehiclePhotoUrl(upload, 'veh', '/api', 'thumb'), '/api/vehicles/veh/photo-files/veh_123e4567-e89b-12d3-a456-426614174000-thumb');
+  assert.equal(staffVehiclePhotoUrl(upload, 'veh', '/api', 'hero'), '/api/vehicles/veh/photo-files/veh_123e4567-e89b-12d3-a456-426614174000');
+  assert.equal(staffVehiclePhotoUrl(derived, 'veh', '/api', 'hero'), '/api/vehicles/veh/photo-files/veh_123e4567-e89b-12d3-a456-426614174001-hero');
+  assert.equal(staffVehiclePhotoUrl(derived, 'veh', '/api', 'feed'), '/api/vehicles/veh/photo-files/veh_123e4567-e89b-12d3-a456-426614174001-feed');
+  assert.equal(staffVehiclePhotoUrl({source: 'url', url: 'https://example.com/x.jpg'}, 'veh', '/api'), 'https://example.com/x.jpg');
+  assert.equal(vehiclePhotoUrl(upload, 'A', '/api'), '/api/public/A/photos/veh_123e4567-e89b-12d3-a456-426614174000');
+});
 
 test('fetchAllVehicles collects every page, preserves filters and stops at a short page', async () => {
   const rows = Array.from({length: 1003}, (_, id) => ({id: String(id)}));

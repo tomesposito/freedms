@@ -1,4 +1,4 @@
-import { inventoryPhoto, mountVehiclePhotos, vehiclePhotosCard } from './vehicle-photos';
+import { hydrateStaffPhotos, inventoryPhoto, mountVehiclePhotos, vehiclePhotosCard } from './vehicle-photos';
 import { overviewRoute } from './overview';
 import { mountCommandBar, commandBarHtml } from './command-bar';
 import { assistantAdminRoute } from './assistant-admin';
@@ -160,6 +160,7 @@ async function list(sequence: number): Promise<void> {
     document.querySelector('#clear')?.addEventListener('click', () => { search = ''; status = ''; offset = 0; void route(); }); return;
   }
   results.innerHTML = `<p class="muted count">Showing ${vehicles.length ? offset + 1 : 0}–${offset + vehicles.length} of ${total} vehicles</p><div class="table-wrap"><table><thead><tr><th>Vehicle / stock</th><th>Status</th><th>Mileage</th><th>List price</th><th>Recon</th><th>Age</th><th>Location</th></tr></thead><tbody>${vehicles.map(v => `<tr><td><div class="inventory-vehicle">${inventoryPhoto(v, base)}<div><a class="vehicle-link" href="#/vehicles/${v.id}">${e(`${v.year} ${v.make} ${v.model}`)}</a><small>${e(v.stockNumber)} · ${e(v.trim)}</small></div></div></td><td>${badge(v.status)}</td><td>${v.mileage == null ? '—' : v.mileage.toLocaleString('en-US')}</td><td>${currency(v.listPrice)}</td><td>${currency(v.reconTotal)}</td><td>${v.agingDays} days</td><td>${e(v.location) || '—'}</td></tr>`).join('')}</tbody></table></div><div class="form-actions"><button id="prev" ${offset === 0 ? 'disabled' : ''}>Prev</button><button id="next" ${offset + vehicles.length >= total ? 'disabled' : ''}>Next</button></div>`;
+  hydrateStaffPhotos(results);
   document.querySelector('#prev')!.addEventListener('click', () => { offset = Math.max(0, offset - 100); void route(); });
   document.querySelector('#next')!.addEventListener('click', () => { offset += 100; void route(); });
 }
