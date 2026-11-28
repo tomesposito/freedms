@@ -19,6 +19,34 @@ export class LocalAssistantProvider implements AssistantProvider {
       const {year, make, model, trim} = JSON.parse(last[0].text.split('Data: ').at(-1)!);
       return {role: 'assistant', content: [{text: [year, make, model, trim].filter(Boolean).join(' ')}]};
     }
+    // #207 website chat: the leading context block carries the marker.
+    const isSiteChat = messages.some(message => message.content?.some(block => block.text?.startsWith('Website chat.')));
+    if (isSiteChat) {
+      const siteResult = last.find(block => block.toolResult)?.toolResult;
+      if (siteResult) {
+        if (siteResult.status === 'error') return {role: 'assistant', content: [{text: 'Local test double: the lookup failed.'}]};
+        try {
+          const data = JSON.parse(siteResult.content?.[0]?.text ?? '{}');
+          if (Array.isArray(data.vehicles)) {
+            if (!data.vehicles.length) return {role: 'assistant', content: [{text: 'I could not find that in our live inventory. I can take your name and a number, and the store will help you.'}]};
+            const v = data.vehicles[0];
+            return {role: 'assistant', content: [{text: `Local test double: the ${v.name} is available at ${v.price}${v.mileage === null ? '' : ` with ${Number(v.mileage).toLocaleString('en-US')} miles`} (stock ${v.stockNumber}).`}]};
+          }
+          if (data.storeName) return {role: 'assistant', content: [{text: `Local test double: ${data.storeName} — hours: ${data.hours || 'call for current hours'}; phone: ${data.phone || 'see the contact page'}.`}]};
+        } catch { /* fall through to the generic line */ }
+        return {role: 'assistant', content: [{text: 'Local test double: lookup completed.'}]};
+      }
+      const text = last.map(block => block.text ?? '').join(' ');
+      if (/hour|open|where|directions|address|phone/i.test(text)) {
+        return {role: 'assistant', content: [{toolUse: {toolUseId: 'local-store-info', name: 'store_info', input: {}}}]};
+      }
+      // Keyword extraction only — the double searches for a vehicle keyword
+      // in the shopper's words, else the vehicle the page is about, else all.
+      const keyword = text.match(/f-150|camry|cr-v|cx-5|outback|elantra|ford|toyota|honda|mazda|subaru|hyundai/i)?.[0];
+      const contextStock = messages.flatMap(message => message.content ?? []).map(block => block.text ?? '').join(' ').match(/"stockNumber":"([\w-]+)"/)?.[1];
+      const search = keyword ?? text.match(/\b[A-HJ-NPR-Z0-9]{17}\b/i)?.[0] ?? text.match(/\bstock\s+(?:number\s+)?[#:]?\s*([\w-]+)/i)?.[1] ?? contextStock ?? '';
+      return {role: 'assistant', content: [{toolUse: {toolUseId: 'local-site-search', name: 'search_inventory', input: {query: search}}}]};
+    }
     const result = last.find(block => block.toolResult)?.toolResult;
     if (result) {
       if (result.status === 'error') return {role: 'assistant', content: [{text: 'Local test double: the inventory lookup failed.'}]};

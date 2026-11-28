@@ -116,7 +116,31 @@ export class AssistantBilling implements AssistantEntitlement {
   }
   async meter(actor: Actor): Promise<AssistantMeter> {
     await this.requireEntitlement(actor);
-    let {pool} = await this.snapshot(actor);
+    const {pool} = await this.snapshot(actor);
+    return this.buildMeter(actor, pool, () => this.requireEntitlement(actor));
+  }
+  /** #207: the pool a website shopper chat may draw on, or undefined when the
+   * chat must stay hidden. Shopper chats are the dealer's cost on the tenant
+   * pool — there is no signed-in shopper seat to license — so this checks the
+   * plan itself (active, not disabled, no billing hold) and the pool balance,
+   * never per-user assignment. */
+  private async siteChatPool(actor: Actor) {
+    const plan = await this.plan(actor);
+    if (!plan || plan.disabled || plan.billingHold || this.effectiveStatus(plan) !== 'active') return undefined;
+    const {pool} = await this.snapshot(actor);
+    return pool.balanceCredits + (pool.overageEnabled ? pool.overageCapCredits : 0) >= ANSWER_PRICE.credits ? pool : undefined;
+  }
+  async siteChatMeter(actor: Actor): Promise<AssistantMeter | undefined> {
+    const pool = await this.siteChatPool(actor);
+    if (!pool) return undefined;
+    return this.buildMeter(actor, pool, async () => {
+      const refreshed = await this.siteChatPool(actor);
+      if (!refreshed) throw new ApiError(402, 'ASSISTANT_CREDITS_EXHAUSTED', 'The AI assistant credit pool is exhausted.');
+      return refreshed;
+    });
+  }
+  private buildMeter(actor: Actor, initialPool: Awaited<ReturnType<AssistantBilling['snapshot']>>['pool'], refreshPool: () => Promise<Awaited<ReturnType<AssistantBilling['snapshot']>>['pool']>): AssistantMeter {
+    let pool = initialPool;
     let total = 0;
     const stop = (price: {credits: number}) => total + price.credits > pool.perRequestCreditCap
       ? 'The assistant hit the credit cap for this message. Please send another message to continue.'
@@ -126,7 +150,7 @@ export class AssistantBilling implements AssistantEntitlement {
       // Reads use the last balance, reduced after each settlement. Writes refresh the fence.
       stop,
       beforeWrite: async price => {
-        try { pool = await this.requireEntitlement(actor); }
+        try { pool = await refreshPool(); }
         catch (error) {
           if (error instanceof ApiError && [402, 403].includes(error.status)) return error.message;
           return 'The assistant could not verify access. No further actions ran.';

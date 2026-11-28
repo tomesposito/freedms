@@ -8,10 +8,11 @@ import { buildPublicInventory, escapeHtml as e } from './public-inventory.js';
 import type { RepositoryFactory, TenantRepository } from './repository.js';
 import { invalid, onlyKeys, text } from './validation.js';
 import { siteCss } from './dealer-site.css.js';
+import { siteChatHtml, siteChatLead, siteChatMeterFor, siteChatTurn, type SiteChatDeps } from './site-chat.js';
 
 export const websiteFields = ['storeName', 'logoUrl', 'phone', 'address', 'hours', 'about', 'primaryColor', 'storePhotoUrl'] as const;
 export function websiteDefaults(tenant: Tenant) {
-  return {storeName: tenant.name, logoUrl: '', phone: tenant.phone ?? '', address: tenant.address ?? '', hours: '', about: '', primaryColor: '#ff6a00', storePhotoUrl: ''};
+  return {storeName: tenant.name, logoUrl: '', phone: tenant.phone ?? '', address: tenant.address ?? '', hours: '', about: '', primaryColor: '#ff6a00', storePhotoUrl: '', chatEnabled: false};
 }
 function safeUrl(value: string): string { return /^https?:\/\//i.test(value) ? value : ''; }
 export async function websiteSettings(request: ApiRequest, principal: Principal, repo: TenantRepository, now: Date): Promise<ApiResponse> {
@@ -22,13 +23,14 @@ export async function websiteSettings(request: ApiRequest, principal: Principal,
   const defaults = websiteDefaults(tenant);
   if (request.method.toUpperCase() === 'GET') return response(200, {data: {...defaults, ...old, version: old?.version ?? 0, siteUrl: `/public/${principal.tenantId}/site/`}});
   if (request.method.toUpperCase() !== 'PUT') throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
-  const b = parseBody(request.body); onlyKeys(b, [...websiteFields, 'version']);
+  const b = parseBody(request.body); onlyKeys(b, [...websiteFields, 'chatEnabled', 'version']);
   if (!Number.isSafeInteger(b.version) || b.version !== (old?.version ?? 0)) throw new ApiError(409, 'CONFLICT', 'Settings changed. Reload and try again.');
-  const values = Object.fromEntries(websiteFields.map(key => [key, text(b[key], key, key === 'about' ? 2000 : key.endsWith('Url') ? 2000 : 500, key !== 'primaryColor')])) as ReturnType<typeof websiteDefaults>;
+  if (b.chatEnabled !== undefined && typeof b.chatEnabled !== 'boolean') throw invalid('chatEnabled must be true or false.');
+  const values = Object.fromEntries(websiteFields.map(key => [key, text(b[key], key, key === 'about' ? 2000 : key.endsWith('Url') ? 2000 : 500, key !== 'primaryColor')])) as Omit<ReturnType<typeof websiteDefaults>, 'chatEnabled'>;
   for (const key of ['logoUrl', 'storePhotoUrl'] as const) if (values[key] && !safeUrl(values[key])) throw invalid('Images must use HTTP(S) URLs.');
   if (!/^#[0-9a-f]{6}$/i.test(values.primaryColor)) throw invalid('Primary color must be a six-digit hex color.');
   const date = now.toISOString();
-  const record: WebsiteSettings = {...values, id: 'website', tenantId: principal.tenantId, kind: 'website-settings', version: (old?.version ?? 0) + 1, createdAt: old?.createdAt ?? date, updatedAt: date};
+  const record: WebsiteSettings = {...values, chatEnabled: b.chatEnabled ?? old?.chatEnabled ?? false, id: 'website', tenantId: principal.tenantId, kind: 'website-settings', version: (old?.version ?? 0) + 1, createdAt: old?.createdAt ?? date, updatedAt: date};
   await repo.crmWrite([{record, expectedVersion: old?.version ?? 0, event: {id: randomUUID(), tenantId: principal.tenantId, actorId: principal.userId, aggregateId: record.id, aggregateVersion: record.version, type: old ? 'website-settings.updated' : 'website-settings.created', occurredAt: date, deliveryStatus: 'pending'}}]);
   return response(200, {data: record});
 }
@@ -42,21 +44,22 @@ function leadForm(action: string, dealer: string, success: boolean, error: strin
   if (success) return '<div class="lead success" role="status">Thank you. Your message has been sent to the store. We will reply during open hours.</div>';
   return `<form class="lead" action="${e(action)}" method="post"><h2>Get in touch</h2>${error ? `<p class="error" role="alert">${e(error)}</p>` : ''}<label>Your name<input name="name" autocomplete="name" required maxlength="200" value="${e(values.name ?? '')}"></label><label>Phone or email<input name="contact" required maxlength="254" value="${e(values.contact ?? '')}"></label><label>Message<textarea name="message" rows="3" maxlength="2000">${e(values.message ?? '')}</textarea></label><button class="btn">Send to ${e(dealer)}</button><p class="note">Goes straight to the store. We reply during open hours.</p></form>`;
 }
-export function createDealerSiteHandler(photoBase = '') {
+export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps) {
   // Best effort per-process fixed windows, like the public inventory surface.
   const buckets = new Map<string, {start: number; count: number}>();
   return async (request: ApiRequest, repositories: RepositoryFactory, now: Date): Promise<ApiResponse> => {
-    const match = /^\/public\/([\w-]{1,128})\/site(?:\/(inventory|about|contact|vehicles\/([\w-]{1,128})))?\/?$/.exec(request.path);
+    const match = /^\/public\/([\w-]{1,128})\/site(?:\/(inventory|about|contact|chat|chat\/lead|vehicles\/([\w-]{1,128})))?\/?$/.exec(request.path);
     if (!match) throw missing();
     const [, tenantId, page = 'home', vehicleId] = match;
     const repo = repositories.forTenant(tenantId), tenant = await repo.tenant(); if (!tenant) throw missing();
-    const method = request.method.toUpperCase(), canSubmit = page === 'contact' || !!vehicleId;
-    if (method !== 'GET' && !(method === 'POST' && canSubmit)) throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
+    const method = request.method.toUpperCase(), isChat = page === 'chat' || page === 'chat/lead';
+    const canSubmit = page === 'contact' || !!vehicleId || isChat;
+    if (isChat ? method !== 'POST' : method !== 'GET' && !(method === 'POST' && canSubmit)) throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
     const time = now.getTime();
     for (const [key, bucket] of buckets) if (time - bucket.start >= 60000) buckets.delete(key);
-    const key = `${tenantId}:${request.sourceIp ?? 'shared'}:${method}`;
+    const key = `${tenantId}:${request.sourceIp ?? 'shared'}:${method}:${page === 'chat' ? 'chat' : 'std'}`;
     const bucket = buckets.get(key) ?? {start: time, count: 0}; buckets.set(key, bucket);
-    if (++bucket.count > (method === 'POST' ? 10 : 120)) throw new ApiError(429, 'RATE_LIMITED', 'Too many requests. Try again later.');
+    if (++bucket.count > (method === 'POST' ? (page === 'chat' ? 20 : 10) : 120)) throw new ApiError(429, 'RATE_LIMITED', 'Too many requests. Try again later.');
     const query = {...request.query ?? {}}; onlyKeys(query, page === 'inventory' ? ['q', 'make', 'under', 'sort', 'store'] : vehicleId ? ['store'] : []);
     // #212: Google Vehicle Ads appends ?store={store_code} to every feed link
     // and substitutes a real code before the click. The value names the
@@ -66,6 +69,13 @@ export function createDealerSiteHandler(photoBase = '') {
     const s = {...websiteDefaults(tenant), ...settings};
     // An empty identity override falls back to the tenant's identity.
     s.storeName ||= tenant.name; s.phone ||= tenant.phone ?? ''; s.address ||= tenant.address ?? '';
+    if (isChat) {
+      // #207: when the toggle is off or no assistant provider is configured,
+      // the chat endpoints do not exist — the same 404 as any unknown page.
+      if (!s.chatEnabled || !chatDeps?.provider.configured) throw missing();
+      const info = {storeName: s.storeName, phone: s.phone, address: s.address, hours: s.hours, about: s.about};
+      return page === 'chat' ? siteChatTurn(repo, tenantId, info, photoBase, chatDeps, request, now) : siteChatLead(repo, tenantId, s.storeName, request.body, now);
+    }
     // #170: never enumerate inventory for a page that does not render it.
     // Vehicle pages resolve their one vehicle with a point read; the home
     // page uses a bounded page query; only the inventory page reads the
@@ -126,10 +136,18 @@ export function createDealerSiteHandler(photoBase = '') {
       schemaVehicles = featured;
       content = `<section class="hero"><h1>Used cars, priced plainly.</h1><p>Every car on this page is on our lot today, at the price shown. Browse live inventory at ${e(s.storeName)}.</p>${search}</section><section class="sec"><h2>Featured vehicles</h2>${cards(featured)}</section><div class="strip"><div><b>Real prices</b>Prices update when we change them in the store.</div><div><b>Know your vehicle</b>Ask us about condition, inspection, and vehicle history.</div><div><b>Here to help</b>Send a question from any vehicle page, or visit the store.</div></div>`;
     }
+    // #207: the chat renders only when the toggle is on AND the chat is
+    // actually available (provider configured, plan active, pool has a
+    // credit). Toggle off, unconfigured, or exhausted all render the site
+    // exactly as before — no trace of the feature.
+    let chat = '';
+    if (s.chatEnabled && chatDeps?.provider.configured && await siteChatMeterFor(repo, now, chatDeps, tenantId)) {
+      chat = siteChatHtml({tenantId, storeName: s.storeName, vehicle, primary: s.primaryColor});
+    }
     const schema = buildPublicInventory(s.storeName, schemaVehicles, photoBase);
     const result = response(status, null); result.headers['content-type'] = 'text/html; charset=utf-8';
-    result.headers['content-security-policy'] = "default-src 'none'; img-src https: http:; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
-    result.body = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${e(pageTitle)}</title><link rel="alternate" type="text/plain" href="/public/${tenantId}/llms.txt" title="Agent index"><style>:root{--primary:${/^#[0-9a-f]{6}$/i.test(s.primaryColor) ? s.primaryColor : '#ff6a00'}}${siteCss}</style><script type="application/ld+json">${JSON.stringify(schema).replace(/</g, '\\u003c')}</script></head><body><header class="hd"><a class="logo" href="${base}/">${s.logoUrl ? `<img src="${e(safeUrl(s.logoUrl))}" alt="${e(s.storeName)}">` : e(s.storeName)}</a><nav aria-label="Site">${[['', 'Home'], ['inventory', 'Inventory'], ['about', 'About'], ['contact', 'Contact']].map(([path, label]) => `<a href="${base}/${path}"${page === (path || 'home') ? ' class="on" aria-current="page"' : ''}>${label}</a>`).join('')}</nav><a class="phone" href="tel:${e(s.phone.replace(/[^+\d]/g, ''))}">${e(s.phone)}</a></header><main>${content}</main><footer class="ft">${info}<div><b>Site</b><p>Inventory updates live from the store.</p><p>Powered by freeDMS. Free with the DMS.</p><a href="/public/${tenantId}/llms.txt">Agent index</a></div></footer></body></html>`;
+    result.headers['content-security-policy'] = `default-src 'none'; img-src https: http:; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'${chat ? "; script-src 'unsafe-inline'; connect-src 'self'" : ''}`;
+    result.body = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${e(pageTitle)}</title><link rel="alternate" type="text/plain" href="/public/${tenantId}/llms.txt" title="Agent index"><style>:root{--primary:${/^#[0-9a-f]{6}$/i.test(s.primaryColor) ? s.primaryColor : '#ff6a00'}}${siteCss}</style><script type="application/ld+json">${JSON.stringify(schema).replace(/</g, '\\u003c')}</script></head><body><header class="hd"><a class="logo" href="${base}/">${s.logoUrl ? `<img src="${e(safeUrl(s.logoUrl))}" alt="${e(s.storeName)}">` : e(s.storeName)}</a><nav aria-label="Site">${[['', 'Home'], ['inventory', 'Inventory'], ['about', 'About'], ['contact', 'Contact']].map(([path, label]) => `<a href="${base}/${path}"${page === (path || 'home') ? ' class="on" aria-current="page"' : ''}>${label}</a>`).join('')}</nav><a class="phone" href="tel:${e(s.phone.replace(/[^+\d]/g, ''))}">${e(s.phone)}</a></header><main>${content}</main><footer class="ft">${info}<div><b>Site</b><p>Inventory updates live from the store.</p><p>Powered by freeDMS. Free with the DMS.</p><a href="/public/${tenantId}/llms.txt">Agent index</a></div></footer>${chat}</body></html>`;
     return result;
   };
 }

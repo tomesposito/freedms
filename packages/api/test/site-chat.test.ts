@@ -1,0 +1,157 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import type { VehicleInput } from '@freedms/shared';
+import { MemoryRepositories } from '../src/memory.js';
+import { createHandler } from '../src/handler.js';
+import { AssistantBilling } from '../src/assistant-billing.js';
+import type { AssistantMessage, AssistantProvider } from '../src/assistant-provider.js';
+
+const start = new Date('2026-11-16T12:00:00Z');
+const input: VehicleInput = {stockNumber: 'A1', vin: '1HGCM82633A004352', year: 2020, make: 'Ford', model: 'F-150', trim: 'XLT', mileage: 62410, status: 'available', listPrice: 3199500, cost: 1111000, reconCosts: [], dateStocked: '2026-11-01', location: 'Private location', notes: 'Private notes'};
+
+/** Scripted provider: grounds its answer in whatever the tool returned and
+ * records every tool result it was given, so tests can prove what the
+ * shopper surface was allowed to see. */
+class FakeProvider implements AssistantProvider {
+  configured = true;
+  lastUsage = {inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0};
+  seenToolResults: string[] = [];
+  constructor(private mode: 'grounded' | 'direct' | 'fail' = 'grounded') {}
+  async converse(messages: AssistantMessage[]): Promise<AssistantMessage> {
+    if (this.mode === 'fail') throw new Error('provider down');
+    const last = messages.at(-1)?.content ?? [];
+    const result = last.find(block => block.toolResult)?.toolResult;
+    if (result) {
+      const raw = result.content?.[0]?.text ?? '{}';
+      this.seenToolResults.push(raw);
+      const data = JSON.parse(raw);
+      if (Array.isArray(data.vehicles)) {
+        if (!data.vehicles.length) return {role: 'assistant', content: [{text: 'I could not find that in our live inventory. I can take your name and a number, and the store will help you.'}]};
+        const v = data.vehicles[0];
+        return {role: 'assistant', content: [{text: `The ${v.name} is available at ${v.price} with ${v.mileage.toLocaleString('en-US')} miles (stock ${v.stockNumber}).`}]};
+      }
+      return {role: 'assistant', content: [{text: `${data.storeName} is open ${data.hours}. Call ${data.phone}.`}]};
+    }
+    if (this.mode === 'direct') return {role: 'assistant', content: [{text: 'Direct answer, no lookup.'}]};
+    const text = last.map(block => block.text ?? '').join(' ');
+    if (/hour|open/i.test(text)) return {role: 'assistant', content: [{toolUse: {toolUseId: 't1', name: 'store_info', input: {}}}]};
+    const query = text.match(/F-150|B-SECRET|ZZZ/)?.[0] ?? '';
+    return {role: 'assistant', content: [{toolUse: {toolUseId: 't1', name: 'search_inventory', input: {query}}}]};
+  }
+}
+
+async function setup(provider: AssistantProvider = new FakeProvider()) {
+  const repositories = new MemoryRepositories(); const now = start;
+  for (const id of ['A', 'B']) await repositories.forTenant(id).provision({id, name: `Dealer ${id}`, address: `${id} Street`, phone: '555-123-4567', createdAt: start.toISOString()}, {id: 'admin', name: 'Owner'}, {tenantId: id, userId: 'admin', role: 'admin', active: true}, {id: 'provision', tenantId: id, actorId: 'admin', aggregateId: id, aggregateVersion: 1, type: 'tenant.created', occurredAt: start.toISOString(), deliveryStatus: 'pending'});
+  const handler = createHandler(repositories, {decode: async () => {throw new Error('Offline only');}}, () => now, undefined, undefined, undefined, undefined, {assistantProvider: provider, assistantSeedLocalPlan: true});
+  const admin = (path: string, method = 'GET', body?: unknown, tenant = 'A') => handler({path, method, claims: {sub: 'admin', 'custom:tenant_id': tenant, iss: '', aud: '', exp: 0, token_use: 'id'}, body: JSON.stringify(body)});
+  const add = async (changes: Partial<VehicleInput> = {}, tenant = 'A') => {const r = await admin('/vehicles', 'POST', {...input, ...changes}, tenant); assert.equal(r.statusCode, 201, r.body); return JSON.parse(r.body).data;};
+  const enableChat = async (tenant = 'A') => {
+    const d = JSON.parse((await admin('/settings/website', 'GET', undefined, tenant)).body).data; delete d.siteUrl;
+    const r = await admin('/settings/website', 'PUT', {...d, chatEnabled: true, hours: 'Mon–Sat 9–6'}, tenant);
+    assert.equal(r.statusCode, 200, r.body);
+  };
+  const get = (suffix = '/', tenant = 'A') => handler({path: `/public/${tenant}/site${suffix}`, method: 'GET'});
+  const chat = (body: unknown, tenant = 'A', ip = 'shopper') => handler({path: `/public/${tenant}/site/chat`, method: 'POST', body: JSON.stringify(body), sourceIp: ip});
+  const pool = async (tenant = 'A') => new AssistantBilling(repositories.forTenant(tenant), () => now, true).pool({tenantId: tenant, userId: 'admin', role: 'admin'});
+  return {repositories, handler, admin, add, enableChat, get, chat, pool, provider};
+}
+
+test('toggle off by default: no chat markup, no chat endpoint, settings validate the toggle', async () => {
+  const {add, get, chat, admin} = await setup();
+  await add();
+  const home = await get('/');
+  assert.equal(home.statusCode, 200);
+  assert.ok(!home.body.includes('id="chat-launcher"'), 'chat must not render while off');
+  assert.ok(!home.headers['content-security-policy'].includes('script-src'), 'CSP stays strict while off');
+  assert.equal((await chat({message: 'Is the F-150 available?'})).statusCode, 404);
+  const d = JSON.parse((await admin('/settings/website')).body).data; delete d.siteUrl;
+  assert.equal(d.chatEnabled, false);
+  assert.equal((await admin('/settings/website', 'PUT', {...d, chatEnabled: 'yes'})).statusCode, 400);
+});
+
+test('grounded turn: answer traces to the retrieved record, one credit, source line names the stock', async () => {
+  const {add, get, chat, enableChat, pool, provider} = await setup();
+  const v = await add(); await enableChat();
+  const home = await get('/');
+  assert.ok(home.body.includes('id="chat-launcher"')); assert.ok(home.body.includes('Ask about a car'));
+  assert.ok(home.headers['content-security-policy'].includes("script-src 'unsafe-inline'"));
+  const vehiclePage = await get(`/vehicles/${v.id}`);
+  assert.ok(vehiclePage.body.includes('ask me about this 2020 Ford F-150 XLT'));
+  const r = await chat({message: 'Is the F-150 still available?', vehicleId: v.id});
+  assert.equal(r.statusCode, 200, r.body);
+  const data = JSON.parse(r.body).data;
+  assert.ok(data.reply.includes('$31,995') && data.reply.includes('62,410 miles'), data.reply);
+  assert.equal(data.source, 'From the live listing for stock A1.');
+  assert.equal((await pool()).usedCredits, 1);
+  // The tool surface saw only the public allowlist — never cost, recon, location, or notes.
+  const seen = (provider as FakeProvider).seenToolResults.join('\n');
+  assert.ok(seen.includes('"stockNumber":"A1"'));
+  for (const secret of ['1111000', 'Private notes', 'Private location', '"cost"', '"reconCosts"', '"notes"']) assert.ok(!seen.includes(secret), secret);
+});
+
+test('cross-tenant isolation: another dealer\'s inventory never reaches a shopper answer or tool result', async () => {
+  const {add, chat, enableChat, provider} = await setup();
+  await add(); await add({stockNumber: 'B1', model: 'B-SECRET', listPrice: 9999900}, 'B');
+  await enableChat('A'); await enableChat('B');
+  const r = await chat({message: 'Do you have a B-SECRET?'}, 'A');
+  assert.equal(r.statusCode, 200, r.body);
+  const data = JSON.parse(r.body).data;
+  assert.ok(data.reply.includes('could not find'), data.reply);
+  assert.equal(data.source, undefined);
+  const seen = (provider as FakeProvider).seenToolResults.join('\n');
+  assert.ok(!seen.includes('B-SECRET') && !seen.includes('9999900'), seen);
+  const rb = await chat({message: 'Do you have a B-SECRET?'}, 'B');
+  assert.ok(JSON.parse(rb.body).data.reply.includes('B-SECRET') || JSON.parse(rb.body).data.reply.includes('$99,999'), rb.body);
+});
+
+test('store info answers come from website settings; failed turns are free', async () => {
+  const failing = await setup(new FakeProvider('fail'));
+  await failing.add(); await failing.enableChat();
+  assert.equal((await failing.chat({message: 'Is the F-150 available?'})).statusCode, 502);
+  assert.equal((await failing.pool()).usedCredits, 0);
+
+  const {add, chat, enableChat, pool} = await setup();
+  await add(); await enableChat();
+  const r = await chat({message: 'What hours are you open?'});
+  assert.equal(r.statusCode, 200, r.body);
+  const data = JSON.parse(r.body).data;
+  assert.ok(data.reply.includes('Mon–Sat 9–6'), data.reply);
+  assert.equal(data.source, 'From the store\'s website settings.');
+  assert.equal((await pool()).usedCredits, 1);
+});
+
+test('chat lead lands in the right tenant with the vehicle and transcript attached', async () => {
+  const {repositories, handler, add, enableChat} = await setup();
+  const v = await add(); const other = await add({stockNumber: 'B1'}, 'B');
+  await enableChat('A');
+  const lead = (body: unknown, tenant = 'A') => handler({path: `/public/${tenant}/site/chat/lead`, method: 'POST', body: JSON.stringify(body)});
+  const r = await lead({name: 'Shopper', contact: 'shopper@example.com', vehicleId: v.id, transcript: 'Shopper: Is the F-150 available?\nStore: Yes, at $31,995.'});
+  assert.equal(r.statusCode, 200, r.body);
+  assert.ok(JSON.parse(r.body).data.message.includes('sent to the store'));
+  const repo = repositories.forTenant('A'), leads = await repo.crmList('lead');
+  assert.equal(leads.length, 1); assert.equal(leads[0].vehicleId, v.id); assert.equal(leads[0].source, 'website'); assert.equal(leads[0].sourceDetail, 'Website chat');
+  const notes = (await repo.crmGet('customer', leads[0].customerId))?.notes ?? '';
+  assert.ok(notes.includes('Chat transcript:') && notes.includes('Is the F-150 available?'), notes);
+  assert.equal((await repositories.forTenant('B').crmList('lead')).length, 0);
+  assert.equal((await lead({name: 'Shopper', contact: 'shopper@example.com', vehicleId: other.id})).statusCode, 400);
+  assert.equal((await lead({name: '', contact: 'shopper@example.com'})).statusCode, 400);
+});
+
+test('unconfigured provider hides the chat even with the toggle on; chat turns are rate limited per visitor', async () => {
+  const bare = await setup(new FakeProvider());
+  const repositories = bare.repositories;
+  const handler = createHandler(repositories, {decode: async () => {throw new Error('Offline only');}}, () => start);
+  const admin = (path: string, method = 'GET', body?: unknown) => handler({path, method, claims: {sub: 'admin', 'custom:tenant_id': 'A', iss: '', aud: '', exp: 0, token_use: 'id'}, body: JSON.stringify(body)});
+  const d = JSON.parse((await admin('/settings/website')).body).data; delete d.siteUrl;
+  await admin('/settings/website', 'PUT', {...d, chatEnabled: true});
+  const home = await handler({path: '/public/A/site/', method: 'GET'});
+  assert.ok(!home.body.includes('id="chat-launcher"'));
+  assert.equal((await handler({path: '/public/A/site/chat', method: 'POST', body: JSON.stringify({message: 'Hi'})})).statusCode, 404);
+
+  const {add, chat, enableChat} = await setup(new FakeProvider('direct'));
+  await add(); await enableChat();
+  for (let i = 0; i < 20; i++) assert.equal((await chat({message: 'Hello'})).statusCode, 200);
+  assert.equal((await chat({message: 'Hello'})).statusCode, 429);
+  assert.equal((await chat({message: 'Hello'}, 'A', 'someone-else')).statusCode, 200);
+});

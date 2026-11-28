@@ -63,6 +63,18 @@ Deals → Workspace settings → Website; sites are free with the DMS.
 ![Demo Motors public home](docs/screenshots/dealer-site-home.png)
 ![Demo Motors public inventory](docs/screenshots/dealer-site-inventory.png)
 
+The site also carries an optional sales chat (Website settings, off by
+default): shoppers ask about live inventory and can request a callback
+without leaving the page. Answers come only from the public listings and
+site settings, and each answered question uses one credit from the
+dealer's AI assistant pool. The captures above show the site with the
+chat on — the "Ask about a car" pill at the bottom right; with the chat
+off, nothing about it appears on the site. The chat capture below is a
+local test-double tour, using the real handler and credit ledger; it is
+not a live model response.
+
+![Demo Motors website sales chat](docs/screenshots/dealer-site-chat.png)
+
 **Lot overview**
 
 Current inventory and lead snapshots alongside trailing 30-day sales, using the

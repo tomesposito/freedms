@@ -72,7 +72,7 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
   const photoBase = vehiclePhotoBase(options.appBaseUrl);
   const publicBase = publicBaseUrl(options.appBaseUrl);
   const publicInventory = createPublicInventoryHandler(documents, photoBase, publicBase);
-  const dealerSite = createDealerSiteHandler(photoBase);
+  const dealerSite = createDealerSiteHandler(photoBase, {provider: options.assistantProvider ?? new UnconfiguredAssistantProvider(), seedLocalPlan: options.assistantSeedLocalPlan === true && !options.hosted});
   const sender = options.hosted ? guardHostedWebhookSender(webhookSender ?? hostedWebhookSender()) : webhookSender ?? fetchWebhookSender;
   const postCommit = async (repo: TenantRepository, defer = false) => {
     try {
