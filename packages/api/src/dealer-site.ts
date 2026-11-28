@@ -57,9 +57,17 @@ export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps)
     if (isChat ? method !== 'POST' : method !== 'GET' && !(method === 'POST' && canSubmit)) throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
     const time = now.getTime();
     for (const [key, bucket] of buckets) if (time - bucket.start >= 60000) buckets.delete(key);
-    const key = `${tenantId}:${request.sourceIp ?? 'shared'}:${method}:${page === 'chat' ? 'chat' : 'std'}`;
-    const bucket = buckets.get(key) ?? {start: time, count: 0}; buckets.set(key, bucket);
-    if (++bucket.count > (method === 'POST' ? (page === 'chat' ? 20 : 10) : 120)) throw new ApiError(429, 'RATE_LIMITED', 'Too many requests. Try again later.');
+    const hit = (key: string, limit: number) => {
+      const bucket = buckets.get(key) ?? {start: time, count: 0}; buckets.set(key, bucket);
+      if (++bucket.count > limit) throw new ApiError(429, 'RATE_LIMITED', 'Too many requests. Try again later.');
+    };
+    const ip = request.sourceIp ?? 'shared';
+    if (page === 'chat') {
+      // #207: per visitor AND per tenant — one shopper is capped, and the
+      // dealer's credit pool cannot be drained by spreading across addresses.
+      hit(`${tenantId}:${ip}:chat`, 20); hit(`${tenantId}:all:chat`, 200);
+    } else if (page === 'chat/lead') hit(`${tenantId}:${ip}:lead`, 10);
+    else hit(`${tenantId}:${ip}:${method}`, method === 'POST' ? 10 : 120);
     const query = {...request.query ?? {}}; onlyKeys(query, page === 'inventory' ? ['q', 'make', 'under', 'sort', 'store'] : vehicleId ? ['store'] : []);
     // #212: Google Vehicle Ads appends ?store={store_code} to every feed link
     // and substitutes a real code before the click. The value names the

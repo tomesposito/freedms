@@ -55,7 +55,12 @@ export async function siteChatMeterFor(repo: TenantRepository, now: Date, deps: 
   return new AssistantBilling(repo, () => now, deps.seedLocalPlan).siteChatMeter(siteChatActor(tenantId));
 }
 
-export interface SiteChatResult { reply: string; source?: string }
+export interface SiteChatResult { reply: string; source?: string; vehicleId?: string }
+/** The honest fallback: what a shopper hears when the records cannot answer.
+ * The server substitutes it whenever a finished reply has no retrieved
+ * evidence behind it, so an ungrounded answer is never shipped or billed
+ * as a grounded one. */
+export const SITE_CHAT_FALLBACK = 'I don\'t have that in the store\'s live records, so I can\'t answer it from here. I can take your name and a number, and the store will help you.';
 export async function runSiteChat(args: {
   repo: TenantRepository; provider: AssistantProvider; meter: AssistantMeter; tenantId: string;
   info: SiteInfo; photoBase: string; history: {role: 'user' | 'assistant'; text: string}[]; message: string; vehicleId?: string;
@@ -88,8 +93,14 @@ export async function runSiteChat(args: {
       usage = provider.lastUsage ? {...provider.lastUsage} : zeroUsage;
       const calls = answer.content?.flatMap(block => block.toolUse ? [block.toolUse] : []) ?? [];
       if (!calls.length) {
-        const reply = answer.content?.map(block => block.text ?? '').join('\n').trim() ?? '';
+        let reply = answer.content?.map(block => block.text ?? '').join('\n').trim() ?? '';
         if (!reply) throw assistantFailure();
+        // Grounding is enforced server-side, not just requested in the
+        // prompt: a reply with no retrieved evidence this turn — no tool
+        // result, no vehicle in context — or one that follows an empty
+        // search with nothing else behind it, becomes the honest fallback.
+        const grounded = (lastRecords !== undefined && lastRecords.length > 0) || usedStoreInfo || !!contextVehicle;
+        if (!grounded) reply = SITE_CHAT_FALLBACK;
         // Q1 (approved 2026-11-28): one credit per answered shopper turn,
         // however many read lookups grounded it; failed turns are free
         // because the charge only settles here, on a finished answer.
@@ -102,7 +113,12 @@ export async function runSiteChat(args: {
           : lastRecords?.length ? 'From the store\'s live inventory.'
           : usedStoreInfo ? 'From the store\'s website settings.'
           : contextVehicle ? `From the live listing for stock ${contextVehicle.stockNumber}.` : undefined;
-        return {reply, ...(source ? {source} : {})};
+        // The vehicle this conversation is about: the one car a lookup
+        // settled on, else the page's car. The widget attaches it to a
+        // callback lead, so the lead names the discussed car, not just
+        // whichever page the shopper happened to start on.
+        const vehicleId = lastRecords?.length === 1 ? lastRecords[0].id : contextVehicle?.id;
+        return {reply, ...(source ? {source} : {}), ...(vehicleId ? {vehicleId} : {})};
       }
       if (round === 4) throw assistantFailure();
       if (calls.length > 4 || calls.some(call => !call.toolUseId || !call.name)) throw assistantFailure();
@@ -197,7 +213,7 @@ export function siteChatHtml(args: {tenantId: string; storeName: string; vehicle
 </section>
 <script>
 (function(){
-var base=${JSON.stringify(base)}, vehicleId=${vehicle ? JSON.stringify(vehicle.id) : 'null'};
+var base=${JSON.stringify(base)}, vehicleId=${vehicle ? JSON.stringify(vehicle.id) : 'null'}, leadVehicle=vehicleId;
 var launcher=document.getElementById('chat-launcher'), panel=document.getElementById('chat-panel'), body=document.getElementById('chat-body'),
 input=document.getElementById('chat-input'), send=document.getElementById('chat-send'), lead=document.getElementById('chat-lead'),
 history=[], busy=false;
@@ -212,13 +228,17 @@ chip('Ask for a callback',function(){lead.hidden=false;document.getElementById('
 node.appendChild(row);scroll()}
 launcher.addEventListener('click',function(){panel.hidden=!panel.hidden;launcher.hidden=!panel.hidden;if(!panel.hidden)input.focus()});
 async function ask(){var text=input.value.trim();if(!text||busy)return;busy=true;input.value='';
-add(text,'user');history.push({role:'user',text:text});
+add(text,'user');
 var pending=add('One moment…','bot');
-try{var r=await fetch(base+'/chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({message:text,history:history.slice(0,-1),vehicleId:vehicleId})});
+try{var payload=history.slice(-20);if(payload.length&&payload[0].role!=='user')payload=payload.slice(1);
+var r=await fetch(base+'/chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({message:text,history:payload,vehicleId:vehicleId})});
 var data=await r.json();if(!r.ok||!data.data)throw new Error('failed');
-pending.textContent=data.data.reply;history.push({role:'assistant',text:data.data.reply});
+pending.textContent=data.data.reply;
+history.push({role:'user',text:text},{role:'assistant',text:data.data.reply});
+while(history.length>20)history.splice(0,2);
+if(data.data.vehicleId)leadVehicle=data.data.vehicleId;
 if(data.data.source){var s=document.createElement('div');s.className='src';s.textContent=data.data.source;pending.appendChild(s)}
-chips(pending,vehicleId);
+chips(pending,leadVehicle);
 }catch(err){pending.textContent='The chat could not answer just now. Please call us or use the contact form, and we will help you.'}
 busy=false;scroll()}
 send.addEventListener('click',ask);
@@ -227,7 +247,7 @@ document.getElementById('chat-lead-send').addEventListener('click',async functio
 var name=document.getElementById('chat-lead-name').value.trim(),contact=document.getElementById('chat-lead-contact').value.trim(),
 err=document.getElementById('chat-lead-error');err.hidden=true;
 var transcript=history.map(function(t){return (t.role==='user'?'Shopper: ':'Store: ')+t.text}).join('\\n').slice(0,6000);
-try{var r=await fetch(base+'/chat/lead',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:name,contact:contact,vehicleId:vehicleId,transcript:transcript})});
+try{var r=await fetch(base+'/chat/lead',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:name,contact:contact,vehicleId:leadVehicle,transcript:transcript})});
 var data=await r.json();if(!r.ok)throw new Error((data.error&&data.error.message)||'failed');
 lead.hidden=true;add('Thank you. Your message has been sent to the store.','bot');
 }catch(e2){err.textContent=e2.message||'Could not send. Please try the contact form.';err.hidden=false}});

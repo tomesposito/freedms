@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import type { VehicleInput } from '@freedms/shared';
 import { MemoryRepositories } from '../src/memory.js';
 import { createHandler } from '../src/handler.js';
+import { gatewayHandler } from '../src/gateway.js';
 import { AssistantBilling } from '../src/assistant-billing.js';
 import type { AssistantMessage, AssistantProvider } from '../src/assistant-provider.js';
 
@@ -83,6 +84,7 @@ test('grounded turn: answer traces to the retrieved record, one credit, source l
   const data = JSON.parse(r.body).data;
   assert.ok(data.reply.includes('$31,995') && data.reply.includes('62,410 miles'), data.reply);
   assert.equal(data.source, 'From the live listing for stock A1.');
+  assert.equal(data.vehicleId, v.id, 'the discussed vehicle rides along for the callback lead');
   assert.equal((await pool()).usedCredits, 1);
   // The tool surface saw only the public allowlist — never cost, recon, location, or notes.
   const seen = (provider as FakeProvider).seenToolResults.join('\n');
@@ -97,7 +99,7 @@ test('cross-tenant isolation: another dealer\'s inventory never reaches a shoppe
   const r = await chat({message: 'Do you have a B-SECRET?'}, 'A');
   assert.equal(r.statusCode, 200, r.body);
   const data = JSON.parse(r.body).data;
-  assert.ok(data.reply.includes('could not find'), data.reply);
+  assert.ok(data.reply.includes('don\'t have that in the store\'s live records'), data.reply);
   assert.equal(data.source, undefined);
   const seen = (provider as FakeProvider).seenToolResults.join('\n');
   assert.ok(!seen.includes('B-SECRET') && !seen.includes('9999900'), seen);
@@ -136,6 +138,31 @@ test('chat lead lands in the right tenant with the vehicle and transcript attach
   assert.equal((await repositories.forTenant('B').crmList('lead')).length, 0);
   assert.equal((await lead({name: 'Shopper', contact: 'shopper@example.com', vehicleId: other.id})).statusCode, 400);
   assert.equal((await lead({name: '', contact: 'shopper@example.com'})).statusCode, 400);
+});
+
+test('an ungrounded answer is never shipped: the server substitutes the honest fallback', async () => {
+  const {add, chat, enableChat, pool} = await setup(new FakeProvider('direct'));
+  await add(); await enableChat();
+  const r = await chat({message: 'Tell me about the F-150.'});
+  assert.equal(r.statusCode, 200, r.body);
+  const data = JSON.parse(r.body).data;
+  assert.ok(data.reply.includes('don\'t have that in the store\'s live records'), data.reply);
+  assert.ok(!data.reply.includes('Direct answer'), data.reply);
+  assert.equal(data.source, undefined);
+  assert.equal((await pool()).usedCredits, 1, 'the fallback is an answered turn, charged once');
+});
+
+test('gateway routes both chat endpoints publicly, and the tenant-wide chat cap holds across visitors', async () => {
+  const {repositories, handler, add, chat, enableChat} = await setup(new FakeProvider('direct'));
+  await add(); await enableChat();
+  // Four active members pool 300 credits, so the rate cap — not the pool —
+  // is what stops the 201st turn.
+  for (const id of ['s1', 's2', 's3']) await repositories.forTenant('A').saveMember({id, name: id, email: `${id}@example.com`}, {tenantId: 'A', userId: id, role: 'staff', active: true, version: 1}, 0, {id: `${id}-event`, tenantId: 'A', actorId: 'admin', aggregateId: id, aggregateVersion: 1, type: 'user.added', occurredAt: start.toISOString(), deliveryStatus: 'pending'});
+  const gateway = gatewayHandler(handler, 'issuer', 'audience');
+  const viaGateway = await gateway({rawPath: '/public/A/site/chat', body: JSON.stringify({message: 'Hello'}), requestContext: {http: {method: 'POST', sourceIp: 'gateway'}}});
+  assert.equal(viaGateway.statusCode, 200, viaGateway.body);
+  for (let i = 0; i < 199; i++) assert.equal((await chat({message: 'Hello'}, 'A', `visitor-${i}`)).statusCode, 200);
+  assert.equal((await chat({message: 'Hello'}, 'A', 'one-more-visitor')).statusCode, 429);
 });
 
 test('unconfigured provider hides the chat even with the toggle on; chat turns are rate limited per visitor', async () => {
