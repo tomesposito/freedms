@@ -27,12 +27,30 @@ function tabStorage(): StoreLike | undefined { return storeNamed('sessionStorage
 function readShared(key: string): string | null {
   const shared = sharedStorage(); if (!shared) return null;
   const value = shared.getItem(key);
-  if (value != null) return value;
+  if (value != null) {
+    // A shared value wins; drop any stale legacy copy in this tab so it
+    // cannot linger past a later sign-out (#218).
+    const tab = tabStorage();
+    if (tab && tab !== shared) tab.removeItem(key);
+    return value;
+  }
   // Migrate a legacy tab-scoped token left by the pre-#190 build.
   const tab = tabStorage();
   if (tab && tab !== shared) {
     const legacy = tab.getItem(key);
-    if (legacy != null) { shared.setItem(key, legacy); tab.removeItem(key); return legacy; }
+    if (legacy != null) {
+      // A sign-out in any tab bumps the shared epoch, and clearSession is
+      // the only epoch writer. A legacy token surviving in another tab
+      // predates that sign-out, so migrating it would revive a session the
+      // user ended (#218). Discard it instead of promoting it.
+      const epoch = sessionEpoch();
+      if (epoch > 0) { for (const k of TOKEN_KEYS) tab.removeItem(k); return null; }
+      shared.setItem(key, legacy); tab.removeItem(key);
+      // A sign-out from another tab may have landed between the epoch
+      // check and the write; if so, undo the migration.
+      if (sessionEpoch() !== epoch) { shared.removeItem(key); return null; }
+      return legacy;
+    }
   }
   return null;
 }
