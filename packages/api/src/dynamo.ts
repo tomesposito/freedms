@@ -17,7 +17,7 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, ScanCommand, TransactWriteCommand, type TransactWriteCommandInput, type ScanCommandOutput } from '@aws-sdk/lib-dynamodb';
 import type { Customer, Lead, CrmEntity, User, Membership, OutboxEvent, Tenant, Vehicle } from '@freedms/shared';
 import { assertBillingLink, type AssistantBillingLink, assertAssistantCommit, assertAssistantPlan, assertAssistantWaitlist, assertAssistantWaitlistRemoved, assertAssistantCycle, assertAssistantLedger, assertMcpGrant, assertIdea, assertMfa, assertWebhookEndpoint, assertFeedConfig, assertVehicleWrites, assertCrmWrites, assertEvent, assertScope, matches, commandSearchSelection, vehiclePage, leadPage, countLeads, serviceBoardKinds, serviceBoardSelection, salesReportSelection, forecastSelection, accountingBalanceSelection, type VehicleQuery, type LeadPage, type RepositoryFactory, type TenantRepository } from './repository.js';
-import { conflict, requireId, requireCycleStart } from './errors.js';
+import { ApiError, conflict, requireId, requireCycleStart } from './errors.js';
 type AvailableRef = Pick<Vehicle, 'id' | 'createdAt'>;
 const availableRef = ({id, createdAt}: Vehicle): AvailableRef => ({id, createdAt});
 // Complement the ISO timestamp bytes for descending lexical order. The high
@@ -669,8 +669,16 @@ export class DynamoRepositories implements RepositoryFactory {
       migrationReport: id => get<MigrationImport>(`MIGRATION-REPORT#${requireId(id)}`),
       migrationVersion: async () => (await get<{version: number}>('MIGRATION#EPOCH'))?.version ?? 0,
       commitMigration: async commit => {
-        const {report, event, writes, expectedVersion} = commit;
+        const {report, event, writes, expectedVersion, guards} = commit;
         assertMigrationCommit(tenantId, commit);
+        // One condition check per guarded vehicle, inside the same
+        // transaction: the deal imports only if the vehicle is still at the
+        // version preparation saw and still unsold (#220). Preparation caps
+        // the batch so these checks fit the 100-item transaction limit.
+        const guardChecks = guards.map(guard => ({ConditionCheck: {TableName: this.table, Key: key(`VEHICLE#${guard.vehicleId}`),
+          ConditionExpression: '#d.#v = :gv AND #d.#s <> :sold',
+          ExpressionAttributeNames: {'#d': 'data', '#v': 'version', '#s': 'status'},
+          ExpressionAttributeValues: {':gv': guard.expectedVersion, ':sold': 'sold'}}}));
         const epochPut = (key: string, version: number) => put(key, {version: version + 1},
           version ? '#d.#v = :v' : 'attribute_not_exists(PK)', version || undefined);
         const refs = writes.flatMap(({record}) => !('kind' in record) && record.status === 'available' ? [availableRef(record)] : []).sort(compareRefs);
@@ -678,6 +686,7 @@ export class DynamoRepositories implements RepositoryFactory {
         // suffix keeps the group separate from the first member's singleton.
         const group = refs.length ? groupKey(refs, report.id) : undefined;
         const items = [
+          ...guardChecks,
           ...(group ? [put(group, refs)] : []),
           epochPut('MIGRATION#EPOCH', expectedVersion),
           put(`MIGRATION-REPORT#${report.id}`, report),
@@ -693,7 +702,21 @@ export class DynamoRepositories implements RepositoryFactory {
           const epoch = await get<{version: number}>('LEADLIST#EPOCH');
           items.push(epochPut('LEADLIST#EPOCH', epoch?.version ?? 0));
         }
-        await transact(items);
+        try {
+          await this.client.send(new TransactWriteCommand({TransactItems: items}));
+        } catch (error) {
+          const reasons = (error as {CancellationReasons?: {Code?: string}[]}).CancellationReasons;
+          if (error instanceof Error && error.name === 'TransactionCanceledException' && Array.isArray(reasons)) {
+            // Guard checks lead the transaction, so a conditional failure in
+            // their slots names the moved vehicle exactly — no re-read that
+            // could blame a vehicle for an unrelated cancellation.
+            if (reasons.slice(0, guardChecks.length).some(reason => reason?.Code === 'ConditionalCheckFailed')) {
+              throw new ApiError(409, 'CONFLICT', 'An open deal requires an unsold vehicle.');
+            }
+            if (reasons.some(reason => reason?.Code === 'ConditionalCheckFailed')) throw conflict();
+          }
+          throw error;
+        }
       },
       appendImport: async (record, event) => { assertScope(tenantId, record); assertEvent(record.id, 1, event, 'vehicle.imported'); await transact([put(`IMPORT#${requireId(record.id)}`, record), eventPut(event)]); },
       imports: () => listRows<InventoryImport>('IMPORT#'),

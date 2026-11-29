@@ -8,7 +8,7 @@ import { choice, customerInput, normalizedPhone, source, stage } from './crm-val
 import { ApiError, missing, requireId } from './errors.js';
 import { parseBody, response, type ApiRequest } from './handler.js';
 import { IMPORT_BODY_LIMIT, parseImportCsv, previewInventory } from './import.js';
-import type { MigrationRecord, TenantRepository } from './repository.js';
+import type { MigrationRecord, MigrationVehicleGuard, TenantRepository } from './repository.js';
 import { dollarCents, invalid, object, onlyKeys, text, vin } from './validation.js';
 import type { VinDecoder } from './vin.js';
 
@@ -125,6 +125,7 @@ async function prepare(entity: MigrationEntity, body: Record<string, unknown>, p
   const raws = data.map(cells => Object.fromEntries(columns.flatMap(({field}, index) => field ? [[field, cells[index]]] : [])));
   const rows: MigrationRow[] = raws.map((_, index) => ({rowNumber: index + 1, status: 'ready', reasons: [], changes: [], values: {}}));
   const records: MigrationRecord[] = [];
+  const guards: MigrationVehicleGuard[] = [];
   const stamp = now.toISOString();
   const base = (recordId: string) => ({id: recordId, tenantId: principal.tenantId, version: 1, createdAt: stamp, updatedAt: stamp});
   const actual: MigrationTotals = {count: 0, ...(entity === 'inventory' || entity === 'deals' ? {amountCents: 0} : {})};
@@ -215,6 +216,9 @@ async function prepare(entity: MigrationEntity, body: Record<string, unknown>, p
                 fiSelections: [], price: amount, down: 0, term: 36, aprBps: 0}],
               workingPencilId: pencilId, status, history: [{status, actorId: principal.userId, timestamp: stamp}]};
             records.push(deal);
+            // The approval transaction re-checks this vehicle's version, so a
+            // sale finalized after this preparation fails the import (#220).
+            if (!guards.some(guard => guard.vehicleId === vehicle.id)) guards.push({vehicleId: vehicle.id, expectedVersion: vehicle.version});
             actual.amountCents! += amount;
           }
         }
@@ -228,12 +232,21 @@ async function prepare(entity: MigrationEntity, body: Record<string, unknown>, p
     }
   }
   actual.count = records.length;
-  const approval = hash(principal.tenantId, principal.userId, fileId, columns, rows, expected, actual);
+  // DynamoDB caps a transaction at 100 items: epoch, report, history and the
+  // migration event (4) plus a record and event per row (2 each) plus one
+  // condition check per guarded vehicle. Reject a deals batch that cannot be
+  // guarded atomically instead of approving it unguarded.
+  if (entity === 'deals' && 4 + 2 * records.length + guards.length > 100) {
+    throw invalid('This deals file is too large to approve safely in one batch. Split the CSV into smaller files.');
+  }
+  // The approval token binds the guarded vehicle versions, so any change to
+  // a linked vehicle after the preview — not just a sale — invalidates it.
+  const approval = hash(principal.tenantId, principal.userId, fileId, columns, rows, expected, actual, guards);
   const preview: MigrationPreview = {entity, columns, fields: Object.keys(aliases[entity]), rows, expected, actual, approval};
   const report: MigrationImport = {id: receiptId(approval), tenantId: principal.tenantId, actorId: principal.userId, createdAt: stamp, entity, columns, rows, expected, actual};
   // Leave headroom for DynamoDB attribute names and envelope overhead.
   if (Buffer.byteLength(JSON.stringify(report)) > 300_000) throw invalid('This audit trail is too large. Split the CSV into smaller files.');
-  return {preview, report, records, version};
+  return {preview, report, records, version, guards};
 }
 
 export async function migrationImport(request: ApiRequest, principal: Principal, repo: TenantRepository, now: Date, decoder: VinDecoder) {
@@ -257,14 +270,19 @@ export async function migrationImport(request: ApiRequest, principal: Principal,
   if (!match[2] && typeof body.approval !== 'string') throw invalid('Preview and approve the migration first.');
   const prepared = await prepare(match[1] as MigrationEntity, body, principal, repo, now, decoder);
   if (prepared.previous) return response(200, {data: prepared.previous});
-  const {preview, report, records, version} = prepared;
+  const {preview, report, records, version, guards} = prepared;
   if (match[2]) return response(200, {data: preview});
-  if (preview.approval !== body.approval) throw new ApiError(409, 'CONFLICT', 'The preview changed. Review it again before approving.');
+  if (preview.approval !== body.approval) {
+    // Name the vehicle reason when a linked vehicle sold after the preview;
+    // it is why this approval can no longer commit.
+    const vehicleReason = preview.rows.flatMap(row => row.reasons).find(text => text === 'An open deal requires an unsold vehicle.');
+    throw new ApiError(409, 'CONFLICT', vehicleReason ?? 'The preview changed. Review it again before approving.');
+  }
   const event = (type: OutboxEvent['type'], aggregateId: string): OutboxEvent => ({
     id: randomUUID(), tenantId: principal.tenantId, actorId: principal.userId, aggregateId, aggregateVersion: 1,
     occurredAt: report.createdAt, type, deliveryStatus: 'pending'
   });
-  await repo.commitMigration({report, expectedVersion: version, event: event('migration.imported', report.id),
+  await repo.commitMigration({report, expectedVersion: version, guards, event: event('migration.imported', report.id),
     writes: records.map(record => ({record, event: event(`${'kind' in record ? record.kind : 'vehicle'}.created`, record.id)}))});
   return response(201, {data: report});
 }
