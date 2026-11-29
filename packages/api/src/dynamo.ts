@@ -1,3 +1,4 @@
+import { assembleFeedRun, splitFeedRun, type FeedDestinationSnapshot } from './feed-snapshot.js';
 import type { MigrationImport, MigrationHistory } from '@freedms/shared';
 import { assertMigrationCommit, migrationHistoryEntry } from './repository.js';
 import { WEBHOOK_DRAIN_PAGE_SIZE, webhookCandidates, type WebhookDrainScope } from './repository.js';
@@ -625,11 +626,45 @@ export class DynamoRepositories implements RepositoryFactory {
       },
       feedConfig: () => get<FeedConfig>('FEEDCONFIG#feed-config'),
       saveFeedConfig: async (record, expectedVersion, event) => { assertFeedConfig(tenantId, record, expectedVersion, event); await transact([put('FEEDCONFIG#feed-config', record, expectedVersion ? '#d.#v = :v' : 'attribute_not_exists(PK)', expectedVersion || undefined), eventPut(event)]); },
-      appendFeedRun: async (record, event) => { assertScope(tenantId, record); assertEvent(record.id, 1, event, 'feed.generated'); const items: TransactWriteCommandInput['TransactItems'] = [put(`FEEDRUN#${requireId(record.id)}`, record), eventPut(event)]; for (const [destination, rows, pointerKey] of [['facebook', record.facebookRows, 'FEEDPUBLISH#current'], ['google', record.googleRows, 'FEEDPUBLISH#google'], ['carsforsale', record.carsforsaleRows, 'FEEDPUBLISH#carsforsale']] as const) { if (rows === undefined) continue; const fingerprint = record.feedFingerprints?.[destination] ?? (destination === 'facebook' ? record.facebookFingerprint : undefined); if (!fingerprint) continue; items.push({Put: {TableName: this.table, Item: {...key(pointerKey), data: {tenantId, runId: record.id, createdAt: record.createdAt, fingerprint}}, ConditionExpression: 'attribute_not_exists(PK) OR #d.#ca <= :ca', ExpressionAttributeNames: {'#d': 'data', '#ca': 'createdAt'}, ExpressionAttributeValues: {':ca': record.createdAt}}}); } await transact(items); },
+      appendFeedRun: async (record, event) => {
+        assertScope(tenantId, record);
+        assertEvent(record.id, 1, event, 'feed.generated');
+        const {core, destinations} = splitFeedRun(record);
+        const runId = requireId(core.id);
+        const items: TransactWriteCommandInput['TransactItems'] = [
+          put(`FEEDRUN#${runId}`, core), eventPut(event),
+          ...destinations.map(snapshot => put(`FEEDDEST#${runId}#${snapshot.destination}`, snapshot)),
+        ];
+        for (const {destination} of destinations) {
+          const fingerprint = core.feedFingerprints?.[destination] ?? (destination === 'facebook' ? core.facebookFingerprint : undefined);
+          if (!fingerprint) continue;
+          const pointerKey = destination === 'facebook' ? 'FEEDPUBLISH#current' : `FEEDPUBLISH#${destination}`;
+          items.push({Put: {
+            TableName: this.table, Item: {...key(pointerKey), data: {tenantId, runId, createdAt: core.createdAt, fingerprint}},
+            ConditionExpression: 'attribute_not_exists(PK) OR #d.#ca <= :ca',
+            ExpressionAttributeNames: {'#d': 'data', '#ca': 'createdAt'}, ExpressionAttributeValues: {':ca': core.createdAt},
+          }});
+        }
+        await transact(items);
+      },
       facebookFeedPointer: () => get<{tenantId: string; runId: string; createdAt: string; fingerprint: string}>('FEEDPUBLISH#current'),
       destinationFeedPointer: (destination: string) => get<{tenantId: string; runId: string; createdAt: string; fingerprint: string}>(destination === 'facebook' ? 'FEEDPUBLISH#current' : `FEEDPUBLISH#${destination}`),
-      feedRuns: () => listRows<FeedRun>('FEEDRUN#'),
-      feedRun: id => get<FeedRun>(`FEEDRUN#${requireId(id)}`),
+      feedRuns: async () => {
+        const cores = await listRows<FeedRun>('FEEDRUN#');
+        if (!cores.length) return cores;
+        // Read the immutable destination items after their cores so concurrent appends cannot leave a partial run in this result.
+        const byRun = new Map<string, FeedDestinationSnapshot[]>();
+        for (const snapshot of await listRows<FeedDestinationSnapshot>('FEEDDEST#')) {
+          const destinations = byRun.get(snapshot.runId);
+          if (destinations) destinations.push(snapshot);
+          else byRun.set(snapshot.runId, [snapshot]);
+        }
+        return cores.map(core => assembleFeedRun(core, byRun.get(core.id)));
+      },
+      feedRun: async id => {
+        const core = await get<FeedRun>(`FEEDRUN#${requireId(id)}`);
+        return core && assembleFeedRun(core, await listRows<FeedDestinationSnapshot>(`FEEDDEST#${id}#`));
+      },
       migrationHistory: () => listRows<MigrationHistory>('MIGRATION-HISTORY#'),
       migrationReport: id => get<MigrationImport>(`MIGRATION-REPORT#${requireId(id)}`),
       migrationVersion: async () => (await get<{version: number}>('MIGRATION#EPOCH'))?.version ?? 0,

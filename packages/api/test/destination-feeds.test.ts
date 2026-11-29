@@ -9,8 +9,8 @@ import { LocalTokens } from '../src/auth.js';
 import { googleRow, googleCsv, googleColumns, carsforsaleRow, carsforsaleCsv, carsforsaleColumns, agreementGatedDestinations } from '../src/destination-feeds.js';
 const start = new Date('2026-11-26T12:00:00Z');
 const input: VehicleInput = {mileage: null, stockNumber: 'S2', vin: '1HGCM82633A004352', year: 2003, make: 'Honda', model: 'Accord', trim: 'EX', status: 'available', listPrice: 1234567, cost: 990000, reconCosts: [{description: 'Internal', amount: 100}], notes: 'Private note', dateStocked: '2026-10-01', location: 'Lot, "A"'};
-async function setup(options?: {appBaseUrl?: string}) {
-  const repositories = new MemoryRepositories(); let now = start;
+async function setup(options?: {appBaseUrl?: string}, repositories: MemoryRepositories | DynamoRepositories = new MemoryRepositories()) {
+  let now = start;
   const tokens = new LocalTokens('test-secret-must-be-at-least-32-characters', () => start.getTime());
   for (const tenantId of ['A', 'B']) await repositories.forTenant(tenantId).provision({id: tenantId, name: tenantId, createdAt: start.toISOString()}, {id: 'user', name: 'Test'}, {tenantId, userId: 'user', role: 'staff', active: true}, {id: 'provision', tenantId, actorId: 'user', aggregateId: tenantId, aggregateVersion: 1, type: 'tenant.created', occurredAt: start.toISOString(), deliveryStatus: 'pending'});
   const handler = createHandler(repositories, {decode: async () => { throw new Error('No network'); }}, () => now, undefined, undefined, undefined, undefined, options);
@@ -19,6 +19,7 @@ async function setup(options?: {appBaseUrl?: string}) {
   const add = async (changes: Partial<VehicleInput> = {}, tenant = 'A') => (await call('/vehicles', 'POST', {...input, ...changes}, tenant)).data;
   return {repositories, handler, raw, call, add, advance: () => { now = new Date(now.getTime() + 1000); }};
 }
+const feedDestinations = ['facebook', 'google', 'carsforsale'] as const;
 const allOn = {...defaultFeedOptions, facebookEnabled: true, googleEnabled: true, carsforsaleEnabled: true, googleStoreCode: 'STORE1'};
 
 test('destination mapping, public serving, isolation, reconciliation and read-only behavior (#205)', async () => {
@@ -162,7 +163,7 @@ test('public destination feeds serve without ever calling feedRuns (#205)', asyn
   }
 });
 
-test('empty destination feeds are header-only and the combined snapshot cap still applies (#205)', async () => {
+test('empty destination rows are preserved and oversized Facebook snapshots are rejected (#205)', async () => {
   const {call, add, repositories} = await setup();
   await call('/feeds/config', 'PUT', allOn);
   const empty = (await call('/feeds/generate', 'POST')).data;
@@ -173,8 +174,11 @@ test('empty destination feeds are header-only and the combined snapshot cap stil
     await repo.create({...v, id, stockNumber: id, location: 'x'.repeat(200)}, {id, tenantId: 'A', actorId: 'user', aggregateId: id, aggregateVersion: 1, type: 'vehicle.created', occurredAt: start.toISOString(), deliveryStatus: 'pending'});
   }
   const before = await repo.events();
-  assert.equal((await call('/feeds/generate', 'POST')).status, 400);
-  assert.equal((await repo.feedRuns()).length, 1); assert.deepEqual(await repo.events(), before);
+  const failure = await call('/feeds/generate', 'POST');
+  assert.equal(failure.status, 400);
+  assert.match(failure.error.message, /^Facebook Marketplace feed snapshot exceeds/);
+  assert.deepEqual(await repo.feedRuns(), [empty]);
+  for (const destination of feedDestinations) assert.equal((await repo.destinationFeedPointer(destination))?.runId, empty.id); assert.deepEqual(await repo.events(), before);
 });
 
 test('Dynamo append writes one bounded pointer per destination in the same transaction (#205)', async () => {
@@ -184,7 +188,7 @@ test('Dynamo append writes one bounded pointer per destination in the same trans
   const run: FeedRun = {id: 'run', tenantId: 'A', actorId: 'user', createdAt: start.toISOString(), formats: ['json'], includedCount: 0, excludedCount: 0, included: [], excluded: [], rows: [], facebookRows: [], googleRows: [], carsforsaleRows: [], feedFingerprints: {facebook: 'fp1', google: 'fp1', carsforsale: 'fp1'}};
   const event: OutboxEvent = {id: 'event', tenantId: 'A', actorId: 'user', aggregateId: run.id, aggregateVersion: 1, type: 'feed.generated', occurredAt: start.toISOString(), deliveryStatus: 'pending'};
   await repo.appendFeedRun(run, event);
-  assert.deepEqual((commands[0] as TransactWriteCommand).input.TransactItems!.map(i => i.Put?.Item?.SK), ['FEEDRUN#run', 'EVENT#event', 'FEEDPUBLISH#current', 'FEEDPUBLISH#google', 'FEEDPUBLISH#carsforsale']);
+  assert.deepEqual((commands[0] as TransactWriteCommand).input.TransactItems!.map(i => i.Put?.Item?.SK), ['FEEDRUN#run', 'EVENT#event', 'FEEDDEST#run#facebook', 'FEEDDEST#run#google', 'FEEDDEST#run#carsforsale', 'FEEDPUBLISH#current', 'FEEDPUBLISH#google', 'FEEDPUBLISH#carsforsale']);
   await repo.destinationFeedPointer('google');
   assert.deepEqual((commands[1] as GetCommand).input.Key, {PK: 'TENANT#A', SK: 'FEEDPUBLISH#google'});
   await repo.destinationFeedPointer('facebook');
@@ -214,3 +218,90 @@ test('configured public origin makes Google and Carsforsale links consumer-ready
   const carsforsale = await handler({path: '/public/A/carsforsale.csv', method: 'GET'});
   assert.equal(carsforsale.statusCode, 200); assert.equal(carsforsale.body, carsforsaleCsv(run.carsforsaleRows));
 });
+
+function localDynamo() {
+  type Item = {PK: string; SK: string; data: unknown};
+  const items = new Map<string, Item>();
+  const store = (item: Item) => items.set(`${item.PK}/${item.SK}`, structuredClone(item));
+  const client = {send: async (command: GetCommand | QueryCommand | TransactWriteCommand) => {
+    if (command instanceof GetCommand) {
+      const {PK, SK} = command.input.Key!;
+      return {Item: structuredClone(items.get(`${PK}/${SK}`))};
+    }
+    if (command instanceof QueryCommand) {
+      const {':pk': pk, ':prefix': prefix} = command.input.ExpressionAttributeValues!;
+      assert.equal(typeof prefix, 'string');
+      return {Items: structuredClone([...items.values()].filter(item => item.PK === pk && item.SK.startsWith(prefix)))};
+    }
+    if (command instanceof TransactWriteCommand) {
+      for (const item of command.input.TransactItems!) {
+        assert.ok(item.Put);
+        store(item.Put.Item as Item);
+      }
+      return {};
+    }
+    throw new Error('Unexpected Dynamo command');
+  }} as unknown as DynamoDBDocumentClient;
+  return {repositories: new DynamoRepositories('table', client), store, items};
+}
+
+for (const adapter of ['Memory', 'Dynamo'] as const) {
+  test(`${adapter}: a snapshot over 300 KB combined publishes all destinations (#215)`, async () => {
+    const dynamo = adapter === 'Dynamo' ? localDynamo() : undefined;
+    const {repositories, call, add, handler} = await setup(undefined, dynamo?.repositories);
+    const repo = repositories.forTenant('A');
+    for (let i = 0; i < 40; i++) {
+      assert.ok(await add({stockNumber: `vehicle-${i}`, listingDescription: 'x'.repeat(4000), photoUrls: ['https://img.test/1', 'https://img.test/2']}));
+    }
+    assert.equal((await call('/feeds/config', 'PUT', allOn)).status, 200);
+    const generated = await call('/feeds/generate', 'POST');
+    assert.equal(generated.status, 201, JSON.stringify(generated.error));
+    const run: FeedRun = generated.data;
+    const {facebookRows, googleRows, carsforsaleRows, ...core} = run;
+    const bytes = (data: unknown) => Buffer.byteLength(JSON.stringify(data));
+    assert.ok(bytes(run) > 300000);
+    for (const rows of [facebookRows, googleRows, carsforsaleRows]) assert.equal(rows?.length, 40);
+    for (const part of [core, facebookRows, googleRows, carsforsaleRows]) assert.ok(bytes(part) < 300000);
+    assert.deepEqual(await repo.feedRun(run.id), run);
+    assert.deepEqual(await repo.feedRuns(), [run]);
+    assert.deepEqual((await call('/feeds/runs')).data, [run]);
+    assert.equal(await repositories.forTenant('B').feedRun(run.id), undefined);
+    assert.deepEqual(await repositories.forTenant('B').feedRuns(), []);
+    for (const destination of feedDestinations) {
+      assert.equal((await repo.destinationFeedPointer(destination))?.runId, run.id);
+      assert.equal(await repositories.forTenant('B').destinationFeedPointer(destination), undefined);
+      assert.equal((await handler({path: `/public/A/${destination}.csv`, method: 'GET'})).statusCode, 200);
+    }
+    if (dynamo) {
+      assert.deepEqual(dynamo.items.get(`TENANT#A/FEEDRUN#${run.id}`)?.data, core);
+      for (const [destination, rows] of [['facebook', facebookRows], ['google', googleRows], ['carsforsale', carsforsaleRows]] as const) {
+        assert.deepEqual(dynamo.items.get(`TENANT#A/FEEDDEST#${run.id}#${destination}`)?.data, {tenantId: 'A', runId: run.id, destination, rows});
+      }
+      const legacy = {
+        ...core, id: 'legacy', includedCount: 1, included: core.included.slice(0, 1), rows: core.rows.slice(0, 1),
+        facebookRows: facebookRows!.slice(0, 1), googleRows: googleRows!.slice(0, 1), carsforsaleRows: carsforsaleRows!.slice(0, 1),
+      };
+      dynamo.store({PK: 'TENANT#A', SK: 'FEEDRUN#legacy', data: legacy});
+      assert.deepEqual(await repo.feedRun(legacy.id), legacy);
+      assert.deepEqual(await repo.feedRuns(), [run, legacy]);
+    }
+  });
+
+  test(`${adapter}: oversized Google snapshot fails before storing the run or pointers (#215)`, async () => {
+    const dynamo = adapter === 'Dynamo' ? localDynamo() : undefined;
+    const {repositories, call, add} = await setup(undefined, dynamo?.repositories);
+    const repo = repositories.forTenant('A');
+    assert.equal((await call('/feeds/config', 'PUT', {...allOn, facebookEnabled: false, carsforsaleEnabled: false})).status, 200);
+    for (let i = 0; i < 65; i++) {
+      assert.ok(await add({stockNumber: `vehicle-${i}`, listingDescription: 'x'.repeat(5000)}));
+    }
+    const before = await repo.events();
+    const failed = await call('/feeds/generate', 'POST');
+    assert.equal(failed.status, 400);
+    assert.match(failed.error.message, /^Google Vehicle Ads feed snapshot exceeds the local 300 KB run limit/);
+    assert.deepEqual(await repo.feedRuns(), []);
+    assert.deepEqual(await repo.events(), before);
+    for (const destination of feedDestinations) assert.equal(await repo.destinationFeedPointer(destination), undefined);
+    if (dynamo) assert.equal([...dynamo.items.values()].filter(item => item.SK.startsWith('FEEDDEST#')).length, 0);
+  });
+}

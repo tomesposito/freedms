@@ -1,3 +1,4 @@
+import { splitFeedRun } from './feed-snapshot.js';
 import { feedExclusion, sortedFeedVehicles } from './feed-selection.js';
 import { buildFacebookRows, feedDestinationFingerprint, feedOptionsFingerprint } from './facebook-feed.js';
 import { agreementGatedDestinations, buildGoogleRows, buildCarsforsaleRows, destinationNames } from './destination-feeds.js';
@@ -11,6 +12,8 @@ import type { TenantRepository } from './repository.js';
 import { toCsv } from './reports.js';
 import { invalid, onlyKeys } from './validation.js';
 export const FEED_BODY_LIMIT = 4096;
+const feedDestinationNames = {facebook: 'Facebook Marketplace', ...destinationNames};
+const feedSnapshotLimit = 300000;
 export function feedOptions(b: Record<string, unknown>): FeedOptions {
   onlyKeys(b, ['formats', 'includedStatuses', 'requirePrice', 'schedule', 'facebookEnabled', 'googleEnabled', 'carsforsaleEnabled', 'googleStoreCode']);
   const choices = <T extends string>(value: unknown, allowed: readonly T[]): T[] => {
@@ -67,7 +70,7 @@ export async function feeds(request: ApiRequest, principal: Principal, repo: Ten
       const current = pointer && config && pointer.fingerprint === fingerprintFor(id) ? pointer : undefined;
       return {id, name, enabled, feedUrl: `${publicBase}/public/${principal.tenantId}/${file}`, lastGeneratedAt: pointer?.createdAt ?? null, vehicleCount: current ? build() : null};
     };
-    const facebook = await status('facebook', 'Facebook Marketplace', config?.facebookEnabled ?? false, 'facebook.csv', () => buildFacebookRows(vehicles, config!, principal.tenantId, dealer, photoBase, publicBase).length);
+    const facebook = await status('facebook', feedDestinationNames.facebook, config?.facebookEnabled ?? false, 'facebook.csv', () => buildFacebookRows(vehicles, config!, principal.tenantId, dealer, photoBase, publicBase).length);
     const destinations = [facebook,
       await status('google', destinationNames.google, config?.googleEnabled ?? false, 'google.csv', () => buildGoogleRows(vehicles, config!, principal.tenantId, dealer, photoBase, publicBase).length),
       await status('carsforsale', destinationNames.carsforsale, config?.carsforsaleEnabled ?? false, 'carsforsale.csv', () => buildCarsforsaleRows(vehicles, config!, principal.tenantId, dealer, photoBase, publicBase).length)];
@@ -90,8 +93,14 @@ export async function feeds(request: ApiRequest, principal: Principal, repo: Ten
     ...(options.googleEnabled ? {googleRows: buildGoogleRows(vehicles, options, principal.tenantId, dealerName, photoBase, publicBase)} : {}),
     ...(options.carsforsaleEnabled ? {carsforsaleRows: buildCarsforsaleRows(vehicles, options, principal.tenantId, dealerName, photoBase, publicBase)} : {}),
     ...(options.facebookEnabled || options.googleEnabled || options.carsforsaleEnabled ? {feedFingerprints: {facebook: feedDestinationFingerprint(options, 'facebook'), google: feedDestinationFingerprint(options, 'google'), carsforsale: feedDestinationFingerprint(options, 'carsforsale')}} : {})};
-  // Keep the immutable snapshot safely below Dynamo's 400 KB item limit in both adapters.
-  if (Buffer.byteLength(JSON.stringify(run)) > 300000) throw invalid('Feed snapshot exceeds the local 300 KB run limit. Narrow the included statuses or reduce inventory before generating.');
+  // Keep each immutable snapshot item safely below Dynamo's 400 KB limit.
+  const {core, destinations} = splitFeedRun(run);
+  if (Buffer.byteLength(JSON.stringify(core)) > feedSnapshotLimit) throw invalid('Feed snapshot exceeds the local 300 KB run limit. Narrow the included statuses or reduce inventory before generating.');
+  for (const snapshot of destinations) {
+    if (Buffer.byteLength(JSON.stringify(snapshot)) > feedSnapshotLimit) {
+      throw invalid(`${feedDestinationNames[snapshot.destination]} feed snapshot exceeds the local 300 KB run limit. Narrow the included statuses or reduce inventory before generating.`);
+    }
+  }
   await repo.appendFeedRun(run, event('feed.generated', run.id));
   // Local behavioral log only: no vendor/network sends for listing generation.
   try { await track(repo, principal, now, {event: 'feed_generated'}, async () => {}); } catch { /* Saved downloads remain usable. */ }
