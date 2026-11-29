@@ -304,7 +304,7 @@ test('Dynamo signup writes identity, acceptance and metadata event in one condit
   await localSession(JSON.stringify({...payload(), invites: []}), new DynamoRepositories('table', client), s.tokens, now);
   assert.equal(commands.length, 1); assert.ok(commands[0] instanceof TransactWriteCommand);
   const items = commands[0].input.TransactItems!;
-  assert.equal(items.length, 6);
+  assert.equal(items.length, 7);
   const record = items.find(i => i.Put?.Item?.SK === 'TERMS-ACCEPTANCE#signup')!.Put!.Item!.data;
   assert.equal(record.email, 'owner@example.test');
   assert.ok(items.every((i: any) => i.Put.Item.PK === `TENANT#${record.tenantId}` && i.Put.ConditionExpression === 'attribute_not_exists(PK)'));

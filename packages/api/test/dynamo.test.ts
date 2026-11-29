@@ -19,13 +19,15 @@ test('Dynamo uses tenant partition keys for every read and follows all list page
 });
 test('Dynamo mutations send the business row and event together, with optimistic conditions', async () => {
   const commands: TransactWriteCommand[] = [];
-  const client = {send: async (command: TransactWriteCommand) => { commands.push(command); return {}; }} as unknown as DynamoDBDocumentClient;
+  const client = {send: async (command: TransactWriteCommand | GetCommand) => {
+    if (command instanceof GetCommand) return {Item: {data: {...vehicle, version: commands.length}}};
+    commands.push(command); return {}; }} as unknown as DynamoDBDocumentClient;
   const repo = new DynamoRepositories('table', client).forTenant('A');
   await repo.create(vehicle, event);
   await repo.update({...vehicle, version: 2}, 1, {...event, id: 'e2', aggregateVersion: 2, type: 'vehicle.updated'});
   await repo.delete('v', 2, {...event, id: 'e3', aggregateVersion: 3, type: 'vehicle.deleted'});
   for (const command of commands) {
-    assert.ok(command instanceof TransactWriteCommand); const items = command.input.TransactItems!; assert.equal(items.length, 2);
+    assert.ok(command instanceof TransactWriteCommand); const items = command.input.TransactItems!; assert.equal(items.length, 3);
     assert.equal(items[1].Put?.Item?.PK, 'TENANT#A'); assert.match(items[1].Put?.Item?.SK, /^EVENT#/);
     assert.equal((items[0].Put?.Item ?? items[0].Delete?.Key)?.PK, 'TENANT#A');
   }
@@ -73,7 +75,9 @@ test('Dynamo CRM reads remain partition-bound and customer/lead/event writes for
 
 test('Dynamo desking/settings use scoped keys and mixed sold writes are one conditional transaction', async () => {
   const commands: (GetCommand | QueryCommand | TransactWriteCommand)[] = [];
-  const client = {send: async (command: GetCommand | QueryCommand | TransactWriteCommand) => { commands.push(command); return {}; }} as unknown as DynamoDBDocumentClient;
+  const client = {send: async (command: GetCommand | QueryCommand | TransactWriteCommand) => { commands.push(command);
+    if (command instanceof GetCommand && command.input.Key?.SK === 'VEHICLE#v') return {Item: {data: vehicle}};
+    return {}; }} as unknown as DynamoDBDocumentClient;
   const repo = new DynamoRepositories('table', client).forTenant('A');
   await repo.crmGet('deal', 'd'); await repo.crmGet('settings', 'workspace'); await repo.crmList('deal');
   assert.deepEqual(commands.slice(0, 2).map(c => (c as GetCommand).input.Key), [{PK: 'TENANT#A', SK: 'DEAL#d'}, {PK: 'TENANT#A', SK: 'SETTINGS#workspace'}]);
@@ -88,8 +92,9 @@ test('Dynamo desking/settings use scoped keys and mixed sold writes are one cond
   const vehicles = [{record: {...vehicle, version: 2, status: 'sold' as const}, expectedVersion: 1, event: {...event, id: 'ev', aggregateVersion: 2, type: 'vehicle.updated' as const}}];
   await repo.crmWrite(writes, vehicles);
   const items = (commands.at(-1) as TransactWriteCommand).input.TransactItems!;
-  assert.equal(items.length, 7); assert.ok(items.every(i => i.Put?.Item?.PK === 'TENANT#A'));
-  assert.deepEqual(items.filter(i => !i.Put?.Item?.SK.startsWith('EVENT#')).map(i => i.Put?.ExpressionAttributeValues?.[':v']), [undefined, 1, 2, 1]);
+  assert.equal(items.length, 8); assert.ok(items.every(i => (i.Put?.Item ?? i.Delete?.Key)?.PK === 'TENANT#A'));
+  assert.ok(items.some(i => i.Delete?.Key?.SK.startsWith('AVAILABLE#')));
+  assert.deepEqual(items.filter(i => i.Put && !i.Put.Item?.SK.startsWith('EVENT#')).map(i => i.Put?.ExpressionAttributeValues?.[':v']), [undefined, 1, 2, 1]);
   const count = commands.length;
   await assert.rejects(repo.crmWrite([{...settingsWrite, record: {...settings, tenantId: 'B'}}]), /scope/);
   await assert.rejects(repo.crmWrite(writes, [{...vehicles[0], record: {...vehicles[0].record, tenantId: 'B'}}]), /scope/);
@@ -185,7 +190,8 @@ test('Audit outbox pagination and privacy reads stay in the authenticated tenant
 
 test('Dynamo vehicle pages filter and sort across all query pages before slicing', async () => {
   let calls = 0;
-  const client = {send: async (command: QueryCommand) => {
+  const client = {send: async (command: QueryCommand | GetCommand) => {
+    if (command instanceof GetCommand) { assert.equal(command.input.Key?.SK, 'AVAILABLE-INDEX#ready'); return {}; }
     assert.equal(command.input.ExpressionAttributeValues?.[':pk'], 'TENANT#A');
     assert.equal(command.input.ExpressionAttributeValues?.[':prefix'], 'VEHICLE#');
     calls++;
@@ -412,4 +418,109 @@ test('Dynamo invite scrub is a same-version conditional put that requires a stor
   const conflicted = Object.assign(new Error('busy'), {name: 'TransactionConflictException'});
   const busy = {send: async () => { throw conflicted; }} as unknown as DynamoDBDocumentClient;
   assert.equal(await new DynamoRepositories('table', busy).forTenant('A').scrubInvite(invite), false);
+});
+
+test('available index bounds hosted reads as sold history grows and stays in sync with vehicle writes', async () => {
+  const {MemoryRepositories} = await import('../src/memory.js');
+  const {createHandler} = await import('../src/handler.js');
+  const {searchPublicInventory} = await import('../src/site-chat.js');
+  type Item = NonNullable<PutCommand['input']['Item']>;
+  const table = new Map<string, Item>();
+  const store = (item: Item) => table.set(item.PK + '/' + item.SK, item);
+  const queries: QueryCommand[] = [];
+  const transactions: TransactWriteCommand[] = [];
+  const client = {send: async (command: GetCommand | QueryCommand | TransactWriteCommand | PutCommand) => {
+    if (command instanceof GetCommand) {
+      const key = command.input.Key!;
+      assert.equal(command.input.ConsistentRead, true);
+      return {Item: table.get(key.PK + '/' + key.SK)};
+    }
+    if (command instanceof PutCommand) { store(command.input.Item!); return {}; }
+    if (command instanceof QueryCommand) {
+      queries.push(command);
+      const values = command.input.ExpressionAttributeValues!;
+      const rows = [...table.values()].filter(row => row.PK === values[':pk'] && row.SK.startsWith(values[':prefix'])
+        && row.SK > (command.input.ExclusiveStartKey?.SK ?? '')).sort((a, b) => a.SK < b.SK ? -1 : 1);
+      const items = rows.slice(0, Math.min(2, command.input.Limit ?? Infinity));
+      const last = items.at(-1);
+      return {Items: items, LastEvaluatedKey: items.length < rows.length && last ? {PK: last.PK, SK: last.SK} : undefined};
+    }
+    transactions.push(command);
+    const keys = new Set<string>();
+    for (const action of command.input.TransactItems!) {
+      const row = (action.Put?.Item ?? action.Delete?.Key ?? action.Update?.Key ?? action.ConditionCheck?.Key)!;
+      const key = row.PK + '/' + row.SK;
+      assert.ok(!keys.has(key)); keys.add(key);
+      if (action.Put) store(row);
+      if (action.Delete) table.delete(key);
+      if (action.Update) {
+        const item = table.get(key)!;
+        assert.deepEqual(item.availableRefs, action.Update.ExpressionAttributeValues?.[':refs']);
+        item.availableRefs = action.Update.ExpressionAttributeValues?.[':remaining'];
+      }
+    }
+    assert.ok(keys.size <= 100);
+    return {};
+  }} as unknown as DynamoDBDocumentClient;
+  const dynamo = new DynamoRepositories('table', client);
+  const memory = new MemoryRepositories();
+  const repo = dynamo.forTenant('A');
+  const legacy = {...vehicle, id: 'legacy'};
+  store({PK: 'TENANT#A', SK: 'VEHICLE#legacy', data: legacy});
+  assert.deepEqual(await repo.featuredAvailable(), [legacy]);
+  await dynamo.backfillAvailable('A');
+  assert.deepEqual(await repo.featuredAvailable(), [legacy]);
+  await repo.delete('legacy', 1, {...event, aggregateId: 'legacy', aggregateVersion: 2, type: 'vehicle.deleted'});
+  const tenant = {id: 'A', name: 'Dealer A', createdAt: vehicle.createdAt};
+  store({PK: 'TENANT#A', SK: 'PROFILE', data: tenant});
+  await memory.forTenant('A').provision(tenant, {id: 'owner', name: 'Owner'}, {tenantId: 'A', userId: 'owner', role: 'admin', active: true},
+    {...event, aggregateId: 'A', type: 'tenant.created'});
+  const make = (id: string, day: number) => ({...vehicle, id, stockNumber: id, createdAt: new Date(Date.UTC(2026, 9, day)).toISOString()});
+  for (const v of [make('z', 20), make('b', 21), make('a', 21), make('a0', 21), make('c', 19)]) {
+    for (const factory of [memory, dynamo]) await factory.forTenant('A').create(v, {...event, id: 'create-' + v.id, aggregateId: v.id});
+  }
+  await dynamo.forTenant('B').create({...make('foreign', 22), tenantId: 'B'}, {...event, aggregateId: 'foreign', tenantId: 'B'});
+  const args = [{decode: async () => { throw new Error('offline'); }}, () => new Date(vehicle.createdAt)] as const;
+  const hosted = createHandler(dynamo, ...args);
+  const local = createHandler(memory, ...args);
+  for (const soldCount of [0, 200]) {
+    for (let i = 0; i < soldCount; i++) await repo.create({...make('sold' + i, 22), status: 'sold'},
+      {...event, id: 'sale' + i, aggregateId: 'sold' + i});
+    for (const [path, pages] of [['/public/A/site/', 2], ['/public/A/site/inventory', 3], ['/public/A/inventory.json', 3]] as const) {
+      queries.length = 0;
+      const request = {method: 'GET', path};
+      const actual = await hosted(request);
+      assert.equal(actual.statusCode, 200);
+      assert.equal(actual.body, (await local(request)).body);
+      assert.equal(queries.length, pages);
+      assert.ok(queries.every(q => q.input.ExpressionAttributeValues?.[':prefix'] === 'AVAILABLE#' &&
+        q.input.ExpressionAttributeValues[':pk'] === 'TENANT#A'));
+      if (pages === 2) assert.deepEqual(queries.map(q => q.input.Limit), [3, 1]);
+    }
+    queries.length = 0;
+    assert.deepEqual(await searchPublicInventory(repo, ''), await searchPublicInventory(memory.forTenant('A'), ''));
+    assert.equal(queries.length, 3);
+    assert.ok(queries.every(q => q.input.ExpressionAttributeValues?.[':prefix'] === 'AVAILABLE#'));
+  }
+
+  const imported = Array.from({length: 47}, (_, i) => make('imp' + String(i).padStart(2, '0'), 23));
+  await repo.commitMigration({report: {tenantId: 'A', actorId: 'owner', id: 'import', entity: 'inventory', columns: [], rows: [],
+    expected: {count: 47}, actual: {count: 47}, createdAt: vehicle.createdAt}, expectedVersion: 0,
+    event: {...event, id: 'imported', aggregateId: 'import', type: 'migration.imported'},
+    writes: imported.map(record => ({record, event: {...event, id: 'create-' + record.id, aggregateId: record.id}}))});
+  assert.deepEqual(await repo.featuredAvailable(), imported.slice(0, 3));
+  const edit = (v: Vehicle, version: number) => ({...event, type: 'vehicle.updated' as const,
+    aggregateId: v.id, aggregateVersion: version, id: 'edit-' + v.id + '-' + version});
+  const changed = {...imported[1], version: 2, stockNumber: 'edited'};
+  await repo.update(changed, 1, edit(changed, 2));
+  await repo.crmWrite([{record: {kind: 'settings', id: 'workspace', tenantId: 'A', version: 1, createdAt: vehicle.createdAt,
+    updatedAt: vehicle.updatedAt, taxRateBps: 0, taxTradeDifference: false, docFee: 0},
+    expectedVersion: 0, event: {...event, id: 'settings', type: 'settings.created', aggregateId: 'workspace'}}],
+    [{record: {...imported[0], status: 'sold', version: 2}, expectedVersion: 1, event: edit(imported[0], 2)}]);
+  assert.deepEqual(await repo.featuredAvailable(), [changed, imported[2], imported[3]]);
+  await repo.update({...imported[0], version: 3}, 2, edit(imported[0], 3));
+  await repo.delete(imported[2].id, 1, {...event, id: 'delete', type: 'vehicle.deleted', aggregateId: imported[2].id, aggregateVersion: 2});
+  assert.deepEqual((await repo.featuredAvailable()).map(v => v.id), ['imp00', 'imp01', 'imp03']);
+  assert.equal((await repo.listPage({status: 'available', limit: 1, offset: 3})).total, 51);
+  assert.ok(transactions.at(-1)?.input.TransactItems?.some(i => i.Put?.Item?.SK === 'EVENT#delete'));
 });

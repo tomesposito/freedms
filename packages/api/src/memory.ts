@@ -402,6 +402,7 @@ export class MemoryRepositories implements RepositoryFactory {
       membership: async id => structuredClone(s.memberships.get(id)),
       tenant: async () => structuredClone(s.tenant),
       list: async query => structuredClone([...s.vehicles.values()].filter(v => matches(v, query))),
+      featuredAvailable: async () => structuredClone(vehiclePage([...s.vehicles.values()].filter(v => v.status === 'available'), {limit: 3, offset: 0}).vehicles),
       listPage: async query => {
         const page = vehiclePage([...s.vehicles.values()].filter(v => matches(v, query)), query);
         return {...page, vehicles: structuredClone(page.vehicles)};

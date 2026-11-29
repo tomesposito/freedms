@@ -305,7 +305,7 @@ test('Dynamo MCP subject bindings are conditional, atomic, and resolved without 
   await repo.forTenant('A').provision({id: 'A', name: 'A', createdAt: now.toISOString()}, {id: 'subject', name: 'Admin'}, member,
     {id: 'event', tenantId: 'A', actorId: 'subject', aggregateId: 'A', aggregateVersion: 1, type: 'tenant.created', occurredAt: now.toISOString(), deliveryStatus: 'pending'});
   const items = (commands[0] as InstanceType<typeof TransactWriteCommand>).input.TransactItems!;
-  assert.equal(items.length, 5); assert.equal(items[0].Put?.Item?.PK, 'SUBJECT#subject');
+  assert.equal(items.length, 6); assert.equal(items[0].Put?.Item?.PK, 'SUBJECT#subject');
   assert.equal(items[0].Put?.ExpressionAttributeValues?.[':tenant'], 'A'); assert.ok(items[0].Put?.ConditionExpression?.includes('attribute_not_exists'));
   assert.ok(items.some(i => i.Put?.Item?.SK === 'MEMBER#subject')); assert.ok(items.some(i => i.Put?.Item?.SK === 'EVENT#event'));
   assert.equal(await repo.tenantForSubject('subject'), 'A');

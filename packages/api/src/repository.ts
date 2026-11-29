@@ -111,6 +111,7 @@ export interface TenantRepository {
   membership(userId: string): Promise<Membership | undefined>;
   tenant(): Promise<Tenant | undefined>;
   list(query: VehicleQuery): Promise<Vehicle[]>;
+  featuredAvailable(): Promise<Vehicle[]>;
   listPage(query: VehicleQuery & {limit: number; offset: number}): Promise<{vehicles: Vehicle[]; total: number}>;
   get(id: string): Promise<Vehicle | undefined>;
   create(vehicle: Vehicle, event: OutboxEvent): Promise<void>;

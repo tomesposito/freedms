@@ -139,7 +139,7 @@ export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps)
     } else {
       // Home: featured vehicles come from a bounded page query (the three
       // newest available), never a full inventory read (#170).
-      const featured = publiclyVisibleVehicles((await repo.listPage({status: 'available', limit: 3, offset: 0})).vehicles)
+      const featured = publiclyVisibleVehicles(await repo.featuredAvailable())
         .sort((a, b) => a.stockNumber.localeCompare(b.stockNumber) || a.id.localeCompare(b.id));
       schemaVehicles = featured;
       content = `<section class="hero"><h1>Used cars, priced plainly.</h1><p>Every car on this page is on our lot today, at the price shown. Browse live inventory at ${e(s.storeName)}.</p>${search}</section><section class="sec"><h2>Featured vehicles</h2>${cards(featured)}</section><div class="strip"><div><b>Real prices</b>Prices update when we change them in the store.</div><div><b>Know your vehicle</b>Ask us about condition, inspection, and vehicle history.</div><div><b>Here to help</b>Send a question from any vehicle page, or visit the store.</div></div>`;
