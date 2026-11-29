@@ -9,7 +9,7 @@ import { ApiError, requireId } from './errors.js';
 import { invalid, object, onlyKeys } from './validation.js';
 import { parseBody, response, type ApiRequest, type ApiResponse } from './handler.js';
 import { tools } from './mcp/tools.js';
-import { executeTool } from './mcp/execute.js';
+import { executeTool, type ToolResult } from './mcp/execute.js';
 
 const surfaces = ['vehicle', 'contact', 'lead', 'deal', 'vehicles', 'leads', 'contacts'] as const;
 export type AssistantContext = {surface: typeof surfaces[number]; id?: string};
@@ -93,6 +93,31 @@ function cleanupProposals(customers: Customer[], leads: LeadView[], now: Date): 
   return result;
 }
 class SkillStop extends Error {}
+// A version conflict is the one write error that proves the write did not
+// land: the record moved first, so the versioned PUT was rejected outright.
+function isConflict(result: ToolResult): boolean {
+  try { return (JSON.parse(result.content[0]?.text ?? '') as {error?: {code?: unknown}}).error?.code === 'CONFLICT'; }
+  catch { return false; }
+}
+// #219 reconciliation: the only skill write is update_customer, a versioned
+// PUT — it landed iff the record now sits at the sent version + 1 with the
+// sent fields. Any other outcome (old version, a different writer's change,
+// an unreadable record) cannot prove the write landed, so the caller keeps
+// the time-limit result and charges nothing. Residual ambiguity: a second,
+// identical apply for the same record racing this one is indistinguishable
+// from this write landing — the dealer's requested change is in the data
+// either way, and a conflict-settled attempt never reaches this re-read.
+async function reconcileSkillWrite(name: string, args: Record<string, unknown>, claims: AuthClaims, execute: Execute): Promise<ToolResult | typeof expired> {
+  if (name !== 'update_customer') return expired;
+  const read = tools.find(t => t.name === 'get_customer')!;
+  const result = await executeTool(read, {id: args.id}, claims, execute);
+  if (result.isError) return expired;
+  const record = (result.structuredContent as {data?: Record<string, unknown>})?.data;
+  if (!record || record.version !== (args.version as number) + 1) return expired;
+  const {id: _id, version: _version, ...sent} = args;
+  if (Object.entries(sent).some(([key, value]) => JSON.stringify(record[key]) !== JSON.stringify(value))) return expired;
+  return {isError: false, content: [{type: 'text', text: JSON.stringify({data: record})}], structuredContent: {data: record}};
+}
 const dealHistory = (deals: DealView[]) => `Deal history: ${deals.length} deal(s).${deals.map(d => `\n${d.type}: ${d.status}`).join('')}`;
 export async function assistantSkillsEndpoint(request: ApiRequest, principal: Principal, entitlement: AssistantEntitlement, execute: Execute, now: Date, provider?: AssistantProvider, imageEditor?: PhotoPrepImageEditor, clock: () => number = () => performance.now()) {
   if (entitlement instanceof AssistantBilling) await entitlement.requireEntitlement(principal);
@@ -143,10 +168,34 @@ export async function assistantSkillsEndpoint(request: ApiRequest, principal: Pr
     } else stop = meter?.stop(price);
     if (stop) throw new SkillStop(stop);
     if (remainingWork() <= 0) throw new SkillStop(timeLimit);
-    const result = await withinAssistantBudget(() => executeTool(tools.find(t => t.name === name)!, args, request.claims!, execute, {signal: controller.signal}), remainingWork(), () => controller.abort());
-    // Chat parity: a result that lands after the work deadline is not charged
-    // or reported as completed work; the time-limit reply covers it.
-    if (result === expired || remainingWork() < 0) { controller.abort(); throw new SkillStop(timeLimit); }
+    // Keep the underlying execution: a race expiry abandons the wait, not the
+    // work — a write dispatched before the deadline can still commit (#219).
+    let execution: Promise<ToolResult> | undefined;
+    let result = await withinAssistantBudget(() => (execution = executeTool(tools.find(t => t.name === name)!, args, request.claims!, execute, {signal: controller.signal})), remainingWork(), () => controller.abort());
+    if (result === expired || remainingWork() < 0) {
+      // Reads: a result that lands after the work deadline is not charged or
+      // reported as completed work; the time-limit reply covers it.
+      if (price.actionClass !== 'write') { controller.abort(); throw new SkillStop(timeLimit); }
+      // Writes (#219): reconcile before reporting. A result already in hand
+      // settles the question; a race expiry gets the settlement reserve to
+      // land; after that, re-read the record and compare version and fields.
+      // A late error also goes to the re-read unless it is a version
+      // conflict: a transaction can commit and lose its acknowledgement, so
+      // an error alone cannot prove the write did not land. The re-read is
+      // bounded by the settlement reserve so it never holds the response
+      // open by itself. Anything unproven keeps the time-limit result —
+      // no report, no charge.
+      if (result === expired) result = await withinAssistantBudget(() => execution!, totalRemaining());
+      if (result === expired || (result.isError && !isConflict(result))) {
+        const reconciled = await withinAssistantBudget(() => reconcileSkillWrite(name, args as Record<string, unknown>, request.claims!, execute), ASSISTANT_SETTLEMENT_RESERVE_MS);
+        if (reconciled !== expired) result = reconciled;
+      }
+      if (result === expired || result.isError) { controller.abort(); throw new SkillStop(timeLimit); }
+      // The write landed after the work deadline: fall through so it is
+      // reported and charged like any settled write — or named
+      // executed-but-unsettled by the settlement path when its charge
+      // cannot be confirmed in the remaining budget.
+    }
     transcript.push({tool: name, ok: !result.isError});
     if (result.isError) throw new SkillStop(`Could not complete ${name.replace(/_/g, ' ')}. No further actions ran.`);
     onExecuted?.();

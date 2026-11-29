@@ -254,6 +254,114 @@ test('a skill tool that completes after the work deadline is not charged or repo
   assert.equal(data.creditsUsed, 0);
   assert.equal((await s.repo.assistantLedger('2026-11-04')).length, 0);
 });
+// #219: a skill write that lands after the work deadline must be reported and
+// charged — the dealer was told it timed out while the change took effect.
+type FakeResponse = {statusCode: number; headers: object; body: string};
+const ok = (data: unknown): FakeResponse => ({statusCode: 200, headers: {}, body: JSON.stringify({data})});
+const applyPhoneFix = async (s: Awaited<ReturnType<typeof setup>>, execute: (customer: Customer, request: {method: string}) => Promise<FakeResponse>, clock: () => number) => {
+  const c = await s.addCustomer();
+  await s.req('/assistant/pool');
+  const billing = new AssistantBilling(s.repo, () => date);
+  const proposal = customerProposals(c).find(p => p.kind === 'fix' && p.field === 'phone')!;
+  const result = await assistantSkillsEndpoint({method: 'POST', path: '/assistant/skills/apply', claims: auth(),
+    body: JSON.stringify({skill: 'clean_record', surface: 'contact', id: c.id, accepted: [proposal.proposalId]})},
+    {tenantId: 'A', userId: 'user-A', role: 'admin'}, billing, ((request: {method: string}) => execute(c, request)) as never, date, undefined, undefined, clock);
+  return {c, proposal, data: JSON.parse(result.body).data};
+};
+test('a skill write that completes after the work deadline is reported and charged', async () => {
+  const s = await setup();
+  let now = 0;
+  const {proposal, data} = await applyPhoneFix(s, async (c, request) => {
+    if (request.method === 'GET') return ok(c);
+    now = skillWorkBudget + 1;
+    return ok({...c, phone: '(212) 555-1234', version: c.version + 1});
+  }, () => now);
+  assert.deepEqual(data.applied, [proposal.proposalId]);
+  assert.deepEqual(data.transcript, [{tool: 'get_customer', ok: true}, {tool: 'update_customer', ok: true}]);
+  assert.equal(data.creditsUsed, 3);
+  assert.match(data.reply, /Applied 1 selected change\(s\)/);
+  assert.deepEqual((await s.repo.assistantLedger('2026-11-04')).map(r => r.action), ['skill:clean_record:get_customer', 'skill:clean_record:update_customer']);
+});
+test('a skill write whose deadline race expires but lands in the reserve is reported and charged', {timeout: 10000}, async () => {
+  const s = await setup();
+  let now = 0;
+  const {proposal, data} = await applyPhoneFix(s, async (c, request) => {
+    // The read leaves 10ms of work budget, so the write's race really expires;
+    // the write itself lands 60ms later, inside the settlement reserve.
+    if (request.method === 'GET') { now = skillWorkBudget - 10; return ok(c); }
+    const landed = {...c, phone: '(212) 555-1234', version: c.version + 1};
+    return new Promise(resolve => setTimeout(() => resolve(ok(landed)), 60));
+  }, () => now);
+  assert.deepEqual(data.applied, [proposal.proposalId]);
+  assert.deepEqual(data.transcript, [{tool: 'get_customer', ok: true}, {tool: 'update_customer', ok: true}]);
+  assert.equal(data.creditsUsed, 3);
+  assert.deepEqual((await s.repo.assistantLedger('2026-11-04')).map(r => r.action), ['skill:clean_record:get_customer', 'skill:clean_record:update_customer']);
+});
+test('a skill write that never settles in budget is reported when the re-read proves it landed', {timeout: 10000}, async () => {
+  const s = await setup();
+  let now = 0, gets = 0;
+  const {proposal, data} = await applyPhoneFix(s, async (c, request) => {
+    if (request.method === 'GET') {
+      gets++;
+      if (gets === 1) now = skillWorkBudget - 10;
+      return ok(gets === 1 ? c : {...c, phone: '(212) 555-1234', version: c.version + 1});
+    }
+    // The write starts inside the work budget but never settles; by the time
+    // the reserve wait runs, only 100ms of total budget remains for it.
+    now = ASSISTANT_TURN_BUDGET_MS - 100;
+    return new Promise(() => {});
+  }, () => now);
+  assert.deepEqual(data.applied, [proposal.proposalId]);
+  assert.deepEqual(data.transcript, [{tool: 'get_customer', ok: true}, {tool: 'update_customer', ok: true}]);
+  assert.equal(data.creditsUsed, 3);
+  assert.deepEqual((await s.repo.assistantLedger('2026-11-04')).map(r => r.action), ['skill:clean_record:get_customer', 'skill:clean_record:update_customer']);
+});
+test('a skill write that never settles and did not land on re-read is not reported or charged', {timeout: 10000}, async () => {
+  const s = await setup();
+  let now = 0;
+  let gets = 0;
+  const {proposal, data} = await applyPhoneFix(s, async (c, request) => {
+    if (request.method === 'GET') { gets++; if (gets === 1) now = skillWorkBudget - 10; return ok(c); }
+    now = ASSISTANT_TURN_BUDGET_MS - 100;
+    return new Promise(() => {});
+  }, () => now);
+  assert.deepEqual(data.applied, []);
+  assert.deepEqual(data.transcript, [{tool: 'get_customer', ok: true}]);
+  assert.equal(data.creditsUsed, 1);
+  assert.match(data.reply, /ran out of time/);
+  assert.deepEqual((await s.repo.assistantLedger('2026-11-04')).map(r => r.action), ['skill:clean_record:get_customer']);
+  assert.ok(proposal.proposalId);
+});
+test('a skill write that errors late but landed on re-read is reported and charged', async () => {
+  const s = await setup();
+  let now = 0, gets = 0;
+  const {proposal, data} = await applyPhoneFix(s, async (c, request) => {
+    if (request.method === 'GET') { gets++; return ok(gets === 1 ? c : {...c, phone: '(212) 555-1234', version: c.version + 1}); }
+    // The transaction committed but its acknowledgement was lost: a late 500.
+    now = skillWorkBudget + 1;
+    return {statusCode: 500, headers: {}, body: JSON.stringify({error: {code: 'INTERNAL', message: 'The operation could not be completed.'}})};
+  }, () => now);
+  assert.deepEqual(data.applied, [proposal.proposalId]);
+  assert.deepEqual(data.transcript, [{tool: 'get_customer', ok: true}, {tool: 'update_customer', ok: true}]);
+  assert.equal(data.creditsUsed, 3);
+  assert.deepEqual((await s.repo.assistantLedger('2026-11-04')).map(r => r.action), ['skill:clean_record:get_customer', 'skill:clean_record:update_customer']);
+});
+test('a skill write rejected with a late version conflict is not reconciled or charged', async () => {
+  const s = await setup();
+  let now = 0, gets = 0;
+  const {data} = await applyPhoneFix(s, async (c, request) => {
+    if (request.method === 'GET') { gets++; return ok(gets === 1 ? c : {...c, phone: '(212) 555-1234', version: c.version + 1}); }
+    now = skillWorkBudget + 1;
+    return {statusCode: 409, headers: {}, body: JSON.stringify({error: {code: 'CONFLICT', message: 'This record changed. Reload it before saving again.'}})};
+  }, () => now);
+  // The conflict proves this attempt did not land, so no re-read happens even
+  // though the record now shows another writer's identical change.
+  assert.equal(gets, 1);
+  assert.deepEqual(data.applied, []);
+  assert.deepEqual(data.transcript, [{tool: 'get_customer', ok: true}]);
+  assert.equal(data.creditsUsed, 1);
+  assert.match(data.reply, /ran out of time/);
+});
 test('a hanging skill tool is bounded by the work deadline', {timeout: 2000}, async () => {
   const s = await setup(), v = await s.addVehicle();
   await s.req('/assistant/pool');
