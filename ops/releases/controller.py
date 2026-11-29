@@ -22,6 +22,9 @@ MARKETING_DOCUMENTS.update({f'marketing/{name}.html': 'text/html' for name in ['
 ROOT_ICONS = {prefix + name: content_type for prefix in ['', 'marketing/'] for name, content_type in [
     ('favicon.ico', 'image/x-icon'), ('favicon.svg', 'image/svg+xml'), ('apple-touch-icon.png', 'image/png')]}
 FRONTEND_DOCUMENTS = {**MARKETING_DOCUMENTS, **ROOT_ICONS}
+# PWA shell files (#206) served from the app root only; mirrors ops/releases/marketing.mjs.
+PWA_FILES = {'manifest.webmanifest', 'offline.html', 'sw.js'}
+PWA_ICON_PATTERN = r'icons/[A-Za-z0-9_-]+\.png'
 # The legacy marketingDocumentsSha256 state key also covers mutable root icons.
 # Retaining the key keeps existing baselines readable during the operator migration.
 
@@ -104,7 +107,14 @@ def frontend_files(archive, entries):
     expected = {}
     for entry in entries:
         path = entry['path']
-        require(re.fullmatch(r'(marketing/)?index\.html', path) or path in FRONTEND_DOCUMENTS or re.fullmatch(r'(marketing/)?assets/[A-Za-z0-9_-]+\.(js|css|woff2|png|svg|jpg)', path), 'Unsafe frontend path')
+        require(
+            re.fullmatch(r'(marketing/)?index\.html', path)
+            or path in FRONTEND_DOCUMENTS
+            or path in PWA_FILES
+            or re.fullmatch(PWA_ICON_PATTERN, path)
+            or re.fullmatch(r'(marketing/)?assets/[A-Za-z0-9_-]+\.(js|css|woff2|png|svg|jpg)', path),
+            'Unsafe frontend path',
+        )
         require(path not in expected and 0 < entry['size'] <= 20_000_000, 'Invalid frontend entry')
         expected[path] = entry
     require(sum(entry['size'] for entry in entries) <= 50_000_000, 'Frontend exceeds release limit')

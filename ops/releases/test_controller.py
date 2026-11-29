@@ -21,6 +21,27 @@ CONFIG = {'repository': 'tomesposito/freedms', 'infrastructure': 'infra', 'confi
           'function': 'function', 'frontendBucket': 'frontend', 'webUrl': 'https://app.example.test', 'marketingUrl': 'https://example.test'}
 
 
+def build_frontend_tar(files):
+    web = io.BytesIO()
+    with tarfile.open(fileobj=web, mode='w:gz') as archive:
+        for name, content in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            archive.addfile(info, io.BytesIO(content))
+    entries = [{'path': name, 'sha256': c.digest(data), 'size': len(data)} for name, data in files.items()]
+    return web.getvalue(), entries
+
+
+def marketing_contract():
+    script = (
+        'import {marketingDocuments, rootIcons, pwaFiles, pwaIconPattern} from '
+        + json.dumps(Path(__file__).with_name('marketing.mjs').as_uri())
+        + '; console.log(JSON.stringify({marketingDocuments, rootIcons, pwaFiles, pwaIconPattern: pwaIconPattern.source}));'
+    )
+    result = subprocess.run(['node', '--input-type=module', '-e', script], capture_output=True, text=True, check=True)
+    return json.loads(result.stdout)
+
+
 def package(directory):
     code = io.BytesIO()
     with zipfile.ZipFile(code, 'w') as archive:
@@ -28,16 +49,11 @@ def package(directory):
     files = {'index.html': b'<html>test</html>', 'assets/main-12345678.js': b'console.log(1)', 'assets/logo-12345678.svg': b'<svg/>', 'marketing/index.html': b'<html>marketing</html>', 'marketing/assets/hero-12345678.png': b'image'}
     files.update({path: b'marketing content' for path in c.FRONTEND_DOCUMENTS})
     files['marketing/assets/og-image-12345678.jpg'] = b'marketing content'
-    web = io.BytesIO()
-    with tarfile.open(fileobj=web, mode='w:gz') as archive:
-        for name, content in files.items():
-            info = tarfile.TarInfo(name)
-            info.size = len(content)
-            archive.addfile(info, io.BytesIO(content))
-    artifacts = {'api.zip': code.getvalue(), 'web.tar.gz': web.getvalue()}
+    web_bytes, frontend_entries = build_frontend_tar(files)
+    artifacts = {'api.zip': code.getvalue(), 'web.tar.gz': web_bytes}
     manifest = {'version': 2, 'repository': CONFIG['repository'], 'source': SOURCE, 'infrastructure': 'infra', 'configuration': 'config',
                 'artifacts': {name: {'sha256': c.digest(data), 'size': len(data)} for name, data in artifacts.items()},
-                'frontend': [{'path': name, 'sha256': c.digest(data), 'size': len(data)} for name, data in files.items()]}
+                'frontend': frontend_entries}
     raw = c.encode(manifest)
     for name, data in {**artifacts, 'release.json': raw}.items():
         (Path(directory) / name).write_bytes(data)
@@ -91,6 +107,40 @@ class PackageTests(unittest.TestCase):
         for path in ['robots.txt', 'sitemap.xml', 'llms.txt', 'dms-cost.html', 'free-dealer-management-software.html', 'bhph.html', 'compare.html', 'paperwork.html', 'recon.html', 'states.html', 'switching.html', 'marketing/unknown.html', 'marketing/assets/image.gif']:
             with self.subTest(path=path), self.assertRaisesRegex(RuntimeError, 'Unsafe frontend path'):
                 c.frontend_files(b'', [{'path': name, 'size': 1, 'sha256': c.digest(b'x')} for name in ['index.html', path]])
+
+    def test_pwa_shell_and_icons_match_packager_allowlist(self):
+        contract = marketing_contract()
+        self.assertEqual(set(c.PWA_FILES), set(contract['pwaFiles']))
+        self.assertEqual(c.PWA_ICON_PATTERN, contract['pwaIconPattern'].removeprefix('^').removesuffix('$').replace('\\/', '/'))
+        files = {
+            'index.html': b'<html>test</html>',
+            'marketing/index.html': b'<html>marketing</html>',
+            'assets/main-12345678.js': b'console.log(1)',
+            'marketing/assets/hero-12345678.png': b'image',
+            **{f'marketing/{name}': b'marketing content' for name in contract['marketingDocuments']},
+            **{prefix + name: b'icon bytes' for prefix in ['', 'marketing/'] for name in contract['rootIcons']},
+            **{name: f'pwa:{name}'.encode() for name in contract['pwaFiles']},
+            'icons/icon-192.png': b'png192',
+            'icons/maskable_512.png': b'png512',
+        }
+        archive, entries = build_frontend_tar(files)
+        self.assertEqual(c.frontend_files(archive, entries), files)
+
+    def test_pwa_rejects_marketing_copies_and_non_png_or_nested_icons(self):
+        contract = marketing_contract()
+        rejected = [
+            *(f'marketing/{name}' for name in contract['pwaFiles']),
+            'marketing/icons/icon-192.png',
+            'icons/evil.svg',
+            'icons/nested/icon-192.png',
+            'icons/.png',
+            'icons/icon.192.png',
+            'nested/sw.js',
+            'sw.js/extra',
+        ]
+        for path in rejected:
+            with self.subTest(path=path), self.assertRaisesRegex(RuntimeError, 'Unsafe frontend path'):
+                c.frontend_files(b'', [{'path': name, 'size': 1, 'sha256': c.digest(b'x')} for name in ['index.html', 'marketing/index.html', path]])
 
     def test_configuration_fingerprint_ignores_release_metadata_but_detects_authority_changes(self):
         original = {'Runtime': 'nodejs24.x', 'Role': 'original', 'Environment': {'Variables': {'TABLE_NAME': 'one'}}}
