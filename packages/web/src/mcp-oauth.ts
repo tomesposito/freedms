@@ -8,7 +8,7 @@ export function consentHtml(connection: Connection, identity: {user: string; dea
   return authShellHtml(`<p class="eyebrow">CONNECT AN APP</p><h1>Connect ${e(connection.appName)}</h1><p>Give this app access to your freeDMS dealership.</p>
     <div class="oauth-summary"><p><strong>Requesting app</strong><br>${e(connection.appName)}<br><span class="muted">${e(host)}</span></p>
     <p><strong>Signed in as</strong><br>${e(identity.user)} · ${e(identity.dealership)}</p></div>
-    <h2>This app will be able to</h2><ul class="oauth-permissions"><li>Read your dealership’s inventory, deals, customers and reports.</li>${connection.scopes.includes('freedms/mcp.write') ? '<li>Create and update records using your current permissions.</li>' : ''}</ul>
+    <h2>This app will be able to</h2><ul class="oauth-permissions"><li>Read your dealership’s inventory, deals, customers and reports.</li>${connection.scopes.includes('freedms/mcp.read') ? '<li>Read credit applications, including applicants’ consumer financial information: date of birth, Social Security number (last four digits only), address, employment and income details.</li>' : ''}${connection.scopes.includes('freedms/mcp.write') ? '<li>Create and update records using your current permissions.</li>' : ''}</ul>
     <p class="muted">Your password and authenticator codes stay with freeDMS. You can remove this app any time in Account → AI connections.</p>
     <div id="oauth-error" class="error" role="alert" tabindex="-1" hidden></div><button id="oauth-allow" class="primary">Allow access</button><button id="oauth-deny" class="quiet">Cancel</button>`);
 }
