@@ -44,9 +44,12 @@ function leadForm(action: string, dealer: string, success: boolean, error: strin
   if (success) return '<div class="lead success" role="status">Thank you. Your message has been sent to the store. We will reply during open hours.</div>';
   return `<form class="lead" action="${e(action)}" method="post"><h2>Get in touch</h2>${error ? `<p class="error" role="alert">${e(error)}</p>` : ''}<label>Your name<input name="name" autocomplete="name" required maxlength="200" value="${e(values.name ?? '')}"></label><label>Phone or email<input name="contact" required maxlength="254" value="${e(values.contact ?? '')}"></label><label>Message<textarea name="message" rows="3" maxlength="2000">${e(values.message ?? '')}</textarea></label><button class="btn">Send to ${e(dealer)}</button><p class="note">Goes straight to the store. We reply during open hours.</p></form>`;
 }
-export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps) {
+export type RateLimitBuckets = Map<string, {start: number; count: number}>;
+export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps, buckets: RateLimitBuckets = new Map()) {
   // Best effort per-process fixed windows, like the public inventory surface.
-  const buckets = new Map<string, {start: number; count: number}>();
+  // #216: the hosted path injects a module-scope map so limits survive
+  // across Lambda invocations in the same process instead of resetting
+  // on every per-request handler construction.
   return async (request: ApiRequest, repositories: RepositoryFactory, now: Date): Promise<ApiResponse> => {
     const match = /^\/public\/([\w-]{1,128})\/site(?:\/(inventory|about|contact|chat|chat\/lead|vehicles\/([\w-]{1,128})))?\/?$/.exec(request.path);
     if (!match) throw missing();

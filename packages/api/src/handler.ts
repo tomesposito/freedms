@@ -1,6 +1,7 @@
 import { clearVehiclePhotoParts, preparePhotoApproval, projectedPhotoUrls, publicBaseUrl, readVehiclePhotoUpload, removeVehiclePhotos, requireVehiclePhotoStore, selectVehiclePhotos, serveVehiclePhoto, stageVehiclePhotoPart, VEHICLE_PHOTO_BODY_LIMIT, vehiclePhotoBase, vehiclePhotoPartKeys } from './vehicle-photos.js';
-import { createDealerSiteHandler, websiteSettings } from './dealer-site.js';
-import { createPublicInventoryHandler } from './public-inventory.js';
+import { createDealerSiteHandler, websiteSettings, type RateLimitBuckets as DealerRateLimitBuckets } from './dealer-site.js';
+import { createPublicInventoryHandler, type RateLimitBuckets as PublicRateLimitBuckets } from './public-inventory.js';
+export interface SharedRateLimitBuckets { dealerSite?: DealerRateLimitBuckets; publicInventory?: PublicRateLimitBuckets }
 import { searchRecords } from './repository.js';
 import { assistantSkillsEndpoint } from './assistant-skills.js';
 import { billingAction, billingReturnUrl, stripeWebhook } from './assistant-stripe.js';
@@ -68,11 +69,11 @@ export function parseBody(body?: string, limit = 64 * 1024): Record<string, unkn
   if (!body || Buffer.byteLength(body) > limit) throw invalid(`A JSON body of at most ${limit} bytes is required.`);
   try { return object(JSON.parse(body)); } catch (error) { if (error instanceof ApiError) throw error; throw invalid('Invalid JSON body.'); }
 }
-export function createHandler(repositories: RepositoryFactory, decoder: VinDecoder, now = () => new Date(), documents?: DocumentStore, provider: QuickEntryProvider = new UnconfiguredProvider(), vendor: AnalyticsVendor = analyticsFromEnv({}), webhookSender: WebhookSender | undefined = undefined, options: {oauth?: McpOAuth; stripe?: StripeBilling; appBaseUrl?: string; assistantSeedLocalPlan?: boolean; assistantProvider?: AssistantProvider; photoPrepImageEditor?: PhotoPrepImageEditor; assistantEntitlement?: AssistantEntitlement; registration?: RegistrationConfig; pilotOperator?: PilotOperator; hosted?: boolean; mcp?: McpConfig; mail?: AccessRequestMail; turnstile?: TurnstileVerifier} = {}) {
+export function createHandler(repositories: RepositoryFactory, decoder: VinDecoder, now = () => new Date(), documents?: DocumentStore, provider: QuickEntryProvider = new UnconfiguredProvider(), vendor: AnalyticsVendor = analyticsFromEnv({}), webhookSender: WebhookSender | undefined = undefined, options: {oauth?: McpOAuth; stripe?: StripeBilling; appBaseUrl?: string; assistantSeedLocalPlan?: boolean; assistantProvider?: AssistantProvider; photoPrepImageEditor?: PhotoPrepImageEditor; assistantEntitlement?: AssistantEntitlement; registration?: RegistrationConfig; pilotOperator?: PilotOperator; hosted?: boolean; mcp?: McpConfig; mail?: AccessRequestMail; turnstile?: TurnstileVerifier; rateLimitBuckets?: SharedRateLimitBuckets} = {}) {
   const photoBase = vehiclePhotoBase(options.appBaseUrl);
   const publicBase = publicBaseUrl(options.appBaseUrl);
-  const publicInventory = createPublicInventoryHandler(documents, photoBase, publicBase);
-  const dealerSite = createDealerSiteHandler(photoBase, {provider: options.assistantProvider ?? new UnconfiguredAssistantProvider(), seedLocalPlan: options.assistantSeedLocalPlan === true && !options.hosted});
+  const publicInventory = createPublicInventoryHandler(documents, photoBase, publicBase, options.rateLimitBuckets?.publicInventory);
+  const dealerSite = createDealerSiteHandler(photoBase, {provider: options.assistantProvider ?? new UnconfiguredAssistantProvider(), seedLocalPlan: options.assistantSeedLocalPlan === true && !options.hosted}, options.rateLimitBuckets?.dealerSite);
   const sender = options.hosted ? guardHostedWebhookSender(webhookSender ?? hostedWebhookSender()) : webhookSender ?? fetchWebhookSender;
   const postCommit = async (repo: TenantRepository, defer = false) => {
     try {
