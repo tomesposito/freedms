@@ -162,18 +162,24 @@ export function assertCrmWrites(tenantId: string, writes: CrmWrite[]): void {
 }
 
 export type MigrationRecord = Vehicle | Extract<CrmEntity, {kind: 'customer' | 'lead' | 'deal'}>;
+/** A vehicle an open deal was prepared against. The approval transaction must
+ * still see this exact version (and an unsold vehicle) or the deal's import
+ * fails: a sale finalized after preparation must not leave an imported open
+ * deal pointing at a sold vehicle (#220). */
+export interface MigrationVehicleGuard { vehicleId: string; expectedVersion: number }
 export interface MigrationCommit {
   report: MigrationImport;
   event: OutboxEvent;
   writes: {record: MigrationRecord; event: OutboxEvent}[];
   expectedVersion: number;
+  guards: MigrationVehicleGuard[];
 }
 
 export function migrationHistoryEntry({rows, columns: _columns, ...report}: MigrationImport): MigrationHistory {
   return {...report, totalRows: rows.length};
 }
 
-export function assertMigrationCommit(tenantId: string, {report, event, writes}: MigrationCommit): void {
+export function assertMigrationCommit(tenantId: string, {report, event, writes, guards}: MigrationCommit): void {
   assertScope(tenantId, report, event);
   requireId(report.id);
   assertEvent(report.id, 1, event, 'migration.imported');
@@ -189,6 +195,21 @@ export function assertMigrationCommit(tenantId: string, {report, event, writes}:
     recordIds.add(record.id);
     eventIds.add(event.id);
   }
+  if (!Array.isArray(guards)) throw new Error('Invalid migration guard');
+  const dealVehicleIds = new Set(writes.flatMap(({record}) => 'kind' in record && record.kind === 'deal' ? [record.vehicleId] : []));
+  const guarded = new Set<string>();
+  for (const guard of guards) {
+    requireId(guard?.vehicleId);
+    if (!Number.isSafeInteger(guard.expectedVersion) || guard.expectedVersion < 1 ||
+      guarded.has(guard.vehicleId) || !dealVehicleIds.has(guard.vehicleId)) throw new Error('Invalid migration guard');
+    guarded.add(guard.vehicleId);
+  }
+  // Every imported open deal must be guarded: an unguarded deal write is
+  // exactly the race this field exists to close.
+  if (guarded.size !== dealVehicleIds.size) throw new Error('Invalid migration guard');
+  // The Dynamo transaction holds 4 fixed items plus a record and an event
+  // per write plus one condition check per guard, capped at 100 items.
+  if (guards.length && 4 + 2 * writes.length + guards.length > 100) throw new Error('Invalid migration batch');
 }
 
 export interface VehicleWrite { record: Vehicle; expectedVersion: number; event: OutboxEvent }

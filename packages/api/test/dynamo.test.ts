@@ -505,7 +505,7 @@ test('available index bounds hosted reads as sold history grows and stays in syn
 
   const imported = Array.from({length: 47}, (_, i) => make('imp' + String(i).padStart(2, '0'), 23));
   await repo.commitMigration({report: {tenantId: 'A', actorId: 'owner', id: 'import', entity: 'inventory', columns: [], rows: [],
-    expected: {count: 47}, actual: {count: 47}, createdAt: vehicle.createdAt}, expectedVersion: 0,
+    expected: {count: 47}, actual: {count: 47}, createdAt: vehicle.createdAt}, expectedVersion: 0, guards: [],
     event: {...event, id: 'imported', aggregateId: 'import', type: 'migration.imported'},
     writes: imported.map(record => ({record, event: {...event, id: 'create-' + record.id, aggregateId: record.id}}))});
   assert.deepEqual(await repo.featuredAvailable(), imported.slice(0, 3));
