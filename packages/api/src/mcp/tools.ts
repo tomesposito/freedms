@@ -177,6 +177,8 @@ export const tools = [
   tool('get_service_board', '/service/board', {...page, date: string}),
   tool('list_parts', '/parts', {search: string, reorder: string, location: string}),
   tool('get_sales_report', '/reports/sales', range), tool('get_inventory_aging', '/reports/inventory'),
+  tool('get_lot_analytics', '/reports/analytics', {}, [], 'GET',
+    'Get lot analytics for this workspace: turn rate, median days to sell, gross per day, aging and pricing action proposals, and segment stocking guidance — the same payload the Analytics page renders, computed from this dealer\'s own records only.'),
   tool('get_trial_balance', '/accounting/trial-balance', range), tool('get_lead_summary', '/reports/leads'),
   tool('create_vehicle', '/vehicles', vehicleFields, requiredVehicleFields, 'POST'),
   tool('update_vehicle', '/vehicles/:id', {...vehicleFields, id: string, version: integer}, [...requiredVehicleFields, 'id', 'version'], 'PUT'),

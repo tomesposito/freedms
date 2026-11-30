@@ -4,9 +4,10 @@ import { escapeHtml as e } from './format';
 import { renderMarkdown } from './markdown';
 import { hydrateStaffPhotos } from './vehicle-photos';
 
-export interface AssistantContext {surface: 'vehicle' | 'contact' | 'lead' | 'deal' | 'vehicles' | 'leads' | 'contacts'; id?: string}
+export interface AssistantContext {surface: 'vehicle' | 'contact' | 'lead' | 'deal' | 'vehicles' | 'leads' | 'contacts' | 'analytics'; id?: string}
 export function assistantContextFromHash(hash: string): AssistantContext | null {
   const path = hash.split('?')[0].replace(/\/$/, '');
+  if (path === '#/analytics') return {surface: 'analytics'};
   if (['#', '#/vehicles'].includes(path)) return {surface: 'vehicles'};
   if (path === '#/leads') {
     const id = new URLSearchParams(hash.split('?')[1]).get('customerId');
