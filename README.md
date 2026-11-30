@@ -85,7 +85,7 @@ tenant; these are sample dealership numbers.
 
 Lot analytics shows which vehicles need a decision and how each make sells from the dealer’s own records.
 
-![Lot analytics with aging proposals and sales by make](docs/screenshots/lot-analytics.png)
+![Lot analytics with aging and pricing proposals, sales by make and stocking guidance](docs/screenshots/lot-analytics.png)
 
 **AI assistant**
 
