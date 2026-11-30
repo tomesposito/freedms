@@ -209,6 +209,19 @@ test('local test double uses the shared inventory tool and identifies itself', a
   assert.match(result.reply, /STOCK-98/);
 });
 
+test('local test double routes a free-text lot review to get_lot_analytics and restates Analytics (#229)', async () => {
+  const s = await setup(new LocalAssistantProvider());
+  await s.handle({method: 'POST', path: '/vehicles', claims, body: JSON.stringify(vehicle)});
+  const fromAnalytics = JSON.parse((await s.chat({messages: [{role: 'user', text: 'Give me a lot review'}], context: {surface: 'analytics'}})).body).data;
+  assert.deepEqual(fromAnalytics.transcript, [{tool: 'get_lot_analytics', ok: true}]);
+  assert.match(fromAnalytics.reply, /Local test double: Lot review\./);
+  assert.match(fromAnalytics.reply, /On lot: 1 vehicle\(s\), \$500\.00 in cost/);
+  assert.match(fromAnalytics.reply, /Sales numbers need 5 sales before medians are shown; you have 0 sale\(s\)/);
+  const otherWords = JSON.parse((await s.chat({messages: [{role: 'user', text: 'Review my lot'}]})).body).data;
+  assert.deepEqual(otherWords.transcript, [{tool: 'get_lot_analytics', ok: true}]);
+  assert.match(otherWords.reply, /On lot: 1 vehicle\(s\)/);
+});
+
 test('local test double keeps context metadata out of keyword matching for the offline tour', async () => {
   const s = await setup(new LocalAssistantProvider());
   await s.handle({method: 'POST', path: '/vehicles', claims, body: JSON.stringify(vehicle)});
