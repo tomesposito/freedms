@@ -373,3 +373,20 @@ body.assistant-dock-open #assistant-tray{transform:translateX(0);visibility:visi
 .oauth-permissions{padding-left:22px;margin:14px 0 22px;line-height:1.6}
 .auth-form .oauth-permissions+h2,.auth-form h2{font-size:1rem}
 #oauth-allow,#oauth-deny{width:100%;margin-top:10px}
+
+.analytics-page {display:grid; gap:1rem; min-width:0}
+.analytics-page > .card {min-width:0; margin:0}
+.analytics-tiles {display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:.75rem}
+.analytics-page h2 {margin-top:0}
+.analytics-page td {vertical-align:top}
+.analytics-page td:last-child p {white-space:normal; min-width:12rem; margin:.25rem 0 .5rem}
+.analytics-chart {max-width:34rem}
+@media(max-width:900px){.analytics-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:520px){.analytics-tiles{grid-template-columns:1fr}}
+.analytics-page {grid-template-columns:minmax(0,1fr)}
+.analytics-aging {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,19rem),1fr)); gap:1rem}
+.analytics-aging > div {min-width:0}
+.analytics-aging article + article {border-top:1px solid var(--line); margin-top:.75rem; padding-top:.75rem}
+.analytics-chart {overflow:hidden}
+.analytics-page th {white-space:normal}
+.analytics-page th,.analytics-page td {padding:.75rem}

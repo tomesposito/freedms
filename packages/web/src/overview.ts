@@ -47,7 +47,7 @@ export function overviewHtml(data?: OverviewReport): string {
     return `<section class="card overview-panel${chart.wide ? ' overview-wide' : ''}"><h2>${e(chart.label)}</h2><p class="muted">${e(chart.subtitle)}${chart.totalMetric && result?.status === 'fulfilled' ? ` · ${e(valueAt(result.value, chart.totalMetric))} total` : ''}</p>${!data ? skeleton : result?.status === 'rejected' ? retry(chart.label) : !points?.some(p => p.value) ? `<div class="overview-empty"><p>${e(chart.empty)}</p>${chart.actions ? '<a class="button primary" href="#/new">Add vehicle</a> <a class="button" href="#/import">Import CSV</a>' : ''}</div>` : `<div class="overview-chart" data-overview-chart="${i}" role="img" aria-label="${e(`${chart.label}: ${points.map(p => `${p.name}: ${p.value}`).join(', ')}`)}"></div>`}</section>`;
   }).join('')}</div>${data ? '' : '<p class="muted" role="status">Loading reports…</p>'}`;
 }
-function chartOption(chart: Chart, points: Point[]): EChartsCoreOption {
+export function chartOption(chart: Chart, points: Point[]): EChartsCoreOption {
   const horizontal = chart.type === 'horizontal-bar';
   const category = {type: 'category', data: points.map(p => p.name), axisLine: {show: false}, axisTick: {show: false}, axisLabel: {color: '#879aaa', fontSize: 11, ...(chart.relativeWindowLabels ? {interval: 0, formatter: (_value: string, index: number) => index === 0 ? '30 days ago' : index === points.length - 1 ? 'today' : ''} : {})}, ...(horizontal ? {inverse: true} : {})};
   const count = {type: 'value', minInterval: 1, show: false};
