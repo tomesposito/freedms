@@ -63,3 +63,22 @@ export interface OverviewReport {
   sales: OverviewSection<Omit<SalesReport, 'rows'>>;
   leads: OverviewSection<Pick<LeadReport, 'byStage' | 'total'>>;
 }
+
+export interface AgingAction {
+  id: string; stockNumber: string; vehicle: string; days: number; listPrice: number; totalCost: number;
+  kind: 'reprice' | 'review' | 'recon'; suggestedPrice: number | null; familySales: number;
+  model: string; medianDays: number | null; reconBasis: string;
+}
+export interface LotAnalytics {
+  inventory: OverviewSection<{count: number; totalCost: number; buckets: InventoryReport['buckets']}>;
+  sales: OverviewSection<{count: number; medianDays: number | null; grossPerDay: number | null;
+    last30: SalesSummary; last90: SalesSummary; span: number}>;
+  turn: OverviewSection<{rate: number | null; average: number}>;
+  aging: OverviewSection<{rows: AgingAction[]; total: number}>;
+  segments: OverviewSection<{rows: MakeMetrics[]; omittedMakes: number; omittedSales: number}>;
+}
+export interface SalesSummary {dealsSold: number; totalFrontGross: number}
+export interface MakeMetrics {
+  make: string; count: number; medianDays: number | null; averageGross: number; grossPerDay: number;
+  onLot: number; sold90: number; daysSupply: number | null;
+}

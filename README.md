@@ -83,6 +83,10 @@ tenant; these are sample dealership numbers.
 
 ![Lot overview with inventory aging, daily sales, and lead pipeline](docs/screenshots/lot-overview.png)
 
+Lot analytics shows which vehicles need a decision and how each make sells from the dealer’s own records.
+
+![Lot analytics with aging proposals and sales by make](docs/screenshots/lot-analytics.png)
+
 **AI assistant**
 
 The slide-in assistant shows tool results, replies, and per-turn credit receipts.

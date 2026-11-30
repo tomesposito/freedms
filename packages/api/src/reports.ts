@@ -1,3 +1,4 @@
+import { lotAnalytics } from './lot-analytics.js';
 import { stockedCost } from './fixed-ops.js';
 import { repairOrderTotals, type FixedOpsReport } from '@freedms/shared';
 import type { Track } from './analytics.js';
@@ -32,11 +33,15 @@ export function dateRange(query: ApiRequest['query'] = {}) {
   return {from: query.from ?? null, to: query.to ?? null};
 }
 export async function inventoryReport(repo: TenantRepository, now: Date): Promise<InventoryReport> {
-  const rows = (await repo.inventoryReportRows()).map(vehicle => {
-    const v = view(vehicle, now);
-    const bucket = agingBuckets[v.agingDays <= 30 ? 0 : v.agingDays <= 60 ? 1 : v.agingDays <= 90 ? 2 : 3];
-    return {stockNumber: v.stockNumber, vehicle: [description(v), v.trim].filter(Boolean).join(' '), status: v.status, dateStocked: v.dateStocked, agingDays: v.agingDays, bucket, listPrice: v.listPrice, cost: v.cost, reconTotal: v.reconTotal, totalCost: v.cost + v.reconTotal};
-  }).sort((a, b) => b.agingDays - a.agingDays || a.stockNumber.localeCompare(b.stockNumber));
+  return inventorySnapshot((await repo.inventoryReportRows()).map(v => inventoryRow(v, now)));
+}
+export function inventoryRow(vehicle: Vehicle, now: Date) {
+  const v = view(vehicle, now);
+  const bucket = agingBuckets[v.agingDays <= 30 ? 0 : v.agingDays <= 60 ? 1 : v.agingDays <= 90 ? 2 : 3];
+  return {stockNumber: v.stockNumber, vehicle: [description(v), v.trim].filter(Boolean).join(' '), status: v.status, dateStocked: v.dateStocked, agingDays: v.agingDays, bucket, listPrice: v.listPrice, cost: v.cost, reconTotal: v.reconTotal, totalCost: v.cost + v.reconTotal};
+}
+export function inventorySnapshot(rows: InventoryReport['rows']): InventoryReport {
+  rows.sort((a, b) => b.agingDays - a.agingDays || a.stockNumber.localeCompare(b.stockNumber));
   return {rows, buckets: agingBuckets.map(bucket => ({bucket, count: rows.filter(r => r.bucket === bucket).length, totalCost: rows.filter(r => r.bucket === bucket).reduce((sum, r) => sum + r.totalCost, 0)})),
     totals: {count: rows.length, totalCost: rows.reduce((sum, r) => sum + r.totalCost, 0), totalListPrice: rows.reduce((sum, r) => sum + r.listPrice, 0)}};
 }
@@ -44,7 +49,9 @@ export async function salesReport(repo: TenantRepository, range: ReturnType<type
   // Explicit ranges keep the 366-day cap (dateRange enforces it at the routes;
   // direct callers get the same contract here, before any rows are read).
   if (range.from && range.to) checkReportSpan(range.from, range.to);
-  const {deals, vehicles, customers} = await repo.salesReportRows(range);
+  return summarizeSales(await repo.salesReportRows(range), range);
+}
+export function summarizeSales({deals, vehicles, customers}: Awaited<ReturnType<TenantRepository['salesReportRows']>>, range: ReturnType<typeof dateRange>): SalesReport {
   const vehicleMap = new Map(vehicles.map(v => [v.id, v])), customerMap = new Map(customers.map(c => [c.id, c]));
   const rows: SalesReport['rows'] = [];
   for (const deal of deals) {
@@ -103,7 +110,7 @@ export function leadCsv(data: LeadReport): string {
   return toCsv([['dimension', 'value', 'count'], ...data.byStage.map(r => ['stage', r.stage, String(r.count)]), ...data.bySource.map(r => ['source', r.source, String(r.count)]), ['total', 'all', String(data.total)]]);
 }
 export async function reports(request: ApiRequest, repo: TenantRepository, now: Date, track: Track = async () => {}) {
-  const match = /^\/reports\/(overview|inventory|sales|leads|accounting|fixed-ops)(\.csv)?$/.exec(request.path.replace(/\/$/, ''));
+  const match = /^\/reports\/(analytics|overview|inventory|sales|leads|accounting|fixed-ops)(\.csv)?$/.exec(request.path.replace(/\/$/, ''));
   if (!match || (match[1] === 'accounting' && !match[2])) throw missing();
   if (request.method.toUpperCase() !== 'GET') throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
   const name = match[1], csv = Boolean(match[2]);
@@ -112,6 +119,7 @@ export async function reports(request: ApiRequest, repo: TenantRepository, now: 
     try { await track({event: 'report_exported', report: name === 'inventory' ? 'aging' : name === 'leads' ? 'pipeline' : name as 'sales' | 'accounting'}); } catch { /* Export remains usable. */ }
     return result;
   };
+  if (name === 'analytics') { if (csv) throw missing(); onlyKeys(request.query ?? {}, []); return response(200, {data: await lotAnalytics(repo, now)}); }
   if (name === 'overview') { if (csv) throw missing(); return response(200, {data: await overviewReport(repo, now, dateRange(request.query))}); }
   if (name === 'fixed-ops') { if (csv) throw missing(); return response(200, {data:await fixedOpsReport(repo, dateRange(request.query))}); }
   if (name === 'sales' || name === 'accounting') {

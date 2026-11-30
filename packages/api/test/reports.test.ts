@@ -34,7 +34,7 @@ async function setup() {
     const r = await request(path, query, tenant, method, body); assert.ok(r.statusCode < 300, r.body); return JSON.parse(r.body).data;
   };
   const {customer} = await json('/customers', 'POST', {name: 'Buyer, "Pat"', phone: '', email: '', address: '', notes: '', consent: {status: 'unknown', timestamp: null, source: ''}});
-  const vehicle = async (stockNumber: string, days = 0, cost = 700000, recon = 50000) => json('/vehicles', 'POST', {mileage: null, stockNumber, vin: '1HGCM82633A004352', year: 2019, make: 'Honda, "Special"', model: 'Accord', trim: 'EX', status: 'available', listPrice: 1000000, cost, reconCosts: [{description: 'Repair', amount: recon}], dateStocked: new Date(clock.getTime() - days * 86400000).toISOString().slice(0, 10), location: '', notes: ''});
+  const vehicle = async (stockNumber: string, days = 0, cost = 700000, recon = 50000, status: Vehicle['status'] = 'available') => json('/vehicles', 'POST', {mileage: null, stockNumber, vin: '1HGCM82633A004352', year: 2019, make: 'Honda, "Special"', model: 'Accord', trim: 'EX', status, listPrice: 1000000, cost, reconCosts: [{description: 'Repair', amount: recon}], dateStocked: new Date(clock.getTime() - days * 86400000).toISOString().slice(0, 10), location: '', notes: ''});
   const sell = async (date: string, index: number) => {
     clock = new Date(`${date}T23:59:59Z`);
     const v = await vehicle(`S${index}`);
@@ -522,4 +522,49 @@ test('sales trend rejects excessive literal ranges but aggregates open ranges by
   const daily = await salesReport(t.repositories.forTenant('A'), {from: null, to: null});
   assert.equal(daily.trendGranularity, 'day');
   assert.deepEqual(daily.trend, [{date: '2026-10-19', count: 1}, {date: '2026-10-20', count: 1}]);
+});
+
+test('lot analytics reconciles Reports, applies sample gates and isolates tenants', async () => {
+  const s = await setup();
+  await s.vehicle('aged', 100);
+  const read = () => s.json('/reports/analytics');
+  for (const [i,date] of ['2026-01-01','2026-07-23','2026-09-21','2026-10-01','2026-10-20'].entries()) {
+    await s.sell(date,i); s.reset();
+    const a = await read(), n=i+1;
+    assert.equal(a.segments.value.rows.length,n>=3?1:0);
+    if(n>=3) assert.equal(a.segments.value.rows[0].medianDays,n>=5?0:null);
+    assert.equal(a.aging.value.rows[0].suggestedPrice,n>=5?800003:null);
+    assert.equal(a.sales.value.medianDays,n>=5?0:null);
+    assert.equal(a.turn.value.rate,null);
+  }
+  const a = await read();
+  for (const [key,from] of [['last30','2026-09-21'],['last90','2026-07-23']]) {
+    const {totals} = await s.json('/reports/sales','GET',undefined,{from,to:'2026-10-20'});
+    assert.deepEqual(a.sales.value[key],{dealsSold:totals.dealsSold,totalFrontGross:totals.totalFrontGross});
+  }
+  assert.deepEqual(a.inventory.value.buckets,(await s.json('/reports/inventory')).buckets);
+  for(let i=5;i<10;i++) await s.sell('2026-10-20',i);
+  s.reset();
+  assert.ok((await read()).turn.value.rate>0);
+  const empty = await s.json('/reports/analytics','GET',undefined,{},'B');
+  assert.deepEqual(empty.aging.value.rows,[]);
+  assert.equal(empty.sales.value.count,0);
+  assert.equal((await s.request('/reports/analytics',{},'A','POST')).statusCode,405);
+});
+
+test('analytics bounds the combined queue, counts recon from day 30 and keeps same-day sales out of turn', async () => {
+  const s = await setup();
+  await s.vehicle('recon',30,700000,50000,'in recon');
+  const read = () => s.json('/reports/analytics');
+  assert.equal((await read()).aging.value.rows[0].kind,'recon');
+  await s.vehicle('younger',60);
+  for(let i=0;i<51;i++) await s.vehicle('old-'+i,61+i);
+  const queue=(await read()).aging.value;
+  assert.equal(queue.total,52);
+  assert.equal(queue.rows.length,50);
+  assert.equal(queue.rows[0].days,111);
+  for(let i=0;i<10;i++) await s.sell('2026-10-20',i);
+  const a=await read();
+  assert.equal(a.turn.value.rate,null);
+  assert.equal(a.sales.value.grossPerDay,Math.round(a.sales.value.last30.totalFrontGross/10));
 });
