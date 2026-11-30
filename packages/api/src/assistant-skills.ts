@@ -235,6 +235,7 @@ export async function assistantSkillsEndpoint(request: ApiRequest, principal: Pr
       const lines: string[] = [];
       if (inv) lines.push(`On lot: ${inv.count} vehicle(s), ${money(inv.totalCost)} in cost. Capital in aged 91+: ${money(inv.buckets[3]?.totalCost ?? 0)} across ${inv.buckets[3]?.count ?? 0} vehicle(s).`);
       if (turn && sales) lines.push(turn.rate !== null ? `Turn rate: ${turn.rate.toFixed(1)}× — ${sales.count} sold ÷ ${Number(turn.average.toFixed(2))} average on lot (trailing 12 months).` :
+        sales.count >= 10 && sales.span >= 180 ? 'Turn rate: not shown — no inventory at the reconstructed month ends.' :
         `Turn rate: not shown yet — it needs 10 sales across 6 months; you have ${sales.count} sales spanning ${sales.span} days.`);
       if (sales) lines.push(sales.medianDays !== null && sales.grossPerDay !== null ? `Median days to sell: ${sales.medianDays} days. Gross per day: ${money(sales.grossPerDay)} (front gross ÷ days on lot, ${sales.count} sales, trailing 12 months).` :
         `Sales numbers need 5 sales before medians are shown; you have ${sales.count} sale(s) in the trailing 12 months.`);
@@ -242,8 +243,9 @@ export async function assistantSkillsEndpoint(request: ApiRequest, principal: Pr
       const aging = loaded<{rows: AgingAction[]; total: number}>(data.aging);
       if (aging) {
         for (const row of aging.rows) proposals.push(row.kind === 'reprice' ? `Reprice ${row.vehicle} (stock ${row.stockNumber}, ${row.days} days on lot) from ${money(row.listPrice)} to ${money(row.suggestedPrice!)} — your ${row.familySales} ${row.model}s sold at that median.` :
-          row.kind === 'recon' ? `Start recon: ${row.vehicle} (stock ${row.stockNumber}, ${row.days} days on lot). ${row.reconBasis}` :
-          `Review ${row.vehicle} (stock ${row.stockNumber}, ${row.days} days on lot) — only ${row.familySales} ${row.model}s sold in 12 months, so there is no suggested price. This one needs your eyes.`);
+          row.kind === 'recon' ? `Start recon: ${row.vehicle} (stock ${row.stockNumber}, ${row.days} days on lot). ${row.reconBasis}${row.medianDays === null ? '' : ` Your family median is ${row.medianDays} days to sell.`}` :
+          row.familySales < 5 ? `Review ${row.vehicle} (stock ${row.stockNumber}, ${row.days} days on lot) — only ${row.familySales} ${row.model}s sold in 12 months, so there is no suggested price. This one needs your eyes.` :
+          `Review ${row.vehicle} (stock ${row.stockNumber}, ${row.days} days on lot) — already priced at or below your ${row.model} family median, so no price cut is suggested.`);
         if (aging.total > aging.rows.length) proposals.push(`…and ${aging.total - aging.rows.length} more aged vehicle(s) beyond the ${aging.rows.length} shown.`);
       }
       const pricing = loaded<{rows: PricingAction[]; total: number}>(data.pricing);
@@ -254,7 +256,21 @@ export async function assistantSkillsEndpoint(request: ApiRequest, principal: Pr
         if (row.guidance === 'stock-more') proposals.push(`Stock more ${row.make}: ${row.daysSupply} days of supply (${row.onLot} on lot, ${row.sold90} sold in 90 days).`);
         if (row.guidance === 'dont-stock-more') proposals.push(`Don't stock more ${row.make}: ${row.daysSupply} days of supply (${row.onLot} on lot, ${row.sold90} sold in 90 days).`);
       }
-      lines.push(proposals.length ? `Proposals (nothing is applied until you approve it on the Analytics page or tell me to change a record):\n${proposals.map(p => `- ${p}`).join('\n')}` : 'No proposals right now — nothing aged, mispriced, or overstocked needs a decision.');
+      // The reply rides back into chat history, where a turn over 16,000
+      // characters is rejected outright — bound the proposal list well
+      // under that and name how many were left for the page.
+      if (proposals.length) {
+        const intro = 'Proposals (nothing is applied until you approve it on the Analytics page or tell me to change a record):';
+        let used = lines.join('\n').length + intro.length + 1;
+        const shown: string[] = [];
+        for (const proposal of proposals) {
+          if (shown.length && used + proposal.length + 3 > 12000) break;
+          shown.push(proposal); used += proposal.length + 3;
+        }
+        const omitted = proposals.length - shown.length;
+        lines.push(`${intro}\n${shown.map(p => `- ${p}`).join('\n')}${omitted ? `\nPlus ${omitted} more proposal(s) — the Analytics page shows the full list.` : ''}`);
+      } else lines.push(aging && pricing && segments ? 'No proposals right now — nothing aged, mispriced, or overstocked needs a decision.' :
+        'No proposals could be computed — one or more sections did not load, so this is not an all-clear.');
       if (failed.length) lines.push(`Some sections could not be loaded: ${failed.join(', ')}. The numbers above are only from the sections that loaded.`);
       reply = lines.join('\n');
     } else if (skill.kind === 'summary') {
