@@ -45,7 +45,7 @@ test('skill registry surfaces, validation and tenant-bound detail lookup', async
   const foreign = await s.addVehicle({stockNumber: 'SECRET'}, 'B');
   for (const [surface, id, ids] of [
     ['vehicle', v.id, ['vehicle_summary']], ['contact', c.id, ['contact_summary', 'clean_record']],
-    ['lead', l.id, ['lead_summary', 'clean_record']], ['leads', '', ['cleanup_pass']], ['contacts', '', ['cleanup_pass']], ['vehicles', '', []],
+    ['lead', l.id, ['lead_summary', 'clean_record']], ['leads', '', ['cleanup_pass']], ['contacts', '', ['cleanup_pass']], ['vehicles', '', []], ['analytics', '', ['lot_review']],
   ] as const) {
     const result = await s.req(`/assistant/skills?surface=${surface}${id ? `&id=${id}` : ''}`);
     assert.equal(result.status, 200); assert.deepEqual(result.data.skills.map((s: {id: string}) => s.id), ids);
@@ -86,6 +86,21 @@ test('vehicle summary costs exactly its chip price and records skill usage by us
   const fresh = await s.addVehicle({stockNumber: 'FRESH', vin: '1HGCM82633A004353', status: 'available', listPrice: 100000, dateStocked: '2026-11-04'});
   const clear = await s.run('vehicle_summary', 'vehicle', fresh.id);
   assert.match(clear.data.reply, /No sale blockers found/); assert.match(clear.data.reply, /Feed: listed/);
+});
+test('lot review costs exactly its 1-credit chip price and restates only the analytics payload (#225)', async () => {
+  const s = await setup(), v = await s.addVehicle();
+  const listing = await s.req('/assistant/skills?surface=analytics');
+  assert.equal(listing.status, 200); assert.deepEqual(listing.data.skills.map((x: {id: string}) => x.id), ['lot_review']);
+  assert.equal(listing.data.skills[0].costCredits, 1);
+  const result = await s.run('lot_review', 'analytics');
+  assert.equal(result.status, 200); assert.equal(result.data.creditsUsed, 1);
+  assert.deepEqual(result.data.transcript, [{tool: 'get_lot_analytics', ok: true}]);
+  // The seeded Honda has sat in recon since 2026-01-01: the reply names it
+  // with its recon basis, exactly as the Analytics page's proposal does.
+  for (const text of ['On lot: 1 vehicle(s)', 'Start recon', v.stockNumber, 'Stocked 2026-01-01; recon work recorded.']) assert.ok(result.data.reply.includes(text), text);
+  assert.deepEqual((await s.repo.assistantLedger('2026-11-04')).map(r => r.action), ['skill:lot_review:get_lot_analytics']);
+  assert.equal((await s.run('lot_review', 'vehicles')).status, 400);
+  assert.equal((await s.req('/assistant/skills?surface=analytics&id=extra')).status, 400);
 });
 test('clean record reads only; applying changes exactly accepted fields once with agent audit', async () => {
   const s = await setup(), c = await s.addCustomer(), v = await s.addVehicle();

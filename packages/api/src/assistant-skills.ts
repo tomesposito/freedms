@@ -2,7 +2,7 @@ import { effectiveVehiclePhotos, PHOTO_PREP_BODY_LIMIT, PHOTO_PREP_SKILL } from 
 import type { AssistantProvider, PhotoPrepImageEditor } from './assistant-provider.js';
 import { assistantUnavailable } from './assistant-provider.js';
 import { runPhotoPrep } from './assistant-photo-prep.js';
-import type { AuthClaims, Principal, Customer, LeadView, Vehicle, DealView, FeedConfig, FeedOptions, CustomerTimelineEntry } from '@freedms/shared';
+import type { AuthClaims, Principal, Customer, LeadView, Vehicle, DealView, FeedConfig, FeedOptions, CustomerTimelineEntry, LotAnalytics, AgingAction, PricingAction, MakeMetrics } from '@freedms/shared';
 import { AssistantBilling, PHOTO_PRICE, priceForTool, type AssistantMeter } from './assistant-billing.js';
 import { ASSISTANT_SETTLEMENT_RESERVE_MS, ASSISTANT_TURN_BUDGET_MS, expired, timeLimit, withinAssistantBudget, type AssistantEntitlement } from './assistant.js';
 import { ApiError, requireId } from './errors.js';
@@ -11,7 +11,7 @@ import { parseBody, response, type ApiRequest, type ApiResponse } from './handle
 import { tools } from './mcp/tools.js';
 import { executeTool, type ToolResult } from './mcp/execute.js';
 
-const surfaces = ['vehicle', 'contact', 'lead', 'deal', 'vehicles', 'leads', 'contacts'] as const;
+const surfaces = ['vehicle', 'contact', 'lead', 'deal', 'vehicles', 'leads', 'contacts', 'analytics'] as const;
 export type AssistantContext = {surface: typeof surfaces[number]; id?: string};
 type Execute = (request: ApiRequest) => Promise<ApiResponse>;
 type CustomerView = Customer & {timeline: CustomerTimelineEntry[]; communications: CustomerTimelineEntry[]};
@@ -48,6 +48,7 @@ export const assistantSkills: SkillDefinition[] = [
   {id: 'lead_summary', name: 'Lead summary', kind: 'summary', surfaces: ['lead'], reads: ['get_lead', 'get_customer', 'list_deals', 'get_vehicle'], writes: []},
   {id: 'clean_record', name: 'Clean this record', kind: 'cleanup', surfaces: ['contact', 'lead'], reads: ['get_lead', 'get_customer'], writes: ['update_customer']},
   {id: 'cleanup_pass', name: 'Cleanup pass', kind: 'cleanup', surfaces: ['leads', 'contacts'], reads: ['list_customers', 'list_leads'], writes: ['update_customer']},
+  {id: 'lot_review', name: 'Lot review', kind: 'summary', surfaces: ['analytics'], reads: ['get_lot_analytics'], writes: []},
 ];
 // Conditional steps use the same plan for the displayed price and execution.
 function readPlan(skill: SkillDefinition, context: AssistantContext, record: ContextRecord | null) {
@@ -222,6 +223,56 @@ export async function assistantSkillsEndpoint(request: ApiRequest, principal: Pr
       const recon = v.reconCosts.reduce((sum, row) => sum + row.amount, 0);
       const blockers = [v.status === 'in recon' ? 'in recon' : '', reasons.length ? `not listed (${reasons.join('; ')})` : '', v.agingDays >= 90 ? 'aged (90+ days)' : '', !v.listPrice ? 'no price' : ''].filter(Boolean);
       reply = `${vehicleName(v)}\nCost: ${money(v.cost)}\n${v.reconCosts.map(r => `Recon: ${r.description}: ${money(r.amount)}\n`).join('')}Recon total: ${money(recon)}\nCost + recon: ${money(v.cost + recon)}\nList price: ${money(v.listPrice)}\nAging: ${v.agingDays} days; stocked ${v.dateStocked}\nFeed: ${reasons.length ? `not listed — ${reasons.join('; ')}` : 'listed'}; schedule: ${feed.schedule}\n${dealHistory(deals)}\n${blockers.length ? `Sale blockers: ${blockers.join(', ')}.` : 'No sale blockers found.'}`;
+    } else if (skill.id === 'lot_review') {
+      // Facts only from the get_lot_analytics payload (#129 grounding):
+      // the same settled sections the Analytics page renders, restated.
+      const data = await call<LotAnalytics>('get_lot_analytics');
+      const loaded = <T,>(section: LotAnalytics[keyof LotAnalytics]): T | null => section.status === 'fulfilled' ? section.value as T : null;
+      const failed = (Object.entries(data) as [string, LotAnalytics[keyof LotAnalytics]][]).filter(([, s]) => s.status === 'rejected').map(([name]) => name);
+      const inv = loaded<{count: number; totalCost: number; buckets: {bucket: string; count: number; totalCost: number}[]}>(data.inventory);
+      const sales = loaded<{count: number; medianDays: number | null; grossPerDay: number | null; span: number}>(data.sales);
+      const turn = loaded<{rate: number | null; average: number}>(data.turn);
+      const lines: string[] = [];
+      if (inv) lines.push(`On lot: ${inv.count} vehicle(s), ${money(inv.totalCost)} in cost. Capital in aged 91+: ${money(inv.buckets[3]?.totalCost ?? 0)} across ${inv.buckets[3]?.count ?? 0} vehicle(s).`);
+      if (turn && sales) lines.push(turn.rate !== null ? `Turn rate: ${turn.rate.toFixed(1)}× — ${sales.count} sold ÷ ${Number(turn.average.toFixed(2))} average on lot (trailing 12 months).` :
+        sales.count >= 10 && sales.span >= 180 ? 'Turn rate: not shown — no inventory at the reconstructed month ends.' :
+        `Turn rate: not shown yet — it needs 10 sales across 6 months; you have ${sales.count} sales spanning ${sales.span} days.`);
+      if (sales) lines.push(sales.medianDays !== null && sales.grossPerDay !== null ? `Median days to sell: ${sales.medianDays} days. Gross per day: ${money(sales.grossPerDay)} (front gross ÷ days on lot, ${sales.count} sales, trailing 12 months).` :
+        `Sales numbers need 5 sales before medians are shown; you have ${sales.count} sale(s) in the trailing 12 months.`);
+      const proposals: string[] = [];
+      const aging = loaded<{rows: AgingAction[]; total: number}>(data.aging);
+      if (aging) {
+        for (const row of aging.rows) proposals.push(row.kind === 'reprice' ? `Reprice ${row.vehicle} (stock ${row.stockNumber}, ${row.days} days on lot) from ${money(row.listPrice)} to ${money(row.suggestedPrice!)} — your ${row.familySales} ${row.model}s sold at that median.` :
+          row.kind === 'recon' ? `Start recon: ${row.vehicle} (stock ${row.stockNumber}, ${row.days} days on lot). ${row.reconBasis}${row.medianDays === null ? '' : ` Your family median is ${row.medianDays} days to sell.`}` :
+          row.familySales < 5 ? `Review ${row.vehicle} (stock ${row.stockNumber}, ${row.days} days on lot) — only ${row.familySales} ${row.model}s sold in 12 months, so there is no suggested price. This one needs your eyes.` :
+          `Review ${row.vehicle} (stock ${row.stockNumber}, ${row.days} days on lot) — already priced at or below your ${row.model} family median, so no price cut is suggested.`);
+        if (aging.total > aging.rows.length) proposals.push(`…and ${aging.total - aging.rows.length} more aged vehicle(s) beyond the ${aging.rows.length} shown.`);
+      }
+      const pricing = loaded<{rows: PricingAction[]; total: number}>(data.pricing);
+      if (pricing) for (const row of pricing.rows) proposals.push(row.kind === 'reprice' ? `Reprice ${row.vehicle} (stock ${row.stockNumber}, ${row.days} days on lot) from ${money(row.listPrice)} to ${money(row.suggestedPrice!)} — it is listed above the highest ${row.model} sale (${money(row.familyHighestPrice)}); the family median is ${money(row.familyMedianPrice)} from ${row.familySales} sales.` :
+        `Hold price: ${row.vehicle} (stock ${row.stockNumber}, ${row.days} days on lot) is at ${money(row.listPrice)}, at or under the ${row.model} median of ${money(row.familyMedianPrice)}, and past the family median of ${row.familyMedianDays} days to sell — check photos and recon before cutting the price.`);
+      const segments = loaded<{rows: MakeMetrics[]}>(data.segments);
+      if (segments) for (const row of segments.rows) {
+        if (row.guidance === 'stock-more') proposals.push(`Stock more ${row.make}: ${row.daysSupply} days of supply (${row.onLot} on lot, ${row.sold90} sold in 90 days).`);
+        if (row.guidance === 'dont-stock-more') proposals.push(`Don't stock more ${row.make}: ${row.daysSupply} days of supply (${row.onLot} on lot, ${row.sold90} sold in 90 days).`);
+      }
+      // The reply rides back into chat history, where a turn over 16,000
+      // characters is rejected outright — bound the proposal list well
+      // under that and name how many were left for the page.
+      if (proposals.length) {
+        const intro = 'Proposals (nothing is applied until you approve it on the Analytics page or tell me to change a record):';
+        let used = lines.join('\n').length + intro.length + 1;
+        const shown: string[] = [];
+        for (const proposal of proposals) {
+          if (shown.length && used + proposal.length + 3 > 12000) break;
+          shown.push(proposal); used += proposal.length + 3;
+        }
+        const omitted = proposals.length - shown.length;
+        lines.push(`${intro}\n${shown.map(p => `- ${p}`).join('\n')}${omitted ? `\nPlus ${omitted} more proposal(s) — the Analytics page shows the full list.` : ''}`);
+      } else lines.push(aging && pricing && segments ? 'No proposals right now — nothing aged, mispriced, or overstocked needs a decision.' :
+        'No proposals could be computed — one or more sections did not load, so this is not an all-clear.');
+      if (failed.length) lines.push(`Some sections could not be loaded: ${failed.join(', ')}. The numbers above are only from the sections that loaded.`);
+      reply = lines.join('\n');
     } else if (skill.kind === 'summary') {
       const lead = context.surface === 'lead' ? await call<LeadView>('get_lead', {id: context.id}) : undefined;
       const c = await call<CustomerView>('get_customer', {id: lead?.customerId ?? context.id});
