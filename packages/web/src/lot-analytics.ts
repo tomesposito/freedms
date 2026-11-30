@@ -1,4 +1,4 @@
-import type {AgingAction, LotAnalytics, OverviewSection} from '@freedms/shared';
+import type {AgingAction, LotAnalytics, MakeMetrics, OverviewSection, PricingAction} from '@freedms/shared';
 import {init} from 'echarts/core';
 import {chartOption, overviewDefinition} from './overview';
 import type {UI} from './desking';
@@ -44,12 +44,51 @@ function aging(data: LotAnalytics, scope: string) {
     (!list ? retry : list.total === 0 ? '<p>No cars at 61 days or more and none stuck in recon.</p>' : (list.total > 50 ? `<p>Showing the oldest 50 of ${list.total} vehicles needing a decision.</p>` : '') + (agedRows.length ? '<h3>On the lot 61 days or more</h3>' + actionTable(agedRows, scope) : ''));
 
 }
-function segments(data: LotAnalytics) {
+function pricingProposal(r: PricingAction) {
+  if (r.kind === 'reprice') return ['Reprice to ' + price(r.suggestedPrice!), 'Your ' + r.familySales + ' ' + r.model + ' sales had a median price of ' + price(r.familyMedianPrice) + '. The highest ' + r.model + ' sale was ' + price(r.familyHighestPrice) + ' — this one is listed above it.'];
+  return ['Hold price — review the listing', 'Listed at or below your ' + r.model + ' median of ' + price(r.familyMedianPrice) + ', and on the lot ' + r.days + ' days against a ' + r.familyMedianDays + ' day median to sell. Cutting this price gives away gross your own history does not justify. Check photos and recon first.'];
+}
+function pricingProposalHtml(r: PricingAction, scope: string) {
+  const record = '#/vehicles/' + encodeURIComponent(r.id);
+  const href = record + (r.kind === 'reprice' ? '/edit?suggestedPrice=' + r.suggestedPrice : '');
+  const key = JSON.stringify(['analytics', scope, 'pricing', r.id, r.kind, r.suggestedPrice]);
+  let dismissed = false;
+  try {dismissed = sessionStorage.getItem(key) === '1';} catch {}
+  const [title, basis] = pricingProposal(r);
+  return dismissed ? 'Dismissed this session' : `<div><strong>${e(title)}</strong><p>${e(basis)}</p><a class="button primary" href="${e(href)}">Approve</a> <button data-dismiss="${e(key)}">Dismiss</button></div>`;
+}
+function pricing(data: LotAnalytics, scope: string) {
+  const p = value(data.pricing);
+  if (!p) return retry;
+  const sales = value(data.sales);
+  if (!p.decidableFamilies) return `<p>No pricing comparisons yet. A suggested price needs 5 sales of the same kind of car. You have ${sales?.count ?? 0} sales in total.</p>`;
+  const covered = p.coveredAbove ? `<p>${p.coveredAbove} aged ${p.coveredAbove === 1 ? 'vehicle' : 'vehicles'} with a pricing comparison ${p.coveredAbove === 1 ? 'is' : 'are'} covered in Aging above and ${p.coveredAbove === 1 ? 'does' : 'do'} not repeat here.</p>` : '';
+  const cap = p.total > 50 ? `<p>Showing 50 of ${p.total} pricing proposals.</p>` : '';
+  const table = p.rows.length ? '<div class="table-wrap"><table><thead><tr>' + ['Stock', 'Vehicle', 'Days', 'List price', 'Family median', 'Family highest', 'Proposal'].map(h => '<th>' + h + '</th>').join('') + '</tr></thead><tbody>' + p.rows.map(r => {
+    const record = '#/vehicles/' + encodeURIComponent(r.id);
+    return `<tr><td><a href="${e(record)}">${e(r.stockNumber)}</a></td><td>${e(r.vehicle)}</td><td>${r.days}</td><td>${price(r.listPrice)}</td><td>${price(r.familyMedianPrice)}</td><td>${price(r.familyHighestPrice)}</td><td>${pricingProposalHtml(r, scope)}</td></tr>`;
+  }).join('') + '</tbody></table></div>' : '<p>No pricing proposals right now. Nothing on the lot is priced above what its family has sold for, and nothing past its family median days to sell is priced at or below the median.</p>';
+  return covered + cap + table;
+}
+function guidanceHtml(r: MakeMetrics, scope: string) {
+  if (r.guidance === 'about-right') return 'About right';
+  if (r.guidance !== 'stock-more' && r.guidance !== 'dont-stock-more') return '—';
+  const key = JSON.stringify(['analytics', scope, 'guidance', r.make, r.guidance]);
+  let stored: string | null = null;
+  try {stored = sessionStorage.getItem(key);} catch {}
+  if (stored === 'noted') return 'Noted this session';
+  if (stored === '1') return 'Dismissed this session';
+  const title = r.guidance === 'stock-more' ? 'Stock more' : "Don't stock more";
+  const basis = r.onLot + ' on lot, ' + r.sold90 + ' sold in 90 days — ' + r.daysSupply + ' days of supply.';
+  // Guidance proposals have no write path: Noted and Dismiss are session-only, recorded nowhere.
+  return `<div><strong>${e(title)}</strong><p>${e(basis)}</p><button data-noted="${e(key)}">Noted</button> <button data-dismiss="${e(key)}">Dismiss</button></div>`;
+}
+function segments(data: LotAnalytics, scope = '') {
   const s = value(data.segments);
   if (!s) return retry;
   const sales = value(data.sales);
   const thinBasis = sales && sales.count < 5 ? `<p>Median days to sell and gross per day for your store need 5 sales. You have ${sales.count}.</p>` : '';
-  return thinBasis + (s.rows.length ? '<div class="table-wrap"><table><thead><tr>' + ['Make', 'Sales · 12 mo', 'Median days · 12 mo', 'Avg front gross · 12 mo', 'Gross/day · 12 mo', 'On lot now', 'Sold · 90 days', 'Days of supply · 90 days'].map(h => '<th>' + h + '</th>').join('') + '</tr></thead><tbody>' + s.rows.map(r => `<tr><th>${e(r.make)}</th><td>${r.count}</td><td>${r.medianDays ?? '—'}</td><td>${money(r.averageGross)}</td><td>${money(r.grossPerDay)}</td><td>${r.onLot}</td><td>${r.sold90}</td><td>${r.daysSupply ?? 'No sales in 90 days'}</td></tr>`).join('') + '</tbody></table></div>' : '<p>A make needs 3 sales to appear here.</p>') + `<small>Medians need 5 sales. ${s.omittedSales} sales across ${s.omittedMakes} makes below the 3-sale minimum.</small>`;
+  return thinBasis + (s.rows.length ? '<div class="table-wrap"><table><thead><tr>' + ['Make', 'Sales · 12 mo', 'Median days · 12 mo', 'Avg front gross · 12 mo', 'Gross/day · 12 mo', 'On lot now', 'Sold · 90 days', 'Days of supply · 90 days', 'Guidance'].map(h => '<th>' + h + '</th>').join('') + '</tr></thead><tbody>' + s.rows.map(r => `<tr><th>${e(r.make)}</th><td>${r.count}</td><td>${r.medianDays ?? '—'}</td><td>${money(r.averageGross)}</td><td>${money(r.grossPerDay)}</td><td>${r.onLot}</td><td>${r.sold90}</td><td>${r.daysSupply ?? 'No sales in 90 days'}</td><td>${guidanceHtml(r, scope)}</td></tr>`).join('') + '</tbody></table></div>' : '<p>A make needs 3 sales to appear here.</p>') + `<small>Medians need 5 sales. ${s.omittedSales} sales across ${s.omittedMakes} makes below the 3-sale minimum.</small>`;
 }
 type TileResult = {amount: string | number; basis: string};
 interface Tile {
@@ -109,7 +148,7 @@ const tiles: Tile[] = [
 ];
 export const analyticsDefinition = {
   tiles,
-  sections: [{title: 'Aging — cars that need a decision', render: aging}, {title: 'What sells, and what to stock', render: segments}],
+  sections: [{title: 'Aging — cars that need a decision', render: aging}, {title: 'Pricing against your own sales', render: pricing}, {title: 'What sells, and what to stock', render: segments}],
 };
 export function analyticsHtml(data?: LotAnalytics, scope = '') {
   const inv = value(data?.inventory), sales = value(data?.sales);
@@ -135,6 +174,10 @@ export async function analyticsRoute(ui: UI, scope: string) {
     document.querySelectorAll<HTMLButtonElement>('[data-dismiss]').forEach(b => b.onclick = () => {
       try {sessionStorage.setItem(b.dataset.dismiss!, '1');} catch {}
       b.parentElement!.textContent = 'Dismissed this session';
+    });
+    document.querySelectorAll<HTMLButtonElement>('[data-noted]').forEach(b => b.onclick = () => {
+      try {sessionStorage.setItem(b.dataset.noted!, 'noted');} catch {}
+      b.parentElement!.textContent = 'Noted this session';
     });
     const el = document.querySelector<HTMLElement>('.analytics-chart'), inventory = value(data.inventory);
     if (el && inventory) {

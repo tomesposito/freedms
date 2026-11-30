@@ -69,16 +69,23 @@ export interface AgingAction {
   kind: 'reprice' | 'review' | 'recon'; suggestedPrice: number | null; familySales: number;
   model: string; medianDays: number | null; reconBasis: string;
 }
+export interface PricingAction {
+  id: string; stockNumber: string; vehicle: string; days: number; listPrice: number;
+  kind: 'reprice' | 'hold'; suggestedPrice: number | null; familySales: number;
+  model: string; familyMedianPrice: number; familyHighestPrice: number; familyMedianDays: number;
+}
 export interface LotAnalytics {
   inventory: OverviewSection<{count: number; totalCost: number; buckets: InventoryReport['buckets']}>;
   sales: OverviewSection<{count: number; medianDays: number | null; grossPerDay: number | null;
     last30: SalesSummary; last90: SalesSummary; span: number}>;
   turn: OverviewSection<{rate: number | null; average: number}>;
   aging: OverviewSection<{rows: AgingAction[]; total: number}>;
+  pricing: OverviewSection<{rows: PricingAction[]; total: number; coveredAbove: number; decidableFamilies: number}>;
   segments: OverviewSection<{rows: MakeMetrics[]; omittedMakes: number; omittedSales: number}>;
 }
 export interface SalesSummary {dealsSold: number; totalFrontGross: number}
+export type StockingGuidance = 'stock-more' | 'dont-stock-more' | 'about-right' | 'no-sales';
 export interface MakeMetrics {
   make: string; count: number; medianDays: number | null; averageGross: number; grossPerDay: number;
-  onLot: number; sold90: number; daysSupply: number | null;
+  onLot: number; sold90: number; daysSupply: number | null; guidance: StockingGuidance | null;
 }
