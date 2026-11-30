@@ -1,4 +1,4 @@
-import type {AgingAction, LotAnalytics, OverviewSection} from '@freedms/shared';
+import type {AgingAction, LotAnalytics, OverviewSection, PricingAction} from '@freedms/shared';
 import type {TenantRepository} from './repository.js';
 import {inventoryRow, inventorySnapshot, summarizeSales} from './reports.js';
 
@@ -49,7 +49,7 @@ export async function lotAnalytics(repo: TenantRepository, now: Date): Promise<L
   });
   const both = Promise.all([inventory, sales]);
   const span = (rows: Sale[]) => rows.length ? (Date.parse(rows.at(-1)!.sold) - Date.parse(rows[0].sold)) / day : 0;
-  const [snapshot, metrics, turn, aging, segments] = await Promise.all([
+  const [snapshot, metrics, turn, aging, pricing, segments] = await Promise.all([
     settle(inventory.then(({report}) => ({...report.totals, buckets: report.buckets}))),
     settle(sales.then(rows => ({
       count: rows.length, span: span(rows), medianDays: rows.length >= 5 ? median(rows.map(r => r.days)) : null,
@@ -82,6 +82,32 @@ export async function lotAnalytics(repo: TenantRepository, now: Date): Promise<L
       });
       return {rows, total: eligible.length};
     })),
+    settle(both.then(([{records, report}, sales]) => {
+      const families = group(sales, r => family(r.make, r.model));
+      const decidableFamilies = [...families.values()].filter(basis => basis.length >= 5).length;
+      // Dedupe: a vehicle claimed by the aging list (61+ days, or in recon at 30+ days)
+      // never repeats here; coveredAbove counts only vehicles a pricing proposal
+      // would have fired for, suppressed by that rule.
+      const claimed = new Set(report.rows.filter(r => r.agingDays >= 61 || (r.status === 'in recon' && r.agingDays >= 30)).map(r => records.get(r)!.id));
+      let coveredAbove = 0;
+      const all: PricingAction[] = [];
+      for (const r of report.rows) {
+        const v = records.get(r)!, basis = families.get(family(v.make, v.model)) ?? [];
+        if (basis.length < 5) continue;
+        const familyMedianPrice = Math.round(median(basis.map(s => s.price)));
+        const familyHighestPrice = Math.max(...basis.map(s => s.price));
+        const familyMedianDays = median(basis.map(s => s.days));
+        const kind = r.listPrice > familyHighestPrice ? 'reprice' : r.listPrice <= familyMedianPrice && r.agingDays > familyMedianDays ? 'hold' : null;
+        if (!kind) continue;
+        if (claimed.has(v.id)) {coveredAbove++; continue;}
+        all.push({
+          id: v.id, stockNumber: r.stockNumber, vehicle: r.vehicle, days: r.agingDays, listPrice: r.listPrice,
+          kind, suggestedPrice: kind === 'reprice' ? familyMedianPrice : null, familySales: basis.length, model: v.model,
+          familyMedianPrice, familyHighestPrice, familyMedianDays
+        });
+      }
+      return {rows: all.slice(0, 50), total: all.length, coveredAbove, decidableFamilies};
+    })),
     settle(both.then(([{vehicles}, sales]) => {
       const makes = group(sales, r => key(r.make)), stock = group(vehicles, v => key(v.make));
       let omittedSales = 0, omittedMakes = 0;
@@ -89,14 +115,19 @@ export async function lotAnalytics(repo: TenantRepository, now: Date): Promise<L
       for (const [name, basis] of makes) {
         if (basis.length < 3) {omittedSales += basis.length; omittedMakes++; continue;}
         const sold90 = basis.filter(r => r.sold >= cutoff(90)).length, onLot = stock.get(name)?.length ?? 0;
+        const daysSupply = sold90 ? Math.round(onLot * 90 / sold90) : null;
+        // Guidance needs 5+ sales in 12 months (brief: 3-4 sales -> guidance null,
+        // whatever the supply number). Thresholds are strict: under 30 / over 120.
+        const guidance = basis.length < 5 ? null : daysSupply === null ? 'no-sales' as const
+          : daysSupply < 30 ? 'stock-more' as const : daysSupply > 120 ? 'dont-stock-more' as const : 'about-right' as const;
         rows.push({
           make: basis[0].make, count: basis.length, medianDays: basis.length >= 5 ? median(basis.map(r => r.days)) : null,
           averageGross: Math.round(summary(basis).totalFrontGross / basis.length), grossPerDay: daily(basis),
-          sold90, onLot, daysSupply: sold90 ? Math.round(onLot * 90 / sold90) : null
+          sold90, onLot, daysSupply, guidance
         });
       }
       return {rows: rows.sort((a, b) => a.make.localeCompare(b.make)), omittedMakes, omittedSales};
     })),
   ]);
-  return {inventory: snapshot, sales: metrics, turn, aging, segments};
+  return {inventory: snapshot, sales: metrics, turn, aging, pricing, segments};
 }
