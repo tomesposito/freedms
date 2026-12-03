@@ -56,6 +56,46 @@ test('finance interest amortizes in cents; ended terms clear rounding, lease ret
   assert.equal(rows.find(r => r.dealId === 'ended')!.estimatedPayoffCents, 0);
   const lease = rows.find(r => r.dealId === 'lease')!; assert.equal(lease.estimatedPayoffCents, 600000); assert.match(lease.payoffBasis, /purchase option/); assert.match(lease.reasons[1], /Lease term of 36/);
 });
+test('term ending soon fires at 1-6 payments left for finance and lease, never at 0 or 7', async () => {
+  const {call, deal} = await setup();
+  // Sold 2023-01-31, now 2026-10-19: 44 whole months owned.
+  await deal('soon-finance', {pencils: [{type: 'finance' as const, id: 'p', name: 'Working', price: 1200000, down: 0, term: 48, aprBps: 0, lease: null, fiSelections: []}]});
+  await deal('soon-lease', {type: 'lease', pencils: [{type: 'lease' as const, id: 'p', name: 'Working', price: 1200000, down: 0, term: 50, aprBps: 0, lease: {...defaultLeaseTerms(1200000), residualAmount: 600000, residualPercentBps: 5000}, fiSelections: []}]});
+  await deal('not-yet', {pencils: [{type: 'finance' as const, id: 'p', name: 'Working', price: 1200000, down: 0, term: 51, aprBps: 0, lease: null, fiSelections: []}]});
+  const rows: EquityMiningEntry[] = (await call()).data;
+  const finance = rows.find(r => r.dealId === 'soon-finance')!;
+  assert.equal(finance.remainingPayments, 4); assert.equal(finance.termEndingSoon, true);
+  assert.ok(finance.reasons.some(r => r === '4 scheduled payments left on a 48-month finance term from 2023-01-31T12:00:00.000Z: term ending soon (6 or fewer payments left).'));
+  assert.ok(!finance.reasons.some(r => /has ended/.test(r)));
+  const lease = rows.find(r => r.dealId === 'soon-lease')!;
+  assert.equal(lease.remainingPayments, 6); assert.equal(lease.termEndingSoon, true);
+  assert.ok(lease.reasons.some(r => /6 scheduled payments left on a 50-month lease term/.test(r)));
+  // 7 payments left fires nothing on its own: a young sale (6 months owned, term 13) has no other rule.
+  const youngRecord = await deal('young', {history: [], updatedAt: '2026-04-19T12:00:00.000Z', pencils: [{type: 'finance' as const, id: 'p', name: 'Working', price: 1200000, down: 0, term: 13, aprBps: 0, lease: null, fiSelections: []}]});
+  const young = ownershipSignals(youngRecord, undefined, now);
+  assert.equal(young.remainingPayments, 7); assert.equal(young.termEndingSoon, false); assert.deepEqual(young.reasons, []);
+  assert.equal((await call()).data.some((r: EquityMiningEntry) => r.dealId === 'young'), false);
+  assert.equal(rows.find(r => r.dealId === 'not-yet')!.termEndingSoon, false);
+});
+test('counts and summary come from the same entries; consent echoes the customer record', async () => {
+  const {call, deal, makeLead} = await setup();
+  await deal('flagged'); // 44 months, term 60: trade window + vehicle age, no proximity
+  const revokedLead = await makeLead('Revoked Rita');
+  const customer = (await call('A', 'GET', `/customers/${revokedLead.customerId}`)).data;
+  const put = await call('A', 'PUT', `/customers/${revokedLead.customerId}`, {version: customer.version, name: 'Revoked Rita', phone: '', email: '', address: '', notes: '', consent: {status: 'revoked', timestamp: '2026-10-01T00:00:00.000Z', source: 'test'}});
+  assert.equal(put.status, 200);
+  await deal('revoked-deal', {customerId: revokedLead.customerId, leadId: revokedLead.id});
+  await deal('recent-cash', {type: 'cash', history: [], updatedAt: '2026-10-01T12:00:00.000Z'});
+  const res = await call();
+  const rows: EquityMiningEntry[] = res.data;
+  assert.equal(rows.length, 2);
+  assert.deepEqual(res.counts, {opportunities: 2, termEndingSoon: 0, termEnded: 0, tradeWindow: 2});
+  assert.deepEqual(res.summary, {soldDeals: 3, oldestSaleMonths: 44});
+  assert.equal(rows.find(r => r.dealId === 'revoked-deal')!.consent.status, 'revoked');
+  assert.equal(rows.find(r => r.dealId === 'flagged')!.consent.status, 'unknown');
+  assert.deepEqual((await call('B')).counts, {opportunities: 0, termEndingSoon: 0, termEnded: 0, tradeWindow: 0});
+  assert.deepEqual((await call('B')).summary, {soldDeals: 0, oldestSaleMonths: null});
+});
 test('generation clamps UTC dates, writes events, skips missing leads and never recreates done/dismissed tasks', async () => {
   const {call, deal, lead, repositories} = await setup(); await deal('sale'); await deal('orphan', {customerId: 'no-leads', leadId: null});
   assert.equal(addOwnershipMonths('2024-01-31T09:00:00.000Z', 1), '2024-02-29T09:00:00.000Z');

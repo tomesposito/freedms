@@ -68,17 +68,25 @@ export async function crm(request: ApiRequest, principal: Principal, repo: Tenan
     onlyKeys(query, ['search']); const search = text(query.search ?? '', 'Search', 200, true).toLowerCase();
     const [deals, customers, leads, vehicles] = await Promise.all([repo.crmList('deal'), repo.crmList('customer'), repo.crmList('lead'), repo.list({})]);
     const entries: EquityMiningEntry[] = [];
+    let soldDeals = 0, oldestSaleMonths: number | null = null;
     for (const deal of deals.filter(d => d.status === 'sold')) {
-      const customer = customers.find(c => c.id === deal.customerId); if (!customer || !customer.name.toLowerCase().includes(search)) continue;
+      const customer = customers.find(c => c.id === deal.customerId); if (!customer) continue;
       const vehicle = vehicles.find(v => v.id === deal.vehicleId), signals = ownershipSignals(deal, vehicle, now);
+      soldDeals++; oldestSaleMonths = oldestSaleMonths === null ? signals.monthsOwned : Math.max(oldestSaleMonths, signals.monthsOwned);
+      if (!customer.name.toLowerCase().includes(search)) continue;
       if (!signals.reasons.length) continue;
       entries.push({...signals, customer: {id: customer.id, name: customer.name}, customerId: customer.id, dealId: deal.id,
         leadId: ownershipLead(deal, leads)?.id ?? null, vehicle: vehicle ? {id: vehicle.id, year: vehicle.year, make: vehicle.make, model: vehicle.model, stockNumber: vehicle.stockNumber} : null,
         dealType: deal.type, tradeRecorded: !!deal.trade, tradeAllowance: deal.trade?.allowance ?? 0, tradePayoff: deal.trade?.payoff ?? 0,
-        saleNetEquityCents: (deal.trade?.allowance ?? 0) - (deal.trade?.payoff ?? 0), mileageBand: null});
+        saleNetEquityCents: (deal.trade?.allowance ?? 0) - (deal.trade?.payoff ?? 0), mileageBand: null, consent: {status: customer.consent.status}});
     }
     entries.sort((a, b) => b.monthsOwned - a.monthsOwned || a.customer.name.localeCompare(b.customer.name) || a.dealId.localeCompare(b.dealId));
-    return response(200, {data: entries});
+    // Counts are computed from the same entries the page renders; there is no second store of truth.
+    const counts = {opportunities: entries.length,
+      termEndingSoon: entries.filter(en => en.termEndingSoon).length,
+      termEnded: entries.filter(en => en.termMonths !== null && en.remainingPayments === 0).length,
+      tradeWindow: entries.filter(en => en.monthsOwned >= 35).length};
+    return response(200, {data: entries, counts, summary: {soldDeals, oldestSaleMonths}});
   }
   if (path === '/ownership-cycle/generate' && method === 'POST') {
     onlyKeys(query, []); onlyKeys(parseBody(request.body), []);

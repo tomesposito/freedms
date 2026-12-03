@@ -264,8 +264,9 @@ Truck photos by Kevauto, resized and cropped in the app. [Front photo](https://c
 ![Leads list](docs/screenshots/leads-list.png)
 
 **Equity mining** — sold customers flagged as trade opportunities with visible reasons.
-A worklist for humans — nothing is contacted automatically. This capture shows a new
-workspace before any customer has owned long enough to qualify.
+A worklist for humans — nothing is contacted automatically. This capture is from a
+local verification workspace: counts on top, one card per flagged customer, consent
+states gating the follow-up action, and the limits panel at the bottom.
 
 ![Equity mining](docs/screenshots/equity-mining.png)
 
@@ -658,9 +659,18 @@ production operational readiness have not been established by the offline tests.
 
 ## Leads and CRM (build 2)
 
-Equity mining lives under Leads (`#/leads/equity`). It returns one entry per sold
+Equity mining has its own page (`#/equity`, in the sidebar next to Leads; the old
+`#/leads/equity` route redirects there). It returns one entry per sold
 deal if **ownership is at least 35 whole months**, **a finance/lease term has
-ended**, or **vehicle age is at least 8 years AND ownership is at least 24 months**.
+ended**, **a finance/lease term is ending soon (1–6 scheduled payments left)**, or
+**vehicle age is at least 8 years AND ownership is at least 24 months**.
+The endpoint also returns a counts block (opportunities, term ending soon, term
+ended, in the trade window) computed from the same entries, a summary of sold
+deals for the empty states, and each customer's consent status: a `revoked`
+customer shows "Consent revoked — do not contact" with no follow-up action, and
+an `unknown` consent is flagged "confirm before contacting". The page never
+shows a dollar figure called equity; the estimated payoff always travels with
+its basis line.
 Age uses the current UTC year minus model year (minimum zero). Ownership uses
 completed UTC month anniversaries, clamping month-end days. Sale date is the latest
 sold history timestamp, falling back to `updatedAt` for sold records without one.

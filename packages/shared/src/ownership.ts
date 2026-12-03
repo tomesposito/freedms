@@ -10,6 +10,7 @@ export interface EquityMiningEntry {
   tradeAllowance: number; tradePayoff: number; saleNetEquityCents: number; tradeRecorded: boolean;
   estimatedPayoffCents: number | null; payoffBasis: string; termMonths: number | null;
   remainingPayments: number | null; mileageBand: null; reasons: string[];
+  termEndingSoon: boolean; consent: {status: 'unknown' | 'granted' | 'revoked'};
 }
 /** UTC month arithmetic clamps the day to the destination month's final day. */
 export function addOwnershipMonths(value: string, months: number): string {
@@ -54,6 +55,9 @@ export function ownershipSignals(deal: Deal, vehicle: Vehicle | undefined, now: 
   const reasons: string[] = [];
   if (monthsOwned >= 35) reasons.push(`Owned ${monthsOwned} whole months since ${sold}: ownership trade window starts at 35 months.`);
   if (termMonths !== null && monthsOwned >= termMonths) reasons.push(`${deal.type === 'lease' ? 'Lease' : 'Finance'} term of ${termMonths} months has ended after ${monthsOwned} months; ${remainingPayments} scheduled payments remain.`);
+  // Proximity: 1-6 scheduled payments left. Disjoint from the ended rule above (remaining = 0 there).
+  const termEndingSoon = remainingPayments !== null && remainingPayments >= 1 && remainingPayments <= 6;
+  if (termEndingSoon) reasons.push(`${remainingPayments} scheduled payments left on a ${termMonths}-month ${deal.type === 'lease' ? 'lease' : 'finance'} term from ${sold}: term ending soon (6 or fewer payments left).`);
   if (vehicleAgeYears !== null && vehicleAgeYears >= 8 && monthsOwned >= 24) reasons.push(`Vehicle is ${vehicleAgeYears} years old and owned ${monthsOwned} months (thresholds: 8 years and 24 months).`);
-  return {saleDate: sold, monthsOwned, vehicleAgeYears, termMonths, remainingPayments, estimatedPayoffCents, payoffBasis, reasons};
+  return {saleDate: sold, monthsOwned, vehicleAgeYears, termMonths, remainingPayments, estimatedPayoffCents, payoffBasis, reasons, termEndingSoon};
 }

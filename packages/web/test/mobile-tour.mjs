@@ -40,7 +40,7 @@ const routes=[
   '/new',
   '/leads',
   '/leads/new',
-  '/leads/equity',
+  '/equity',
   `/leads/${lead.id}`,
   `/vehicles/${vehicle.id}`,
   `/vehicles/${vehicle.id}/edit`,
@@ -166,7 +166,7 @@ try {
   // Refresh the README shell captures from the same real offline fixtures.
   // Parts and worksheet/share section captures belong to readme-shell-tour.mjs.
   const captures = {
-    'inventory-list': '/', 'leads-list': '/leads', 'equity-mining': '/leads/equity',
+    'inventory-list': '/', 'leads-list': '/leads', 'equity-mining': '/equity',
     'credit-application': `/deals/${deal.id}/credit`,
     'compliance': `/deals/${deal.id}/compliance`, 'deal-jacket': `/deals/${deals.find(d=>d.status==='sold').id}/jacket`,
     'service-board': '/service', 'service-settings': '/service/settings', 'repair-order': `/service/repair-orders/${ros[0].id}`,
