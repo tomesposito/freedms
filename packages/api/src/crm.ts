@@ -1,4 +1,4 @@
-import { addOwnershipMonths, ownershipLead, ownershipSignals, saleDate, type EquityMiningEntry, type CustomerTimelineEntry } from '@freedms/shared';
+import { addOwnershipMonths, equityServiceSignals, ownershipLead, ownershipSignals, saleDate, type DeclinedWorkEntry, type EquityMiningEntry, type CustomerTimelineEntry } from '@freedms/shared';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { isOverdue, type Activity, type CrmEntity, type Customer, type CustomerInput, type Lead, type LeadView, type OutboxEvent, type Principal } from '@freedms/shared';
 import type { CrmWrite, RepositoryFactory, TenantRepository } from './repository.js';
@@ -66,27 +66,62 @@ export async function crm(request: ApiRequest, principal: Principal, repo: Tenan
   const ctx = context(principal, now, request.agent); const query = request.query ?? {};
   if (path === '/equity-mining' && method === 'GET') {
     onlyKeys(query, ['search']); const search = text(query.search ?? '', 'Search', 200, true).toLowerCase();
-    const [deals, customers, leads, vehicles] = await Promise.all([repo.crmList('deal'), repo.crmList('customer'), repo.crmList('lead'), repo.list({})]);
+    const [deals, customers, leads, vehicles, repairOrders, appointments] = await Promise.all([repo.crmList('deal'), repo.crmList('customer'), repo.crmList('lead'), repo.list({}), repo.crmList('repair-order'), repo.crmList('service-appointment')]);
     const entries: EquityMiningEntry[] = [];
     let soldDeals = 0, oldestSaleMonths: number | null = null;
-    for (const deal of deals.filter(d => d.status === 'sold')) {
+    const sold = deals.filter(d => d.status === 'sold');
+    // A visit is an RO's creation or an appointment's scheduled start; no-show and future appointments never happened.
+    const visitsByCustomer = new Map<string, {at: string; vehicleId: string | null}[]>();
+    const addVisit = (customerId: string, at: string, vehicleId: string | null) => { const list = visitsByCustomer.get(customerId) ?? []; list.push({at, vehicleId}); visitsByCustomer.set(customerId, list); };
+    for (const ro of repairOrders) addVisit(ro.customerId, ro.createdAt, ro.vehicleId);
+    for (const appt of appointments) if (appt.status !== 'no-show' && Date.parse(appt.scheduledStart) <= now.getTime()) addVisit(appt.customerId, appt.scheduledStart, appt.vehicleId);
+    for (const deal of sold) {
       const customer = customers.find(c => c.id === deal.customerId); if (!customer) continue;
       const vehicle = vehicles.find(v => v.id === deal.vehicleId), signals = ownershipSignals(deal, vehicle, now);
       soldDeals++; oldestSaleMonths = oldestSaleMonths === null ? signals.monthsOwned : Math.max(oldestSaleMonths, signals.monthsOwned);
       if (!customer.name.toLowerCase().includes(search)) continue;
-      if (!signals.reasons.length) continue;
-      entries.push({...signals, customer: {id: customer.id, name: customer.name}, customerId: customer.id, dealId: deal.id,
+      const customerSold = sold.filter(d => d.customerId === customer.id);
+      const svc = equityServiceSignals({saleDate: signals.saleDate, monthsOwned: signals.monthsOwned, vehicleAgeYears: signals.vehicleAgeYears,
+        vehicleId: deal.vehicleId, visits: visitsByCustomer.get(customer.id) ?? [], soldDealCount: customerSold.length,
+        anyTradeRecorded: customerSold.some(d => !!d.trade), now});
+      const reasons = [...signals.reasons, ...svc.reasons];
+      if (!reasons.length) continue;
+      entries.push({...signals, reasons, servicedRecently: svc.servicedRecently, goneQuiet: svc.goneQuiet, repeatBuyer: svc.repeatBuyer, service: svc.service,
+        customer: {id: customer.id, name: customer.name}, customerId: customer.id, dealId: deal.id,
         leadId: ownershipLead(deal, leads)?.id ?? null, vehicle: vehicle ? {id: vehicle.id, year: vehicle.year, make: vehicle.make, model: vehicle.model, stockNumber: vehicle.stockNumber} : null,
         dealType: deal.type, tradeRecorded: !!deal.trade, tradeAllowance: deal.trade?.allowance ?? 0, tradePayoff: deal.trade?.payoff ?? 0,
         saleNetEquityCents: (deal.trade?.allowance ?? 0) - (deal.trade?.payoff ?? 0), mileageBand: null, consent: {status: customer.consent.status}});
     }
     entries.sort((a, b) => b.monthsOwned - a.monthsOwned || a.customer.name.localeCompare(b.customer.name) || a.dealId.localeCompare(b.dealId));
+    // Declined work: recommendations still declined or pending at 90+ days, oldest first, capped at 50 with the true total stated.
+    const declinedAll: DeclinedWorkEntry[] = [];
+    for (const ro of repairOrders) {
+      const customer = customers.find(c => c.id === ro.customerId); if (!customer) continue;
+      if (!customer.name.toLowerCase().includes(search)) continue;
+      for (const rec of ro.recommendations ?? []) {
+        if (rec.status !== 'declined' && rec.status !== 'pending') continue;
+        const decidedAt = rec.decidedAt ?? ro.createdAt;
+        const daysSince = Math.floor((now.getTime() - Date.parse(decidedAt)) / 86400000);
+        if (daysSince < 90) continue;
+        const customerSoldDesc = sold.filter(d => d.customerId === customer.id).sort((a, b) => saleDate(b).localeCompare(saleDate(a)));
+        const leadId = (customerSoldDesc.length ? ownershipLead(customerSoldDesc[0], leads)?.id : undefined)
+          ?? leads.filter(l => l.customerId === customer.id).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))[0]?.id ?? null;
+        declinedAll.push({repairOrderId: ro.id, recommendationId: rec.id, customer: {id: customer.id, name: customer.name}, customerId: customer.id,
+          leadId,
+          vehicleDescription: ro.vehicleDescription, description: rec.description, status: rec.status,
+          estimatedPriceCents: rec.estimatedPriceCents, repairOrderDate: ro.createdAt, daysSince, consent: {status: customer.consent.status}});
+      }
+    }
+    declinedAll.sort((a, b) => b.daysSince - a.daysSince || a.customer.name.localeCompare(b.customer.name) || a.repairOrderId.localeCompare(b.repairOrderId) || a.recommendationId.localeCompare(b.recommendationId));
+    const declinedWork = declinedAll.slice(0, 50);
     // Counts are computed from the same entries the page renders; there is no second store of truth.
     const counts = {opportunities: entries.length,
       termEndingSoon: entries.filter(en => en.termEndingSoon).length,
       termEnded: entries.filter(en => en.termMonths !== null && en.remainingPayments === 0).length,
-      tradeWindow: entries.filter(en => en.monthsOwned >= 35).length};
-    return response(200, {data: entries, counts, summary: {soldDeals, oldestSaleMonths}});
+      tradeWindow: entries.filter(en => en.monthsOwned >= 35).length,
+      servicedRecently: entries.filter(en => en.servicedRecently).length,
+      goneQuiet: entries.filter(en => en.goneQuiet).length};
+    return response(200, {data: entries, counts, summary: {soldDeals, oldestSaleMonths}, declinedWork, declinedTotal: declinedAll.length});
   }
   if (path === '/ownership-cycle/generate' && method === 'POST') {
     onlyKeys(query, []); onlyKeys(parseBody(request.body), []);

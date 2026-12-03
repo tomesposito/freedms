@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addOwnershipMonths, ownershipSignals, defaultSettings, defaultLeaseTerms, type CrmEntity, type Deal, type EquityMiningEntry, type Lead, type CustomerTimelineEntry } from '@freedms/shared';
+import { addOwnershipMonths, equityServiceSignals, ownershipSignals, defaultSettings, defaultLeaseTerms, type CrmEntity, type Deal, type EquityMiningEntry, type Lead, type CustomerTimelineEntry, type RepairOrder, type ServiceAppointment } from '@freedms/shared';
 import { MemoryRepositories } from '../src/memory.js';
 import { LocalTokens } from '../src/auth.js';
 import { createHandler, type ApiRequest } from '../src/handler.js';
@@ -21,7 +21,7 @@ async function setup() {
     const record: Deal = {id, tenantId: 'A', version: 1, createdAt: now.toISOString(), updatedAt: '2023-01-31T12:00:00.000Z', kind: 'deal', vehicleId: vehicle.id, customerId: lead.customerId, leadId: lead.id, type: 'finance', trade: null, pencils: [{type: 'finance' as const, id: 'p', name: 'Working', price: 1200000, down: 0, term: 60, aprBps: 0, lease: null, fiSelections: []}], workingPencilId: 'p', status: 'sold', history: [{status: 'sold', actorId: 'userA', timestamp: '2023-01-31T12:00:00.000Z'}], ...defaultSettings, ...overrides};
     await save(record); return record;
   };
-  return {call, repositories, save, lead, makeLead, deal};
+  return {call, repositories, save, lead, makeLead, deal, vehicle};
 }
 test('mining is explainable, deterministic, searchable, read-only and tenant scoped', async () => {
   const {call, repositories, deal, makeLead} = await setup();
@@ -35,7 +35,8 @@ test('mining is explainable, deterministic, searchable, read-only and tenant sco
   for (const r of rows) {
     assert.equal(r.monthsOwned, 44); assert.equal(r.vehicleAgeYears, 10); assert.equal(r.estimatedPayoffCents, 320000);
     assert.equal(r.remainingPayments, 16); assert.equal(r.saleNetEquityCents, r.tradeAllowance - r.tradePayoff); assert.equal(r.mileageBand, null);
-    assert.deepEqual(r.reasons, [`Owned ${r.monthsOwned} whole months since ${r.saleDate}: ownership trade window starts at 35 months.`, `Vehicle is ${r.vehicleAgeYears} years old and owned ${r.monthsOwned} months (thresholds: 8 years and 24 months).`]);
+    assert.deepEqual(r.reasons, [`Owned ${r.monthsOwned} whole months since ${r.saleDate}: ownership trade window starts at 35 months.`, `Vehicle is ${r.vehicleAgeYears} years old and owned ${r.monthsOwned} months (thresholds: 8 years and 24 months).`, 'No service visit in our records since the sale on 2023-01-31 — this is based on missing visits in our records only; they may be servicing elsewhere.']);
+    assert.equal(r.goneQuiet, true); assert.equal(r.servicedRecently, false); assert.deepEqual(r.service, {lastVisitAt: null, visitsSinceSale: 0, recentVisitAt: null, recentVisitSameVehicle: null});
   }
   assert.equal(repositories.eventsForTest('A').length, before);
   assert.equal((await call('A', 'GET', '/equity-mining', undefined, {search: 'jAM'})).data.length, 2);
@@ -89,11 +90,11 @@ test('counts and summary come from the same entries; consent echoes the customer
   const res = await call();
   const rows: EquityMiningEntry[] = res.data;
   assert.equal(rows.length, 2);
-  assert.deepEqual(res.counts, {opportunities: 2, termEndingSoon: 0, termEnded: 0, tradeWindow: 2});
+  assert.deepEqual(res.counts, {opportunities: 2, termEndingSoon: 0, termEnded: 0, tradeWindow: 2, servicedRecently: 0, goneQuiet: 2});
   assert.deepEqual(res.summary, {soldDeals: 3, oldestSaleMonths: 44});
   assert.equal(rows.find(r => r.dealId === 'revoked-deal')!.consent.status, 'revoked');
   assert.equal(rows.find(r => r.dealId === 'flagged')!.consent.status, 'unknown');
-  assert.deepEqual((await call('B')).counts, {opportunities: 0, termEndingSoon: 0, termEnded: 0, tradeWindow: 0});
+  assert.deepEqual((await call('B')).counts, {opportunities: 0, termEndingSoon: 0, termEnded: 0, tradeWindow: 0, servicedRecently: 0, goneQuiet: 0});
   assert.deepEqual((await call('B')).summary, {soldDeals: 0, oldestSaleMonths: null});
 });
 test('generation clamps UTC dates, writes events, skips missing leads and never recreates done/dismissed tasks', async () => {
@@ -168,4 +169,87 @@ test('fallback generation coalesces deals on a lead and concurrent re-runs canno
   assert.equal((await repositories.forTenant('A').crmGet('lead', recent.id))!.followUps.length, 4);
   assert.equal((await repositories.forTenant('A').crmGet('lead', lead.id))!.followUps.length, 0);
   assert.deepEqual((await call('B', 'GET', '/leads')).data, []);
+});
+const roRecord = (overrides: Partial<RepairOrder>): RepairOrder => ({id: 'ro-1', tenantId: 'A', version: 1, createdAt: '2026-10-10T12:00:00.000Z', updatedAt: '2026-10-10T12:00:00.000Z', kind: 'repair-order', appointmentId: null, customerId: 'unset', customerName: 'Jamie', vehicleId: null, vehicleDescription: '2016 Honda Civic', payType: 'customer-pay', status: 'completed', advisorId: null, concern: 'Noise', lineItems: [], ...overrides});
+const apptRecord = (overrides: Partial<ServiceAppointment>): ServiceAppointment => ({id: 'appt-1', tenantId: 'A', version: 1, createdAt: '2026-10-01T12:00:00.000Z', updatedAt: '2026-10-01T12:00:00.000Z', kind: 'service-appointment', customerId: 'unset', customerName: 'Jamie', vehicleId: null, vehicleDescription: '2016 Honda Civic', advisorId: null, scheduledStart: '2026-10-05T12:00:00.000Z', scheduledEnd: '2026-10-05T13:00:00.000Z', concern: 'Check', status: 'done', ...overrides});
+test('service-to-sales fires on a recent RO for this car, reconciles to the RO, and suppresses gone-quiet', async () => {
+  const {call, save, lead, deal, vehicle} = await setup();
+  await deal('sale');
+  await save(roRecord({id: 'ro-recent', customerId: lead.customerId, vehicleId: vehicle.id}));
+  const res = await call();
+  const row = (res.data as EquityMiningEntry[]).find(r => r.dealId === 'sale')!;
+  assert.equal(row.servicedRecently, true); assert.equal(row.goneQuiet, false);
+  assert.deepEqual(row.service, {lastVisitAt: '2026-10-10T12:00:00.000Z', visitsSinceSale: 1, recentVisitAt: '2026-10-10T12:00:00.000Z', recentVisitSameVehicle: true});
+  assert.ok(row.reasons.some(r => r === 'Serviced here in the last 90 days: the visit on 2026-10-10 was for this car, and the car bought here is 10 years old and owned 44 months (thresholds: 6 years old or 36 months owned).'));
+  assert.ok(!row.reasons.some(r => /missing visits/.test(r)));
+  assert.equal(res.counts.servicedRecently, 1); assert.equal(res.counts.goneQuiet, 0);
+});
+test('service-to-sales names a customer-only visit honestly; appointments count, no-shows and 91-day-old visits do not', async () => {
+  const {call, save, lead, deal} = await setup();
+  await deal('sale');
+  await save(roRecord({id: 'ro-old', customerId: lead.customerId, createdAt: '2026-07-20T12:00:00.000Z', updatedAt: '2026-07-20T12:00:00.000Z'}));
+  await save(apptRecord({id: 'appt-noshow', customerId: lead.customerId, status: 'no-show', scheduledStart: '2026-10-12T12:00:00.000Z'}));
+  let row = ((await call()).data as EquityMiningEntry[]).find(r => r.dealId === 'sale')!;
+  assert.equal(row.servicedRecently, false); assert.equal(row.service.recentVisitAt, null); assert.equal(row.service.visitsSinceSale, 1);
+  await save(apptRecord({id: 'appt-done', customerId: lead.customerId, vehicleId: null}));
+  row = ((await call()).data as EquityMiningEntry[]).find(r => r.dealId === 'sale')!;
+  assert.equal(row.servicedRecently, true); assert.equal(row.service.recentVisitSameVehicle, false);
+  assert.ok(row.reasons.some(r => /on this customer's record \(not recorded as this car\)/.test(r)));
+  assert.deepEqual((await call('B')).data, []);
+});
+test('gone-quiet needs 18 months and no visit since the sale; a pre-sale visit does not count', async () => {
+  const {call, save, lead, deal} = await setup();
+  await deal('sale');
+  await save(roRecord({id: 'ro-before-sale', customerId: lead.customerId, createdAt: '2022-06-01T12:00:00.000Z', updatedAt: '2022-06-01T12:00:00.000Z'}));
+  let row = ((await call()).data as EquityMiningEntry[]).find(r => r.dealId === 'sale')!;
+  assert.equal(row.goneQuiet, true); assert.equal(row.service.visitsSinceSale, 0);
+  assert.ok(row.reasons.some(r => r.includes('based on missing visits in our records only')));
+  await save(roRecord({id: 'ro-after-sale', customerId: lead.customerId, createdAt: '2024-05-01T12:00:00.000Z', updatedAt: '2024-05-01T12:00:00.000Z'}));
+  row = ((await call()).data as EquityMiningEntry[]).find(r => r.dealId === 'sale')!;
+  assert.equal(row.goneQuiet, false); assert.equal(row.service.visitsSinceSale, 1); assert.equal(row.service.lastVisitAt, '2024-05-01T12:00:00.000Z');
+  // Helper boundaries: 17 months never fires; 90 days exactly is recent; the age/months gate is an OR.
+  const base = {saleDate: '2023-01-31T12:00:00.000Z', vehicleId: 'v', visits: [], soldDealCount: 1, anyTradeRecorded: false, now};
+  assert.equal(equityServiceSignals({...base, monthsOwned: 17, vehicleAgeYears: 10}).goneQuiet, false);
+  assert.equal(equityServiceSignals({...base, monthsOwned: 18, vehicleAgeYears: 10}).goneQuiet, true);
+  const recent = [{at: '2026-07-21T12:00:00.000Z', vehicleId: 'v'}];
+  assert.equal(equityServiceSignals({...base, monthsOwned: 20, vehicleAgeYears: 5, visits: recent}).servicedRecently, false);
+  assert.equal(equityServiceSignals({...base, monthsOwned: 36, vehicleAgeYears: 5, visits: recent}).servicedRecently, true);
+  assert.equal(equityServiceSignals({...base, monthsOwned: 20, vehicleAgeYears: 6, visits: recent}).servicedRecently, true);
+});
+test('repeat-buyer badge comes from a second sold deal or a recorded trade, and never creates a row alone', async () => {
+  const {call, deal, makeLead} = await setup();
+  await deal('one'); await deal('two');
+  let rows = (await call()).data as EquityMiningEntry[];
+  assert.equal(rows.length, 2); assert.ok(rows.every(r => r.repeatBuyer));
+  const trader = await makeLead('Trader');
+  await deal('with-trade', {customerId: trader.customerId, leadId: trader.id, trade: {year: '2018', make: 'Ford', model: 'Focus', vin: '1FAHP3F20CL000001', allowance: 500000, payoff: 300000, actualCashValue: 480000}});
+  rows = (await call()).data as EquityMiningEntry[];
+  assert.equal(rows.find(r => r.dealId === 'with-trade')!.repeatBuyer, true);
+  const fresh = await makeLead('Fresh');
+  for (const id of ['fresh-1', 'fresh-2']) await deal(id, {customerId: fresh.customerId, leadId: fresh.id, type: 'cash', history: [], updatedAt: '2026-10-01T12:00:00.000Z'});
+  const searched = await call('A', 'GET', '/equity-mining', undefined, {search: 'Fresh'});
+  assert.deepEqual(searched.data, []); assert.equal(searched.summary.soldDeals, 5);
+});
+test('declined work lists declined and pending recommendations at 90+ days with status, price and consent, capped at 50', async () => {
+  const {call, save, lead, makeLead} = await setup();
+  const rec = (id: string, status: 'declined' | 'pending' | 'approved', price: number, decidedAt?: string) => ({id, inspectionItemId: `insp-${id}`, description: `Work ${id}`, estimatedPriceCents: price, status, lines: [], lineIds: [], ...(decidedAt ? {decidedAt} : {})});
+  await save(roRecord({id: 'ro-declined', customerId: lead.customerId, recommendations: [rec('brakes', 'declined', 45000, '2026-06-01T12:00:00.000Z'), rec('tires', 'approved', 30000, '2026-06-01T12:00:00.000Z'), rec('fresh', 'declined', 10000, '2026-10-01T12:00:00.000Z')]}));
+  await save(roRecord({id: 'ro-pending', customerId: lead.customerId, createdAt: '2026-06-15T12:00:00.000Z', updatedAt: '2026-06-15T12:00:00.000Z', recommendations: [rec('battery', 'pending', 22000)]}));
+  const revokedLead = await makeLead('Revoked Rita');
+  const customer = (await call('A', 'GET', `/customers/${revokedLead.customerId}`)).data;
+  await call('A', 'PUT', `/customers/${revokedLead.customerId}`, {version: customer.version, name: 'Revoked Rita', phone: '', email: '', address: '', notes: '', consent: {status: 'revoked', timestamp: '2026-10-01T00:00:00.000Z', source: 'test'}});
+  await save(roRecord({id: 'ro-revoked', customerId: revokedLead.customerId, customerName: 'Revoked Rita', recommendations: [rec('shocks', 'declined', 61000, '2026-05-01T12:00:00.000Z')]}));
+  const res = await call();
+  assert.equal(res.declinedTotal, 3); assert.equal(res.declinedWork.length, 3);
+  const brakes = res.declinedWork.find((r: {recommendationId: string}) => r.recommendationId === 'brakes')!;
+  assert.equal(brakes.status, 'declined'); assert.equal(brakes.estimatedPriceCents, 45000); assert.equal(brakes.daysSince, 140); assert.equal(brakes.repairOrderId, 'ro-declined'); assert.equal(brakes.customer.id, lead.customerId); assert.equal(brakes.leadId, lead.id);
+  const battery = res.declinedWork.find((r: {recommendationId: string}) => r.recommendationId === 'battery')!;
+  assert.equal(battery.status, 'pending'); assert.equal(battery.daysSince, 126);
+  assert.equal(res.declinedWork.find((r: {recommendationId: string}) => r.recommendationId === 'shocks')!.consent.status, 'revoked');
+  assert.deepEqual(res.declinedWork.map((r: {daysSince: number}) => r.daysSince), [171, 140, 126]);
+  assert.deepEqual((await call('A', 'GET', '/equity-mining', undefined, {search: 'Rita'})).declinedWork.map((r: {recommendationId: string}) => r.recommendationId), ['shocks']);
+  const other = await call('B'); assert.deepEqual(other.declinedWork, []); assert.equal(other.declinedTotal, 0);
+  for (let i = 0; i < 55; i++) await save(roRecord({id: `ro-cap-${i}`, customerId: lead.customerId, recommendations: [rec(`cap-${i}`, 'declined', 1000, '2026-01-01T12:00:00.000Z')]}));
+  const capped = await call();
+  assert.equal(capped.declinedWork.length, 50); assert.equal(capped.declinedTotal, 58);
 });

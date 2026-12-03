@@ -668,13 +668,28 @@ production operational readiness have not been established by the offline tests.
 Equity mining has its own page (`#/equity`, in the sidebar next to Leads; the old
 `#/leads/equity` route redirects there). It returns one entry per sold
 deal if **ownership is at least 35 whole months**, **a finance/lease term has
-ended**, **a finance/lease term is ending soon (1–6 scheduled payments left)**, or
-**vehicle age is at least 8 years AND ownership is at least 24 months**.
+ended**, **a finance/lease term is ending soon (1–6 scheduled payments left)**,
+**vehicle age is at least 8 years AND ownership is at least 24 months**,
+**the customer was in for service in the last 90 days and the car bought here
+is 6+ years old or owned 36+ months** (service-to-sales; the basis says
+whether the visit was for this car or only on the customer's record), or
+**the customer has had no service visit in our records since a sale 18+
+months ago** (gone quiet — the basis states plainly that it is based on
+missing visits in our records only; they may be servicing elsewhere).
+A customer with 2+ sold deals or a recorded trade carries a **Repeat buyer**
+badge; the badge never creates a row on its own. Each entry also carries the
+customer's service facts (last visit, visits since the sale) from the same
+repair orders and appointments the service board shows. Below the worklist,
+a **Declined work** section lists repair-order recommendations still
+declined or pending at 90+ days — status and estimated price on the row,
+oldest first, capped at 50 rows with the true total stated — as its own
+service opportunity, never mixed into the trade list.
 The endpoint also returns a counts block (opportunities, term ending soon, term
-ended, in the trade window) computed from the same entries, a summary of sold
+ended, in the trade window, serviced recently, gone quiet) computed from the same entries, a summary of sold
 deals for the empty states, and each customer's consent status: a `revoked`
 customer shows "Consent revoked — do not contact" with no follow-up action, and
-an `unknown` consent is flagged "confirm before contacting". The page never
+an `unknown` consent is flagged "confirm before contacting" — on declined-work
+rows exactly as on worklist rows. The page never
 shows a dollar figure called equity; the estimated payoff always travels with
 its basis line.
 Age uses the current UTC year minus model year (minimum zero). Ownership uses
