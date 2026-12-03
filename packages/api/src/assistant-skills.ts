@@ -2,7 +2,7 @@ import { effectiveVehiclePhotos, PHOTO_PREP_BODY_LIMIT, PHOTO_PREP_SKILL } from 
 import type { AssistantProvider, PhotoPrepImageEditor } from './assistant-provider.js';
 import { assistantUnavailable } from './assistant-provider.js';
 import { runPhotoPrep } from './assistant-photo-prep.js';
-import type { AuthClaims, Principal, Customer, LeadView, Vehicle, DealView, FeedConfig, FeedOptions, CustomerTimelineEntry, LotAnalytics, AgingAction, PricingAction, MakeMetrics } from '@freedms/shared';
+import type { AuthClaims, Principal, Customer, LeadView, Vehicle, DealView, FeedConfig, FeedOptions, CustomerTimelineEntry, LotAnalytics, AgingAction, PricingAction, MakeMetrics, ReconBoard, ReconProposal } from '@freedms/shared';
 import { AssistantBilling, PHOTO_PRICE, priceForTool, type AssistantMeter } from './assistant-billing.js';
 import { ASSISTANT_SETTLEMENT_RESERVE_MS, ASSISTANT_TURN_BUDGET_MS, expired, timeLimit, withinAssistantBudget, type AssistantEntitlement } from './assistant.js';
 import { ApiError, requireId } from './errors.js';
@@ -11,7 +11,7 @@ import { parseBody, response, type ApiRequest, type ApiResponse } from './handle
 import { tools } from './mcp/tools.js';
 import { executeTool, type ToolResult } from './mcp/execute.js';
 
-const surfaces = ['vehicle', 'contact', 'lead', 'deal', 'vehicles', 'leads', 'contacts', 'analytics'] as const;
+const surfaces = ['vehicle', 'contact', 'lead', 'deal', 'vehicles', 'leads', 'contacts', 'analytics', 'recon'] as const;
 export type AssistantContext = {surface: typeof surfaces[number]; id?: string};
 type Execute = (request: ApiRequest) => Promise<ApiResponse>;
 type CustomerView = Customer & {timeline: CustomerTimelineEntry[]; communications: CustomerTimelineEntry[]};
@@ -49,6 +49,7 @@ export const assistantSkills: SkillDefinition[] = [
   {id: 'clean_record', name: 'Clean this record', kind: 'cleanup', surfaces: ['contact', 'lead'], reads: ['get_lead', 'get_customer'], writes: ['update_customer']},
   {id: 'cleanup_pass', name: 'Cleanup pass', kind: 'cleanup', surfaces: ['leads', 'contacts'], reads: ['list_customers', 'list_leads'], writes: ['update_customer']},
   {id: 'lot_review', name: 'Lot review', kind: 'summary', surfaces: ['analytics'], reads: ['get_lot_analytics'], writes: []},
+  {id: 'recon_review', name: 'Recon review', kind: 'summary', surfaces: ['recon'], reads: ['get_recon_board'], writes: []},
 ];
 // Conditional steps use the same plan for the displayed price and execution.
 function readPlan(skill: SkillDefinition, context: AssistantContext, record: ContextRecord | null) {
@@ -271,6 +272,33 @@ export async function assistantSkillsEndpoint(request: ApiRequest, principal: Pr
         lines.push(`${intro}\n${shown.map(p => `- ${p}`).join('\n')}${omitted ? `\nPlus ${omitted} more proposal(s) — the Analytics page shows the full list.` : ''}`);
       } else lines.push(aging && pricing && segments ? 'No proposals right now — nothing aged, mispriced, or overstocked needs a decision.' :
         'No proposals could be computed — one or more sections did not load, so this is not an all-clear.');
+      if (failed.length) lines.push(`Some sections could not be loaded: ${failed.join(', ')}. The numbers above are only from the sections that loaded.`);
+      reply = lines.join('\n');
+    } else if (skill.id === 'recon_review') {
+      // Facts only from the get_recon_board payload (#129 grounding):
+      // the same settled sections the Reconditioning page renders.
+      const data = await call<ReconBoard>('get_recon_board');
+      const loaded = <T,>(section: ReconBoard[keyof ReconBoard]): T | null => section.status === 'fulfilled' ? section.value as T : null;
+      const failed = (Object.entries(data) as [string, ReconBoard[keyof ReconBoard]][]).filter(([, s]) => s.status === 'rejected').map(([name]) => name);
+      const tiles = loaded<{carsInRecon: number; costTiedUp: number; medianDaysToReady: number | null; finishedInWindow: number; waitingLongest: {stockNumber: string; vehicle: string; step: string; daysInStep: number} | null}>(data.tiles);
+      const lines: string[] = [];
+      if (tiles) {
+        lines.push(`Cars in recon: ${tiles.carsInRecon}, ${money(tiles.costTiedUp)} of cost tied up in them.`);
+        lines.push(tiles.medianDaysToReady !== null ? `Median days to ready: ${tiles.medianDaysToReady} days (${tiles.finishedInWindow} finished in the last 90 days).` :
+          `Median days to ready needs 5 finished cars. ${tiles.finishedInWindow === 0 ? 'None have finished yet.' : `${tiles.finishedInWindow} ${tiles.finishedInWindow === 1 ? 'has' : 'have'} finished in the last 90 days.`}`);
+        if (tiles.waitingLongest) lines.push(`Waiting longest: ${tiles.waitingLongest.vehicle} (stock ${tiles.waitingLongest.stockNumber}) — ${tiles.waitingLongest.daysInStep} days on ${tiles.waitingLongest.step}.`);
+      }
+      const stalled = loaded<{rows: ReconProposal[]; total: number}>(data.stalled);
+      if (stalled) {
+        for (const row of stalled.rows) lines.push(row.basis);
+        if (stalled.total > stalled.rows.length) lines.push(`Plus ${stalled.total - stalled.rows.length} more stalled car(s) beyond the ${stalled.rows.length} shown.`);
+        if (!stalled.rows.length) lines.push('No stalled cars right now.');
+      }
+      const ready = loaded<{rows: ReconProposal[]; total: number}>(data.ready);
+      if (ready) {
+        for (const row of ready.rows) lines.push(row.basis);
+        if (ready.total > ready.rows.length) lines.push(`Plus ${ready.total - ready.rows.length} more ready car(s) beyond the ${ready.rows.length} shown.`);
+      }
       if (failed.length) lines.push(`Some sections could not be loaded: ${failed.join(', ')}. The numbers above are only from the sections that loaded.`);
       reply = lines.join('\n');
     } else if (skill.kind === 'summary') {

@@ -45,7 +45,7 @@ test('skill registry surfaces, validation and tenant-bound detail lookup', async
   const foreign = await s.addVehicle({stockNumber: 'SECRET'}, 'B');
   for (const [surface, id, ids] of [
     ['vehicle', v.id, ['vehicle_summary']], ['contact', c.id, ['contact_summary', 'clean_record']],
-    ['lead', l.id, ['lead_summary', 'clean_record']], ['leads', '', ['cleanup_pass']], ['contacts', '', ['cleanup_pass']], ['vehicles', '', []], ['analytics', '', ['lot_review']],
+    ['lead', l.id, ['lead_summary', 'clean_record']], ['leads', '', ['cleanup_pass']], ['contacts', '', ['cleanup_pass']], ['vehicles', '', []], ['analytics', '', ['lot_review']], ['recon', '', ['recon_review']],
   ] as const) {
     const result = await s.req(`/assistant/skills?surface=${surface}${id ? `&id=${id}` : ''}`);
     assert.equal(result.status, 200); assert.deepEqual(result.data.skills.map((s: {id: string}) => s.id), ids);
@@ -103,6 +103,22 @@ test('lot review costs exactly its 1-credit chip price and restates only the ana
   assert.deepEqual((await s.repo.assistantLedger('2026-11-04')).map(r => r.action), ['skill:lot_review:get_lot_analytics']);
   assert.equal((await s.run('lot_review', 'vehicles')).status, 400);
   assert.equal((await s.req('/assistant/skills?surface=analytics&id=extra')).status, 400);
+});
+test('recon review costs exactly its 1-credit chip price and restates only the board payload (#233)', async () => {
+  const s = await setup(), v = await s.addVehicle();
+  const listing = await s.req('/assistant/skills?surface=recon');
+  assert.equal(listing.status, 200); assert.deepEqual(listing.data.skills.map((x: {id: string}) => x.id), ['recon_review']);
+  assert.equal(listing.data.skills[0].costCredits, 1);
+  const board = await s.req('/recon/board');
+  const result = await s.run('recon_review', 'recon');
+  assert.equal(result.status, 200); assert.equal(result.data.creditsUsed, 1);
+  assert.deepEqual(result.data.transcript, [{tool: 'get_recon_board', ok: true}]);
+  // Figures match the board payload exactly: the seeded in-recon Honda is the one car.
+  assert.equal(board.data.tiles.value.carsInRecon, 1);
+  for (const text of ['Cars in recon: 1', '$600.00 of cost tied up', v.stockNumber]) assert.ok(result.data.reply.includes(text), text);
+  assert.deepEqual((await s.repo.assistantLedger('2026-11-04')).map(r => r.action), ['skill:recon_review:get_recon_board']);
+  assert.equal((await s.run('recon_review', 'vehicles')).status, 400);
+  assert.equal((await s.req('/assistant/skills?surface=recon&id=extra')).status, 400);
 });
 test('clean record reads only; applying changes exactly accepted fields once with agent audit', async () => {
   const s = await setup(), c = await s.addCustomer(), v = await s.addVehicle();

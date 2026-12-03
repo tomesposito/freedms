@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import type { VehicleInput, VehicleView } from '@freedms/shared';
 import { MemoryRepositories } from '../src/memory.js';
 import { createHandler, type ApiRequest } from '../src/handler.js';
+import { tools } from '../src/mcp/tools.js';
+import { executeTool } from '../src/mcp/execute.js';
 import { LocalTokens } from '../src/auth.js';
 const now = new Date('2026-10-19T12:00:00Z');
 const today = '2026-10-19';
@@ -207,4 +209,38 @@ test('a CSV import in recon seeds the pipeline', async () => {
   const v = listed.data[0] as VehicleView;
   assert.equal(v.reconSteps?.length, 6);
   assert.equal(v.reconStartedAt, today);
+});
+
+test('move_recon_step via the tool registry lands identically to the UI move, and get_recon_board matches the board route (#233)', async () => {
+  const {call, repositories} = await setup();
+  const a = (await call('A', 'POST', '/vehicles', {...input, status: 'in recon'})).data as VehicleView;
+  const b = (await call('A', 'POST', '/vehicles', {...input, stockNumber: 'recon-2', vin: '1HGCM82633A004353', status: 'in recon'})).data as VehicleView;
+  // UI move on A.
+  const ui = await call('A', 'POST', `/vehicles/${a.id}/recon/steps/${a.reconSteps![0].id}`, {version: 1, to: 'done'});
+  assert.equal(ui.status, 200);
+  // Tool move on B, through the registry/executor the assistant and MCP share.
+  const handlerClaims = repositories.forTenant('A');
+  void handlerClaims;
+  const tokens = new LocalTokens('test-secret-must-be-at-least-32-characters', () => now.getTime());
+  const claimsA = tokens.verify(tokens.issue('user', 'A'));
+  const handler2 = createHandler(repositories, {decode: async vin => ({vin, year: 2003, make: 'Test make', model: 'Test model', trim: '', warnings: []})}, () => now);
+  const execute = async (req: ApiRequest) => handler2({...req, claims: claimsA});
+  const tool = tools.find(x => x.name === 'move_recon_step')!;
+  const moved = await executeTool(tool, {id: b.id, stepId: b.reconSteps![0].id, version: 1, to: 'done'}, claimsA, execute);
+  assert.equal(moved.isError, false, moved.content[0]?.text);
+  const bAfter = (await call('A', 'GET', `/vehicles/${b.id}`)).data as VehicleView;
+  const aAfter = (await call('A', 'GET', `/vehicles/${a.id}`)).data as VehicleView;
+  assert.deepEqual(bAfter.reconSteps, aAfter.reconSteps!.map((s, i) => ({...s, id: bAfter.reconSteps![i].id})));
+  assert.equal(bAfter.version, aAfter.version); assert.equal(bAfter.readyAt, aAfter.readyAt);
+  const actions = repositories.eventsForTest('A').map(e => e.action).filter(Boolean);
+  assert.equal(actions.filter(x => x === 'recon-step:Inspection:not-started->done').length, 2);
+  // A stale version through the tool fails the same way as the UI (409 conflict).
+  const stale = await executeTool(tool, {id: b.id, stepId: b.reconSteps![1].id, version: 1, to: 'done'}, claimsA, execute);
+  assert.equal(stale.isError, true); assert.match(stale.content[0].text, /CONFLICT/);
+  // get_recon_board returns the same payload as GET /recon/board.
+  const boardTool = tools.find(x => x.name === 'get_recon_board')!;
+  const viaTool = await executeTool(boardTool, {}, claimsA, execute);
+  assert.equal(viaTool.isError, false);
+  const viaRoute = await call('A', 'GET', '/recon/board');
+  assert.deepEqual((viaTool.structuredContent as {data: unknown}).data, viaRoute.data);
 });

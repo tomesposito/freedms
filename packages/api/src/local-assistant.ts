@@ -73,6 +73,25 @@ export class LocalAssistantProvider implements AssistantProvider {
           return {role: 'assistant', content: [{text: `Local test double: Lot review. ${lines.join('\n')}`}]};
         } catch { return {role: 'assistant', content: [{text: 'Local test double: lot analytics results were truncated.'}]}; }
       }
+      if (result.toolUseId === 'local-recon-review') {
+        if (result.status === 'error') return {role: 'assistant', content: [{text: 'Local test double: the recon board lookup failed.'}]};
+        try {
+          const data = JSON.parse(result.content?.[0]?.text ?? '{}').data;
+          const money = (cents: number) => `$${(cents / 100).toFixed(2)}`;
+          const loaded = (section: {status: string; value?: unknown}) => section?.status === 'fulfilled' ? section.value : null;
+          const tiles = loaded(data.tiles) as {carsInRecon: number; costTiedUp: number; medianDaysToReady: number | null; finishedInWindow: number; waitingLongest: {stockNumber: string; vehicle: string; step: string; daysInStep: number} | null} | null;
+          const stalled = loaded(data.stalled) as {rows: {basis: string}[]; total: number} | null;
+          const failed = (Object.entries(data) as [string, {status: string}][]).filter(([, s]) => s.status === 'rejected').map(([name]) => name);
+          const lines: string[] = [];
+          if (tiles) {
+            lines.push(`Cars in recon: ${tiles.carsInRecon}, ${money(tiles.costTiedUp)} of cost tied up in them.`);
+            if (tiles.waitingLongest) lines.push(`Waiting longest: ${tiles.waitingLongest.vehicle} (stock ${tiles.waitingLongest.stockNumber}) — ${tiles.waitingLongest.daysInStep} days on ${tiles.waitingLongest.step}.`);
+          }
+          if (stalled) for (const row of stalled.rows) lines.push(row.basis);
+          if (failed.length) lines.push(`Some sections could not be loaded: ${failed.join(', ')}. The numbers above are only from the sections that loaded.`);
+          return {role: 'assistant', content: [{text: `Local test double: Recon review. ${lines.join('\n')}`}]};
+        } catch { return {role: 'assistant', content: [{text: 'Local test double: recon board results were truncated.'}]}; }
+      }
       if (result.status === 'error') return {role: 'assistant', content: [{text: 'Local test double: the inventory lookup failed.'}]};
       const raw = result.content?.[0]?.text ?? '{}';
       let summary = 'Inventory lookup completed.';
@@ -89,6 +108,9 @@ export class LocalAssistantProvider implements AssistantProvider {
     // #229: free-text lot review in a dealer's words routes to the same
     // priced read the Lot review skill runs, so the reply can restate the
     // Analytics figures instead of the generic double line.
+    if (/\brecon review\b/i.test(text) || /\breview (?:my|the|our) recon\b/i.test(text) || /stuck in recon/i.test(text) || /what'?s stuck in recon/i.test(text)) {
+      return {role: 'assistant', content: [{toolUse: {toolUseId: 'local-recon-review', name: 'get_recon_board', input: {}}}]};
+    }
     if (/\blot review\b/i.test(text) || /\breview (?:my|the|our) lot\b/i.test(text)) {
       return {role: 'assistant', content: [{toolUse: {toolUseId: 'local-lot-review', name: 'get_lot_analytics', input: {}}}]};
     }

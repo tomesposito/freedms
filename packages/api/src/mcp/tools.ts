@@ -1,4 +1,4 @@
-import { documentTypes, webhookEventTypes, vehicleStatuses, reportDatasets, accountTypes, appointmentStatuses, repairOrderStatuses, repairOrderPayTypes, serviceSkills, communicationTypes, dealStatuses, fiCategories, housingStatuses, leadSources, leadStages } from '@freedms/shared';
+import { documentTypes, webhookEventTypes, vehicleStatuses, reconStepStates, reportDatasets, accountTypes, appointmentStatuses, repairOrderStatuses, repairOrderPayTypes, serviceSkills, communicationTypes, dealStatuses, fiCategories, housingStatuses, leadSources, leadStages } from '@freedms/shared';
 const string = {type: 'string'}, integer = {type: 'integer'}, money = {type: 'integer', minimum: 0, description: 'Integer USD cents'};
 const signedMoney = {type: 'integer', description: 'Signed integer USD cents'};
 const payableFields = {amount: money, party: string, reference: string, dueDate: string, offsetAccountId: string, vehicleId: {type: ['string', 'null']}};
@@ -179,6 +179,10 @@ export const tools = [
   tool('get_sales_report', '/reports/sales', range), tool('get_inventory_aging', '/reports/inventory'),
   tool('get_lot_analytics', '/reports/analytics', {}, [], 'GET',
     'Get lot analytics for this workspace: turn rate, median days to sell, gross per day, aging and pricing action proposals, and segment stocking guidance — the same payload the Analytics page renders, computed from this dealer\'s own records only.'),
+  tool('get_recon_board', '/recon/board', {}, [], 'GET',
+    'Get the recon board for this workspace: cars in recon grouped by current step, tiles, stalled and ready proposals — the same payload the Reconditioning page renders, computed from this dealer\'s own records only.'),
+  tool('move_recon_step', '/vehicles/:id/recon/steps/:stepId', {id: string, stepId: string, version: integer, to: {type: 'string', enum: [...reconStepStates]}, ownerId: {type: ['string', 'null']}, blockedNote: string}, ['id', 'stepId', 'version', 'to'], 'POST',
+    'Move one recon step on one vehicle, exactly as the board does: versioned, audited, one car and one step per call. A blocked step needs blockedNote.'),
   tool('get_trial_balance', '/accounting/trial-balance', range), tool('get_lead_summary', '/reports/leads'),
   tool('create_vehicle', '/vehicles', vehicleFields, requiredVehicleFields, 'POST'),
   tool('update_vehicle', '/vehicles/:id', {...vehicleFields, id: string, version: integer}, [...requiredVehicleFields, 'id', 'version'], 'PUT'),

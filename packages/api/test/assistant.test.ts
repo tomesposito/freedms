@@ -222,6 +222,17 @@ test('local test double routes a free-text lot review to get_lot_analytics and r
   assert.match(otherWords.reply, /On lot: 1 vehicle\(s\)/);
 });
 
+test('local test double routes a free-text recon ask to get_recon_board and restates the board (#233)', async () => {
+  const s = await setup(new LocalAssistantProvider());
+  await s.handle({method: 'POST', path: '/vehicles', claims, body: JSON.stringify({...vehicle, status: 'in recon'})});
+  const stuck = JSON.parse((await s.chat({messages: [{role: 'user', text: "What's stuck in recon?"}], context: {surface: 'recon'}})).body).data;
+  assert.deepEqual(stuck.transcript, [{tool: 'get_recon_board', ok: true}]);
+  assert.match(stuck.reply, /Local test double: Recon review\./);
+  assert.match(stuck.reply, /Cars in recon: 1/);
+  const review = JSON.parse((await s.chat({messages: [{role: 'user', text: 'Give me a recon review'}]})).body).data;
+  assert.deepEqual(review.transcript, [{tool: 'get_recon_board', ok: true}]);
+});
+
 test('local test double keeps context metadata out of keyword matching for the offline tour', async () => {
   const s = await setup(new LocalAssistantProvider());
   await s.handle({method: 'POST', path: '/vehicles', claims, body: JSON.stringify(vehicle)});
