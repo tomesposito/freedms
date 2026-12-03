@@ -65,7 +65,7 @@ export interface ReconBoard {
     medianDaysToReady: number | null; finishedInWindow: number;
     waitingLongest: {stockNumber: string; vehicle: string; step: string; daysInStep: number} | null;
   }>;
-  groups: OverviewSection<{groups: ReconBoardGroup[]; total: number}>;
+  groups: OverviewSection<{groups: ReconBoardGroup[]; total: number; shown: number}>;
   stalled: OverviewSection<{rows: ReconProposal[]; total: number}>;
-  ready: OverviewSection<{rows: ReconProposal[]}>;
+  ready: OverviewSection<{rows: ReconProposal[]; total: number}>;
 }

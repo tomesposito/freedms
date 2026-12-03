@@ -84,7 +84,10 @@ test('board groups cars by current step in pipeline order, oldest wait first', a
   if (data.groups.status !== 'fulfilled') assert.fail('groups rejected');
   const groups = data.groups.value.groups;
   assert.deepEqual(groups.map(g => g.step), ['Inspection', 'Mechanical', 'Tires', 'Detail', 'Ready']);
-  assert.equal(data.groups.value.total, 6);
+  // total counts the grouped cars (the five with a step or finished today);
+  // the Wrangler finished earlier and is a proposal, not a group member.
+  assert.equal(data.groups.value.total, 5);
+  assert.equal(data.groups.value.shown, 5);
   // The Ready group holds only cars that finished today; the Wrangler
   // finished earlier and surfaces as a proposal, not a standing group.
   assert.deepEqual(groups.map(g => g.cars.map(c => c.stockNumber)), [['1051'], ['1039'], ['1048'], ['1042'], ['1037']]);
@@ -110,10 +113,23 @@ test('stalled list names step and owner; no-plan and ready proposals carry their
   assert.equal(data.stalled.value.rows[0].step, 'Detail');
   assert.equal(data.stalled.value.rows[1].basis, 'Stock 1051 has been in recon 6 days with no step started.');
   assert.deepEqual(data.ready.value.rows.map(r => r.stockNumber), ['1037', '1099']);
+  assert.equal(data.ready.value.total, 2);
   assert.match(data.ready.value.rows[0].basis, /finished its last step today/);
   assert.match(data.ready.value.rows[1].basis, /finished its last step on 2026-11-28/);
   // Proposals are reads: a second read returns the identical payload.
   assert.deepEqual(await board('A'), data);
+});
+
+test('a legacy in-recon car with no pipeline still counts and groups under Not started', async () => {
+  const {board, seed} = await setup();
+  await seed(vehicle({stockNumber: '5001', dateStocked: '2026-11-20', reconStartedAt: '2026-11-24', reconSteps: undefined, cost: 900_000}));
+  const data = await board('A');
+  if (data.tiles.status !== 'fulfilled' || data.groups.status !== 'fulfilled' || data.stalled.status !== 'fulfilled') assert.fail('section rejected');
+  assert.equal(data.tiles.value.carsInRecon, 1);
+  assert.equal(data.tiles.value.costTiedUp, 900_000);
+  assert.deepEqual(data.groups.value.groups.map(g => [g.step, g.cars[0].stockNumber, g.cars[0].currentStepId]), [['Not started', '5001', null]]);
+  assert.equal(data.stalled.value.rows[0].kind, 'no-plan');
+  assert.equal(data.stalled.value.rows[0].days, 7);
 });
 
 test('median tile is thin below five finished cars and names the count', async () => {

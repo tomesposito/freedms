@@ -26,8 +26,7 @@ const reconTotal = (v: Vehicle) => v.reconCosts.reduce((sum, item) => sum + item
  * step's completion, else from the day the car entered recon, else from
  * the day it was stocked (design's derived-numbers rule). */
 export function currentStepOf(v: Vehicle, today: string): {car: Omit<ReconBoardCar, 'ownerName'>} | null {
-  if (v.status !== 'in recon' || !v.reconSteps?.length) return null;
-  const steps = [...v.reconSteps].sort((a, b) => a.sort - b.sort);
+  if (v.status !== 'in recon') return null;
   const reconCost = reconTotal(v);
   const base = {
     id: v.id, stockNumber: v.stockNumber, vehicle: description(v), version: v.version,
@@ -35,6 +34,14 @@ export function currentStepOf(v: Vehicle, today: string): {car: Omit<ReconBoardC
     daysInRecon: daysBetween(v.reconStartedAt ?? v.dateStocked, today),
     reconCost, totalCost: v.cost + reconCost, readyAt: v.readyAt ?? null,
   };
+  if (!v.reconSteps?.length) {
+    // A car marked in recon before step tracking existed (or not yet
+    // started): it belongs on the board and in the counts, under no step.
+    return {car: {...base, currentStep: 'Not started', currentStepId: null, currentStepState: null,
+      stepSort: -1, daysInStep: daysBetween(v.reconStartedAt ?? v.dateStocked, today),
+      ownerId: null, blockedNote: null, noStepStarted: true}};
+  }
+  const steps = [...v.reconSteps].sort((a, b) => a.sort - b.sort);
   const index = steps.findIndex(step => step.state !== 'done' && step.state !== 'skipped');
   const noStepStarted = steps.every(step => step.state === 'not-started');
   if (index === -1) {
@@ -53,7 +60,9 @@ export function currentStepOf(v: Vehicle, today: string): {car: Omit<ReconBoardC
 export async function reconBoard(repo: TenantRepository, now: Date): Promise<ReconBoard> {
   const today = now.toISOString().slice(0, 10);
   const load = (async () => {
-    const [vehicles, users] = await Promise.all([repo.inventoryReportRows(), repo.users()]);
+    // Owner names are decoration: a failed user read degrades them to
+    // null instead of rejecting every section with the board.
+    const [vehicles, users] = await Promise.all([repo.inventoryReportRows(), repo.users().catch(() => [])]);
     const names = new Map(users.map(user => [user.id, user.name]));
     const cars: ReconBoardCar[] = [];
     for (const vehicle of vehicles) {
@@ -61,9 +70,12 @@ export async function reconBoard(repo: TenantRepository, now: Date): Promise<Rec
       if (found) cars.push({...found.car, ownerName: found.car.ownerId ? names.get(found.car.ownerId) ?? null : null});
     }
     // Finished cars still in recon count on the board (they wait on the
-    // dealer's available call) and in the tiles' car count.
+    // dealer's available call) and in the tiles' car count. The median
+    // sample is cars that reached ready in the trailing 90 days, with
+    // sane dates only (start on or before ready, ready not in the future).
     const finished = vehicles.filter(v => v.reconStartedAt && v.readyAt &&
-      daysBetween(v.readyAt, today) <= 90 && daysBetween(v.reconStartedAt, v.readyAt) >= 0);
+      Date.parse(v.reconStartedAt) <= Date.parse(v.readyAt) && Date.parse(v.readyAt) <= Date.parse(today) &&
+      daysBetween(v.readyAt, today) <= 90);
     return {vehicles, cars, finished};
   })();
   const [tiles, groups, stalled, ready] = await Promise.all([
@@ -82,23 +94,21 @@ export async function reconBoard(repo: TenantRepository, now: Date): Promise<Rec
     settle(load.then(({cars}) => {
       // Cars that finished today form the Ready group; cars that finished
       // earlier and are still marked in recon surface only as ready
-      // proposals below, not as a standing group.
+      // proposals below, not as a standing group. The grouped payload is
+      // bounded at 200 cars (longest waits first); total counts them all.
+      const grouped = cars.filter(car => car.currentStep !== null || car.readyAt === today);
+      const shownCars = [...grouped].sort((a, b) => b.daysInStep - a.daysInStep || a.stockNumber.localeCompare(b.stockNumber)).slice(0, 200);
       const byStep = new Map<string, {sort: number; cars: ReconBoardCar[]}>();
-      for (const car of cars) {
-        if (car.currentStep === null) {
-          if (car.readyAt !== today) continue;
-          const group = byStep.get('Ready') ?? {sort: Number.MAX_SAFE_INTEGER, cars: []};
-          group.cars.push(car); byStep.set('Ready', group);
-        } else {
-          const group = byStep.get(car.currentStep) ?? {sort: car.stepSort, cars: []};
-          group.sort = Math.min(group.sort, car.stepSort);
-          group.cars.push(car); byStep.set(car.currentStep, group);
-        }
+      for (const car of shownCars) {
+        const key = car.currentStep ?? 'Ready';
+        const group = byStep.get(key) ?? {sort: car.currentStep === null ? Number.MAX_SAFE_INTEGER : car.stepSort, cars: []};
+        if (car.currentStep !== null) group.sort = Math.min(group.sort, car.stepSort);
+        group.cars.push(car); byStep.set(key, group);
       }
       const ordered = [...byStep.entries()]
         .map(([step, group]) => ({step, sort: group.sort, cars: group.cars.sort((a, b) => b.daysInStep - a.daysInStep || a.stockNumber.localeCompare(b.stockNumber))}))
         .sort((a, b) => a.sort - b.sort || a.step.localeCompare(b.step));
-      return {groups: ordered, total: cars.length};
+      return {groups: ordered, total: grouped.length, shown: shownCars.length};
     })),
     settle(load.then(({cars}) => {
       const rows: ReconProposal[] = [];
@@ -106,7 +116,7 @@ export async function reconBoard(repo: TenantRepository, now: Date): Promise<Rec
         if (car.currentStep === null) continue;
         if (car.noStepStarted && car.daysInRecon >= reconNoPlanDays) {
           rows.push({id: car.id, stockNumber: car.stockNumber, vehicle: car.vehicle, kind: 'no-plan', step: car.currentStep, days: car.daysInRecon, ownerName: car.ownerName,
-            basis: `Stock ${car.stockNumber} has been in recon ${car.daysInRecon} days with no step started.`});
+            basis: `Stock ${car.stockNumber} has been in recon ${car.daysInRecon} days with no step started.${car.ownerName ? ` Owner: ${car.ownerName}.` : ''}`});
         } else if (car.daysInStep >= reconStallDays) {
           rows.push({id: car.id, stockNumber: car.stockNumber, vehicle: car.vehicle, kind: 'stalled', step: car.currentStep, days: car.daysInStep, ownerName: car.ownerName,
             basis: `Stock ${car.stockNumber} has waited ${car.daysInStep} days on ${car.currentStep}. Owner: ${car.ownerName ?? 'none assigned'}.`});
@@ -115,15 +125,19 @@ export async function reconBoard(repo: TenantRepository, now: Date): Promise<Rec
       rows.sort((a, b) => b.days - a.days || a.stockNumber.localeCompare(b.stockNumber));
       return {rows: rows.slice(0, 50), total: rows.length};
     })),
-    settle(load.then(({cars}) => ({
-      rows: cars.filter(car => car.currentStep === null).map((car): ReconProposal => ({
-        id: car.id, stockNumber: car.stockNumber, vehicle: car.vehicle, kind: 'ready', step: null,
-        days: car.daysInStep, ownerName: null,
-        basis: car.readyAt === today
-          ? `Stock ${car.stockNumber} finished its last step today. Mark it available?`
-          : `Stock ${car.stockNumber} finished its last step on ${car.readyAt}. Mark it available?`,
-      })),
-    }))),
+    settle(load.then(({cars}) => {
+      const all = cars.filter(car => car.currentStep === null);
+      return {
+        rows: all.slice(0, 50).map((car): ReconProposal => ({
+          id: car.id, stockNumber: car.stockNumber, vehicle: car.vehicle, kind: 'ready', step: null,
+          days: car.daysInStep, ownerName: null,
+          basis: car.readyAt === today
+            ? `Stock ${car.stockNumber} finished its last step today. Mark it available?`
+            : `Stock ${car.stockNumber} finished its last step on ${car.readyAt}. Mark it available?`,
+        })),
+        total: all.length,
+      };
+    })),
   ]);
   return {tiles, groups, stalled, ready};
 }
