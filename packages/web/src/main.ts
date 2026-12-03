@@ -1,5 +1,6 @@
 import { hydrateStaffPhotos, inventoryPhoto, mountVehiclePhotos, vehiclePhotosCard } from './vehicle-photos';
 import { analyticsRoute } from './lot-analytics';
+import { reconBoardRoute } from './recon-board';
 import { overviewRoute } from './overview';
 import { mountCommandBar, commandBarHtml } from './command-bar';
 import { assistantAdminRoute } from './assistant-admin';
@@ -344,6 +345,7 @@ async function route(): Promise<void> {
     else if (parts[0] === 'import') await importRoute({api, shell, flash, current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'});
     else if (parts[0] === 'overview') await overviewRoute({api, shell, flash, current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'});
     else if (parts[0] === 'analytics') await analyticsRoute({api, shell, flash, current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'}, JSON.stringify([session.principal.tenantId, session.principal.userId]));
+    else if (parts[0] === 'recon') await reconBoardRoute({api, shell, flash, current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'}, JSON.stringify([session.principal.tenantId, session.principal.userId]));
     else if (parts[0] === 'reports') await reportsRoute({api, download, shell, flash, current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'});
     else if (parts[0] === 'parts') await partsRoute(parts, {api, shell, flash, current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'});
     else if (parts[0] === 'service') await serviceRoute(parts, {api, apiEnvelope, shell, flash, current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'});

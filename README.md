@@ -253,6 +253,10 @@ the record on the Users screen.
 
 ![Vehicle detail showing the recon pipeline with a blocked Tires step and step-linked costs](docs/screenshots/vehicle-recon.png)
 
+**Recon board** — the Reconditioning page is the morning work queue: every car in recon grouped by its current step, with days in step, recon cost so far, the step's owner, and blocked notes. Three tiles cover the lot: cars in recon and the cost tied up in them, median days to ready, and the car waiting longest. The stalled list names each stuck car's step and owner with a proposal to open its record; a car that finished its last step waits there for a person to mark it available. Proposals never change a record.
+
+![Recon board with cars grouped by step and the stalled list](docs/screenshots/recon-board.png)
+
 Truck photos by Kevauto, resized and cropped in the app. [Front photo](https://commons.wikimedia.org/wiki/File:2021_Ford_F-150_SuperCrew,_front_4.28.21.jpg) and [rear photo](https://commons.wikimedia.org/wiki/File:2021_Ford_F-150_SuperCrew,_rear_4.28.21.jpg) are licensed [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 
 **Slim sidebar** — an icon rail leaves more room for the workspace.

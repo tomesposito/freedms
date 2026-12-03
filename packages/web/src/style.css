@@ -392,6 +392,16 @@ body.assistant-dock-open #assistant-tray{transform:translateX(0);visibility:visi
 @media(max-width:900px){.analytics-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:520px){.analytics-tiles{grid-template-columns:1fr}}
 .analytics-page {grid-template-columns:minmax(0,1fr)}
+.analytics-page table th{white-space:nowrap}
+.recon-board{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;align-items:start}
+.recon-group h3{font-size:.85rem;text-transform:uppercase;letter-spacing:.06em;color:#64748B;margin:0 0 10px}
+.recon-card{background:#fff;border:1px solid #dce3e7;border-radius:10px;padding:16px;margin-bottom:12px}
+.recon-card-warn{background:#fffdf5;border-color:#e9cd7f}
+.recon-card-row{display:flex;justify-content:space-between;gap:12px;margin-top:8px;font-size:.9rem}
+.recon-owner{display:inline-flex;width:24px;height:24px;border-radius:50%;background:#e8eef2;color:#26343d;font-size:.7rem;font-weight:700;align-items:center;justify-content:center;vertical-align:middle}
+.recon-blocked-flag{display:inline-block;background:#fde8e8;color:#9b2226;border-radius:4px;padding:2px 8px;font-size:.78rem;font-weight:600}
+@media(max-width:900px){.recon-board{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:600px){.recon-board{grid-template-columns:1fr}}
 .analytics-aging {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,19rem),1fr)); gap:1rem}
 .analytics-aging > div {min-width:0}
 .analytics-aging article + article {border-top:1px solid var(--line); margin-top:.75rem; padding-top:.75rem}

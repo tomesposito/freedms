@@ -4,6 +4,7 @@ import { createPublicInventoryHandler, type RateLimitBuckets as PublicRateLimitB
 export interface SharedRateLimitBuckets { dealerSite?: DealerRateLimitBuckets; publicInventory?: PublicRateLimitBuckets }
 import { searchRecords } from './repository.js';
 import { enterRecon, reconTemplate, reconTemplateSteps, reconVehicle } from './recon.js';
+import { reconBoard } from './recon-board.js';
 import { assistantSkillsEndpoint } from './assistant-skills.js';
 import { billingAction, billingReturnUrl, stripeWebhook } from './assistant-stripe.js';
 import { UnconfiguredStripeBilling, type StripeBilling } from './stripe.js';
@@ -146,6 +147,11 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
       const execute = async (): Promise<ApiResponse> => {
         if (path === '/settings/website') return websiteSettings(request, principal, repo, now());
         if (path === '/settings/recon-template') return reconTemplate(request, principal, repo, now());
+        if (path === '/recon/board') {
+          if (method !== 'GET') throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
+          onlyKeys(request.query ?? {}, []);
+          return response(200, {data: await reconBoard(repo, now())});
+        }
         if (!sandboxAllowed && path.startsWith('/assistant/') &&
             !(path === '/assistant/admin' && method === 'GET') &&
             !(path === '/assistant/admin/waitlist' && ['POST', 'DELETE'].includes(method))) throw sandboxDenied();
