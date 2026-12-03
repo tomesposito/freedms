@@ -6,7 +6,7 @@ import { sidebarUserHtml, sidebarToggleIcon, sidebarNavigation, readSidebarPrefe
 const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
 const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
 test('Sidebar renders all destinations in order with distinct inline icons and accessible tooltips', () => {
-  const expected = [['Overview','overview'],['Analytics','analytics'],['Reconditioning','recon'],['Inventory',''],['Equity mining','equity'],['Leads','leads'],['Deals','deals'],['Service','service'],['Parts','parts'],['Accounting','accounting'],['F&amp;I','fi-products'],['Documents','documents'],['Compliance','compliance'],['Reports','reports'],['Feeds','feeds'],['Webhooks','webhooks'],['Ideas','ideas'],['AI connections','ai-connections'],['Account','account'],['Users','users']];
+  const expected = [['Overview','overview'],['Analytics','analytics'],['Inventory',''],['Equity mining','equity'],['Leads','leads'],['Deals','deals'],['Reconditioning','recon'],['Service','service'],['Parts','parts'],['Accounting','accounting'],['F&amp;I','fi-products'],['Documents','documents'],['Compliance','compliance'],['Reports','reports'],['Feeds','feeds'],['Webhooks','webhooks'],['Ideas','ideas'],['AI connections','ai-connections'],['Account','account'],['Users','users']];
   const links = [...sidebarNavigation(true).matchAll(/<a href="([^"]+)" title="([^"]+)" aria-label="([^"]+)">(<svg.*?<\/svg>)<span class="nav-text">([^<]+)<\/span><\/a>/g)];
   assert.equal(links.length, 20);
   assert.equal(new Set(links.map(link => link[4])).size, 20);

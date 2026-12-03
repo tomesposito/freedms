@@ -19,13 +19,13 @@ export function sidebarNavigation(admin: boolean, pilotOperator = false): string
     ['Sales', [
       destination('Overview', '#/overview', '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>'),
       destination('Analytics', '#/analytics', '<path d="M3 20h18M6 16v-5m6 5V4m6 12V8"/>'),
-      destination('Reconditioning', '#/recon', '<path d="M14.7 6.3a4.5 4.5 0 0 0-6 6L3 18l3 3 5.7-5.7a4.5 4.5 0 0 0 6-6L14 13l-3-3 3.7-3.7z"/>'),
       destination('Inventory', '#/', '<path d="m5 10 2-5h10l2 5M4 10h16v8H4zM7 18v2m10-2v2M7 14h1m8 0h1"/>'),
       destination('Equity mining', '#/equity', '<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3M11 8v3l2 2"/>'),
       destination('Leads', '#/leads', '<circle cx="12" cy="7" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/>'),
       destination('Deals', '#/deals', '<path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6"/>'),
     ]],
     ['Operations', [
+      destination('Reconditioning', '#/recon', '<path d="M14.7 6.3a4.5 4.5 0 0 0-6 6L3 18l3 3 5.7-5.7a4.5 4.5 0 0 0 6-6L14 13l-3-3 3.7-3.7z"/>'),
       destination('Service', '#/service', '<path d="M14 4a6 6 0 0 0-7 7l-4 6a3 3 0 0 0 4 4l6-6a6 6 0 0 0 7-7l-4 4-4-4 4-4z"/>'),
       destination('Parts', '#/parts', '<path d="m10 2 4 0 .5 3 2 1 2.5-1 2 3-2 2v4l2 2-2 3-2.5-1-2 1-.5 3h-4l-.5-3-2-1-2.5 1-2-3 2-2v-4L3 8l2-3 2.5 1 2-1z"/><circle cx="12" cy="12" r="3"/>'),
     ]],
