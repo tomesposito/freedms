@@ -2,6 +2,7 @@
 import '../packages/api/test/inventory.test.js';
 import '../packages/api/test/recon.test.js';
 import '../packages/api/test/recon-board.test.js';
+import '../packages/api/test/lot-analytics-recon.test.js';
 import '../packages/api/test/dynamo.test.js';
 import '../packages/api/test/vin.test.js';
 import '../packages/web/test/format.test.js';

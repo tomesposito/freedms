@@ -1,4 +1,4 @@
-import type {AgingAction, LotAnalytics, OverviewSection, PricingAction} from '@freedms/shared';
+import type {AgingAction, LotAnalytics, OverviewSection, PricingAction, Vehicle, VehicleStatus} from '@freedms/shared';
 import type {TenantRepository} from './repository.js';
 import {inventoryRow, inventorySnapshot, summarizeSales} from './reports.js';
 import {currentStepOf} from './recon-board.js';
@@ -50,16 +50,34 @@ export async function lotAnalytics(repo: TenantRepository, now: Date): Promise<L
     });
   });
   const both = Promise.all([inventory, sales]);
+  // Aging-queue gate (#232): the general queue opens at 61 days on lot.
+  // A car in recon joins on its recon clock where it has one — 30 days
+  // since reconStartedAt — not on dateStocked; a car without pipeline
+  // history keeps the old dateStocked gate. The pricing section's
+  // dedupe uses this same gate, so "covered above" never claims a car
+  // the aging list did not actually take.
+  const agingEligible = (r: {status: VehicleStatus; agingDays: number}, v: Vehicle) =>
+    r.agingDays >= 61 || (r.status === 'in recon' &&
+      (v.reconStartedAt ? Math.max(0, Math.round((Date.parse(to) - Date.parse(v.reconStartedAt)) / day)) : r.agingDays) >= 30);
   const span = (rows: Sale[]) => rows.length ? (Date.parse(rows.at(-1)!.sold) - Date.parse(rows[0].sold)) / day : 0;
   const [snapshot, metrics, turn, aging, pricing, segments] = await Promise.all([
     settle(inventory.then(({report}) => ({...report.totals, buckets: report.buckets}))),
     settle(sales.then(rows => {
       // Split days to sell at readyAt (#232): a sale splits only when the
-      // ready date sits on its stocked→sold timeline, so daysToReady +
-      // daysReadyToSell equals that car's days to sell exactly. A missing
-      // or out-of-range ready date leaves the sale counted the old way.
-      const split = rows.filter(r => r.readyAt && r.stocked <= r.readyAt && r.readyAt <= r.sold)
-        .map(r => ({toReady: (Date.parse(r.readyAt!) - Date.parse(r.stocked)) / day, readyToSell: (Date.parse(r.sold) - Date.parse(r.readyAt!)) / day}));
+      // ready date is a real calendar date sitting on its stocked→sold
+      // timeline, so daysToReady + daysReadyToSell equals that car's days
+      // to sell exactly. A missing, malformed, or out-of-range ready date
+      // leaves the sale counted the old way.
+      const realDay = (value: string) => {
+        const time = Date.parse(value);
+        return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value ? time : null;
+      };
+      const split = rows.flatMap(r => {
+        if (!r.readyAt) return [];
+        const stocked = realDay(r.stocked), ready = realDay(r.readyAt), sold = realDay(r.sold);
+        if (stocked === null || ready === null || sold === null || ready < stocked || ready > sold) return [];
+        return [{toReady: (ready - stocked) / day, readyToSell: (sold - ready) / day}];
+      });
       return {
         count: rows.length, span: span(rows), medianDays: rows.length >= 5 ? median(rows.map(r => r.days)) : null,
         grossPerDay: rows.length >= 5 ? daily(rows) : null, last30: summary(rows.filter(r => r.sold >= cutoff(30))), last90: summary(rows.filter(r => r.sold >= cutoff(90))),
@@ -81,7 +99,7 @@ export async function lotAnalytics(repo: TenantRepository, now: Date): Promise<L
     })),
     settle(both.then(([{records, report}, sales]) => {
       const families = group(sales, r => family(r.make, r.model));
-      const eligible = report.rows.filter(r => r.agingDays >= 61 || (r.status === 'in recon' && r.agingDays >= 30));
+      const eligible = report.rows.filter(r => agingEligible(r, records.get(r)!));
       const rows = eligible.slice(0, 50).map((r): AgingAction => {
         const v = records.get(r)!, basis = families.get(family(v.make, v.model)) ?? [];
         const price = basis.length >= 5 ? Math.round(median(basis.map(s => s.price))) : null;
@@ -111,10 +129,11 @@ export async function lotAnalytics(repo: TenantRepository, now: Date): Promise<L
     settle(both.then(([{records, report}, sales]) => {
       const families = group(sales, r => family(r.make, r.model));
       const decidableFamilies = [...families.values()].filter(basis => basis.length >= 5).length;
-      // Dedupe: a vehicle claimed by the aging list (61+ days, or in recon at 30+ days)
-      // never repeats here; coveredAbove counts only vehicles a pricing proposal
-      // would have fired for, suppressed by that rule.
-      const claimed = new Set(report.rows.filter(r => r.agingDays >= 61 || (r.status === 'in recon' && r.agingDays >= 30)).map(r => records.get(r)!.id));
+      // Dedupe: a vehicle claimed by the aging list (61+ days, or in recon at
+      // 30+ days on its recon clock where it has one) never repeats here;
+      // coveredAbove counts only vehicles a pricing proposal would have
+      // fired for, suppressed by that rule.
+      const claimed = new Set(report.rows.filter(r => agingEligible(r, records.get(r)!)).map(r => records.get(r)!.id));
       let coveredAbove = 0;
       const all: PricingAction[] = [];
       for (const r of report.rows) {

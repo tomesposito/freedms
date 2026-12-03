@@ -636,9 +636,12 @@ test('lot analytics pricing stays thin until a family reaches 5 sales', async ()
   assert.equal(pricing.decidableFamilies, 1);
 });
 
-test('analytics bounds the combined queue, counts recon from day 30 and keeps same-day sales out of turn', async () => {
+test('analytics bounds the combined queue, counts recon from 30 days in recon and keeps same-day sales out of turn', async () => {
   const s = await setup();
-  await s.vehicle('recon',30,700000,50000,'in recon');
+  // Seeded directly so the car carries a recon start 30 days back (#232:
+  // the recon queue gate runs on the recon clock, not dateStocked).
+  const reconVehicle: Vehicle = {id: 'veh-recon-30', tenantId: 'A', version: 1, createdAt: '2026-09-20T12:00:00Z', updatedAt: '2026-09-20T12:00:00Z', mileage: null, stockNumber: 'recon', vin: '1HGCM82633A004352', year: 2019, make: 'Honda, "Special"', model: 'Accord', trim: 'EX', status: 'in recon', listPrice: 1000000, cost: 700000, reconCosts: [{description: 'Repair', amount: 50000}], dateStocked: '2026-09-20', location: '', notes: '', reconStartedAt: '2026-09-20', readyAt: null, reconSteps: []};
+  await s.repositories.forTenant('A').create(reconVehicle, {id: 'evt-recon-30', tenantId: 'A', actorId: 'userA', aggregateId: 'veh-recon-30', aggregateVersion: 1, type: 'vehicle.created', occurredAt: '2026-09-20T12:00:00Z', deliveryStatus: 'pending'});
   const read = () => s.json('/reports/analytics');
   assert.equal((await read()).aging.value.rows[0].kind,'recon');
   await s.vehicle('younger',60);

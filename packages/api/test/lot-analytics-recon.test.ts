@@ -60,7 +60,7 @@ async function setup() {
     await sell(v.id);
   };
   const analytics = (tenant = 'A') => json('/reports/analytics', 'GET', undefined, tenant);
-  return {json, setClock, sellSplit, analytics, repositories};
+  return {json, setClock, sell, sellSplit, analytics, repositories};
 }
 
 test('days to sell splits at readyAt and the parts reconcile with the total', async () => {
@@ -86,6 +86,48 @@ test('days to sell splits at readyAt and the parts reconcile with the total', as
   // sum back to it; the overall median is untouched by the split.
   assert.equal(sales.medianDaysToReady + sales.medianDaysReadyToSell, 30);
   assert.equal(sales.medianDays, 30);
+});
+
+test('split figures are the true medians of the parts when totals vary', async () => {
+  const s = await setup();
+  // Parts vary independently: (readyIn, soldIn) per car. Per car the parts
+  // sum to the total exactly; the medians of the parts are the medians of
+  // those parts — medians do not add, and this test pins that the figures
+  // shown are the real part medians, not a forced split of the total.
+  const cases: [number, number][] = [[1, 2], [1, 31], [1, 31], [30, 31], [30, 31]];
+  for (const [i, [readyIn, soldIn]] of cases.entries()) await s.sellSplit('VARY' + i, '2026-08-01', readyIn, soldIn);
+  s.setClock('2026-10-20');
+  const sales = (await s.analytics()).sales.value;
+  assert.equal(sales.splitSales, 5);
+  assert.equal(sales.unsplitSales, 0);
+  assert.equal(sales.medianDays, 31);
+  assert.equal(sales.medianDaysToReady, 1);
+  assert.equal(sales.medianDaysReadyToSell, 1);
+});
+
+test('a malformed ready date never splits a sale', async () => {
+  const s = await setup();
+  const seed = async (v: Vehicle) => {
+    const event: OutboxEvent = {id: `evt-${v.id}`, tenantId: v.tenantId, actorId: 'userA', aggregateId: v.id, aggregateVersion: v.version, type: 'vehicle.created', occurredAt: '2026-10-20T12:00:00Z', deliveryStatus: 'pending'};
+    await s.repositories.forTenant(v.tenantId).create(v, event);
+  };
+  const base = {tenantId: 'A', version: 1, createdAt: '2026-08-01T12:00:00Z', updatedAt: '2026-08-01T12:00:00Z',
+    mileage: null, vin: '1HGCM82633A004352', year: 2020, make: 'Honda', model: 'Accord', trim: 'EX',
+    status: 'available' as const, listPrice: 1000000, cost: 700000, location: '', notes: '', reconCosts: []};
+  // '2026-08-99' does not parse; '2026-02-30' parses by rolling into
+  // March. Neither may enter the split sample or its 5-sale gate.
+  await seed({...base, id: 'veh-bad-1', stockNumber: 'BAD1', dateStocked: '2026-08-01', readyAt: '2026-08-99'});
+  await seed({...base, id: 'veh-bad-2', stockNumber: 'BAD2', dateStocked: '2026-02-01', readyAt: '2026-02-30'});
+  s.setClock('2026-09-01');
+  await s.sell('veh-bad-1');
+  await s.sell('veh-bad-2');
+  s.setClock('2026-10-20');
+  const sales = (await s.analytics()).sales.value;
+  assert.equal(sales.count, 2);
+  assert.equal(sales.splitSales, 0);
+  assert.equal(sales.unsplitSales, 2);
+  assert.equal(sales.medianDaysToReady, null);
+  assert.equal(sales.medianDaysReadyToSell, null);
 });
 
 test('split medians wait for 5 split sales; counts are always reported', async () => {
@@ -120,6 +162,12 @@ test('aging recon rows age on the recon clock; cars without pipeline history kee
       {id: 'st-2', name: 'Mechanical', state: 'in-progress', ownerId: null, startedAt: '2026-10-05', completedAt: null, blockedNote: null, sort: 1}]});
   // Same stock date, no pipeline history at all (pre-slice-1 record).
   await seed({...base, id: 'veh-legacy', stockNumber: 'LEGACY', reconCosts: []});
+  // Stocked 45 days ago but only 5 days into recon: the old dateStocked
+  // gate admitted this car; the recon-clock gate does not — it is not
+  // stuck in recon yet, and it is under the 61-day general queue line.
+  await seed({...base, id: 'veh-fresh', stockNumber: 'FRESHRECON', reconCosts: [],
+    reconStartedAt: '2026-10-15', readyAt: null,
+    reconSteps: [{id: 'st-9', name: 'Inspection', state: 'in-progress', ownerId: null, startedAt: '2026-10-15', completedAt: null, blockedNote: null, sort: 0}]});
   s.setClock('2026-10-20');
   const rows = (await s.analytics()).aging.value.rows;
   const piped = rows.find((r: any) => r.stockNumber === 'PIPED');
@@ -138,5 +186,6 @@ test('aging recon rows age on the recon clock; cars without pipeline history kee
   assert.equal(legacy.daysInStep, null);
   assert.equal(legacy.currentStep, null);
   assert.equal(legacy.reconBasis, 'No recon work recorded.');
+  assert.equal(rows.find((r: any) => r.stockNumber === 'FRESHRECON'), undefined, 'a car 5 days into recon is not in the recon queue, however old its stock date is');
   assert.deepEqual((await s.analytics('B')).aging.value.rows, [], 'tenant isolation holds for the new fields');
 });
