@@ -249,6 +249,10 @@ the record on the Users screen.
 
 ![Vehicle detail with an uploaded cover photo and photo controls](docs/screenshots/vehicle-photos.png)
 
+**Reconditioning** — every car in recon carries a step pipeline copied from the store's own template (Workspace settings → Reconditioning steps): owner, dates, and a blocked note per step, with cost lines linked to the step that caused them. Finishing the last step records the ready date; the car's status still changes only when a person changes it.
+
+![Vehicle detail showing the recon pipeline with a blocked Tires step and step-linked costs](docs/screenshots/vehicle-recon.png)
+
 Truck photos by Kevauto, resized and cropped in the app. [Front photo](https://commons.wikimedia.org/wiki/File:2021_Ford_F-150_SuperCrew,_front_4.28.21.jpg) and [rear photo](https://commons.wikimedia.org/wiki/File:2021_Ford_F-150_SuperCrew,_rear_4.28.21.jpg) are licensed [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 
 **Slim sidebar** — an icon rail leaves more room for the workspace.
