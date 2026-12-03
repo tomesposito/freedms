@@ -77,6 +77,7 @@ export async function reconVehicle(request: ApiRequest, principal: Principal, re
   if (stepId === undefined) {
     onlyKeys(b, ['version']);
     const expected = version(b.version); if (existing.version !== expected) throw conflict();
+    if (existing.status === 'sold') throw invalid('A sold vehicle cannot enter recon.');
     if (existing.reconSteps?.length) throw invalid('Recon has already started for this vehicle.');
     const started: Vehicle = {...enterRecon(existing, await reconTemplateSteps(repo), today), status: 'in recon', version: expected + 1, updatedAt: now.toISOString()};
     await repo.update(started, expected, event(principal, 'vehicle.updated', started.id, started.version, now, 'recon-start'));

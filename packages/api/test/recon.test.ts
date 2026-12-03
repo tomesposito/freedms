@@ -47,9 +47,39 @@ test('a vehicle stocked available has no recon fields; editing it into recon see
   // A plain edit while in recon preserves the pipeline untouched.
   const edited = await call('A', 'PUT', `/vehicles/${v.id}`, {...input, status: 'in recon', notes: 'note', version: 2});
   assert.deepEqual(edited.data.reconSteps, updated.data.reconSteps);
-  // Leaving to available stamps readyAt.
-  const ready = await call('A', 'PUT', `/vehicles/${v.id}`, {...input, status: 'available', version: 3});
-  assert.equal(ready.data.readyAt, today);
+  // Leaving to available mid-pipeline does NOT stamp readyAt: the car was
+  // pulled out, not finished.
+  const pulled = await call('A', 'PUT', `/vehicles/${v.id}`, {...input, status: 'available', version: 3});
+  assert.equal(pulled.data.readyAt, null);
+  // Re-entering keeps the unfinished pipeline and its original start date.
+  const back = await call('A', 'PUT', `/vehicles/${v.id}`, {...input, status: 'in recon', version: 4});
+  assert.deepEqual(back.data.reconSteps, updated.data.reconSteps);
+  assert.equal(back.data.reconStartedAt, today);
+});
+
+test('a finished car that re-enters recon starts a fresh run', async () => {
+  const {call} = await setup();
+  const created = await call('A', 'POST', '/vehicles', {...input, status: 'in recon'});
+  let v = created.data as VehicleView;
+  for (const step of v.reconSteps!) {
+    const moved = await call('A', 'POST', `/vehicles/${v.id}/recon/steps/${step.id}`, {version: v.version, to: 'done'});
+    v = moved.data as VehicleView;
+  }
+  assert.equal(v.readyAt, today);
+  const available = await call('A', 'PUT', `/vehicles/${v.id}`, {...input, status: 'available', version: v.version});
+  assert.equal(available.data.readyAt, today);
+  const again = await call('A', 'PUT', `/vehicles/${v.id}`, {...input, status: 'in recon', version: available.data.version});
+  assert.equal(again.status, 200);
+  assert.equal(again.data.readyAt, null);
+  assert.equal(again.data.reconStartedAt, today);
+  assert.ok(again.data.reconSteps.every((s: {state: string}) => s.state === 'not-started'));
+  assert.notDeepEqual(again.data.reconSteps.map((s: {id: string}) => s.id), v.reconSteps!.map(s => s.id));
+});
+
+test('a sold vehicle cannot start recon', async () => {
+  const {call} = await setup();
+  const created = await call('A', 'POST', '/vehicles', {...input, status: 'sold'});
+  assert.equal((await call('A', 'POST', `/vehicles/${created.data.id}/recon/start`, {version: 1})).status, 400);
 });
 
 test('start endpoint works for a legacy in-recon vehicle with no steps and sets status from available', async () => {
@@ -163,4 +193,18 @@ test('recon cost lines accept an optional stepId and reconTotal is unchanged', a
   // Bad stepId shapes are rejected; recon fields cannot be forged on a write.
   assert.equal((await call('A', 'PUT', `/vehicles/${v.id}`, {...withLink, version: 2, reconCosts: [{description: 'x', amount: 1, stepId: 42}]})).status, 400);
   assert.equal((await call('A', 'PUT', `/vehicles/${v.id}`, {...withLink, version: 2, reconSteps: []})).status, 400);
+  // A stepId from another vehicle (or nowhere) is rejected too.
+  assert.equal((await call('A', 'PUT', `/vehicles/${v.id}`, {...withLink, version: 2, reconCosts: [{description: 'x', amount: 1, stepId: 'some-other-vehicle-step'}]})).status, 400);
+});
+
+test('a CSV import in recon seeds the pipeline', async () => {
+  const {call} = await setup();
+  const csv = 'year,make,model,vin,stock #,cost,price,mileage,notes,trim,status,date stocked,location\n2003,Honda,Accord,1HGCM82633A004352,IMP1,10000,15000,,,,in recon,2026-10-01,';
+  const imported = await call('A', 'POST', '/vehicles/import', {csv});
+  assert.equal(imported.status, 201, JSON.stringify(imported).slice(0, 200));
+  assert.equal(imported.data.importedCount, 1);
+  const listed = await call('A', 'GET', '/vehicles');
+  const v = listed.data[0] as VehicleView;
+  assert.equal(v.reconSteps?.length, 6);
+  assert.equal(v.reconStartedAt, today);
 });

@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { inventoryCsvRows, inventoryCsvHeaders, vehicleStatuses, type ImportPreview, type ImportResult, type ImportRowResult, type OutboxEvent, type Principal, type VehicleInput } from '@freedms/shared';
+import { inventoryCsvRows, inventoryCsvHeaders, vehicleStatuses, type ImportPreview, type ImportResult, type ImportRowResult, type OutboxEvent, type Principal, type Vehicle, type VehicleInput } from '@freedms/shared';
 import { requireWrite } from './auth.js';
 import { ApiError, missing } from './errors.js';
 import { parseBody, response, type ApiRequest } from './handler.js';
 import type { TenantRepository } from './repository.js';
 import type { VinDecoder } from './vin.js';
 import { dollarCents, invalid, onlyKeys, text, vehicleInput, vin } from './validation.js';
+import { enterRecon, reconTemplateSteps } from './recon.js';
 export const IMPORT_BODY_LIMIT = 1024 * 1024;
 export const MAX_VIN_DECODES_PER_IMPORT = 25;
 // Aggregate wall-clock budget for every decode in one import. A single decode may
@@ -136,9 +137,12 @@ export async function inventoryImport(request: ApiRequest, principal: Principal,
   if (path.endsWith('/preview')) return response(200, {data: p});
   const event = (type: OutboxEvent['type'], aggregateId: string): OutboxEvent => ({id: randomUUID(), tenantId: principal.tenantId, actorId: principal.userId, ...(request.agent ? {actorType: 'agent' as const} : {}), type, aggregateId, aggregateVersion: 1, occurredAt: now.toISOString(), deliveryStatus: 'pending'});
   const result: ImportResult = {importId: randomUUID(), totalRows: p.totalRows, importedCount: 0, errorCount: p.errorCount, duplicateCount: p.duplicateCount, importedVehicleIds: [], skipped: []};
+  const templateSteps = p.rows.some(row => row.vehicle?.status === 'in recon') ? await reconTemplateSteps(repo) : [];
   for (const row of p.rows) {
     if (row.status !== 'valid') { result.skipped.push({rowNumber: row.rowNumber, status: row.status, errors: row.errors, ...(row.warnings ? {warnings: row.warnings} : {}), ...(row.duplicate ? {duplicate: row.duplicate} : {})}); continue; }
-    const vehicle = {...row.vehicle!, id: randomUUID(), tenantId: principal.tenantId, version: 1, createdAt: now.toISOString(), updatedAt: now.toISOString()};
+    let vehicle: Vehicle = {...row.vehicle!, id: randomUUID(), tenantId: principal.tenantId, version: 1, createdAt: now.toISOString(), updatedAt: now.toISOString()};
+    // A car imported already in recon enters the pipeline like any other (#230).
+    if (vehicle.status === 'in recon') vehicle = enterRecon(vehicle, templateSteps, now.toISOString().slice(0, 10));
     await repo.create(vehicle, event('vehicle.created', vehicle.id)); result.importedVehicleIds.push(vehicle.id); result.importedCount++;
   }
   await repo.appendImport({id: result.importId, tenantId: principal.tenantId, actorId: principal.userId, createdAt: now.toISOString(), totalRows: p.totalRows, importedCount: result.importedCount, errorCount: p.errorCount, duplicateCount: p.duplicateCount}, event('vehicle.imported', result.importId));

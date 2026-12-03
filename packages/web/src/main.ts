@@ -167,7 +167,9 @@ async function list(sequence: number): Promise<void> {
 }
 function reconPipelineHtml(v: VehicleView, users: User[]): string {
   const steps = [...(v.reconSteps ?? [])].sort((a, b) => a.sort - b.sort);
-  if (!steps.length) return `<div class="recon-pipeline"><p class="muted">No recon pipeline started. Start recon to copy this store's steps onto the car and track it to ready.</p><button type="button" id="recon-start">Start recon</button></div>`;
+  if (!steps.length) return v.status === 'sold'
+    ? `<div class="recon-pipeline"><p class="muted">No recon pipeline was started for this car.</p></div>`
+    : `<div class="recon-pipeline"><p class="muted">No recon pipeline started. Start recon to copy this store's steps onto the car and track it to ready.</p><button type="button" id="recon-start">Start recon</button></div>`;
   const current = steps.find(s => s.state !== 'done' && s.state !== 'skipped');
   const ownerOptions = (ownerId: string | null) => `<option value="">Unassigned</option>${users.map(u => `<option value="${u.id}" ${u.id === ownerId ? 'selected' : ''}>${e(u.name)}</option>`).join('')}`;
   const actions = (s: ReconStep): string => {

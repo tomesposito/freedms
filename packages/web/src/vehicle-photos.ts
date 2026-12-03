@@ -134,7 +134,7 @@ export function mountVehiclePhotos(card: HTMLElement, initial: VehicleView | und
     setBusy(true);
     try {
       if (vehicle) {
-        const {id, tenantId, version, createdAt, updatedAt, agingDays, reconTotal, photoCount: _photoCount, photos: _photos, photoUrls, ...fields} = vehicle;
+        const {id, tenantId, version, createdAt, updatedAt, agingDays, reconTotal, photoCount: _photoCount, photos: _photos, photoUrls, reconSteps: _steps, reconStartedAt: _started, readyAt: _ready, ...fields} = vehicle;
         accept(await api<VehicleView>(`/vehicles/${id}`, 'PUT', {...fields, version, photos: next}));
         photos = effectiveVehiclePhotos(vehicle);
       } else {

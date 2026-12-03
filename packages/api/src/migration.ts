@@ -10,6 +10,7 @@ import { parseBody, response, type ApiRequest } from './handler.js';
 import { IMPORT_BODY_LIMIT, parseImportCsv, previewInventory } from './import.js';
 import type { MigrationRecord, MigrationVehicleGuard, TenantRepository } from './repository.js';
 import { dollarCents, invalid, object, onlyKeys, text, vin } from './validation.js';
+import { enterRecon, reconTemplateSteps } from './recon.js';
 import type { VinDecoder } from './vin.js';
 
 const hash = (...values: unknown[]) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
@@ -140,7 +141,11 @@ async function prepare(entity: MigrationEntity, body: Record<string, unknown>, p
       if (result.duplicate) row.reasons.push(result.duplicate.reason);
       if (result.status !== 'valid' || !result.vehicle) { row.status = 'skipped'; continue; }
       row.recordId = hash(fileId, row.rowNumber);
-      records.push({...base(row.recordId), ...result.vehicle});
+      // A car migrated already in recon enters the pipeline like any other (#230).
+      const migrated = result.vehicle.status === 'in recon'
+        ? enterRecon({...base(row.recordId), ...result.vehicle}, await reconTemplateSteps(repo), stamp.slice(0, 10))
+        : {...base(row.recordId), ...result.vehicle};
+      records.push(migrated);
       actual.amountCents! += result.vehicle.cost;
     }
   } else {
