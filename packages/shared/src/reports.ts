@@ -68,6 +68,11 @@ export interface AgingAction {
   id: string; stockNumber: string; vehicle: string; days: number; listPrice: number; totalCost: number;
   kind: 'reprice' | 'review' | 'recon'; suggestedPrice: number | null; familySales: number;
   model: string; medianDays: number | null; reconBasis: string;
+  /** True recon aging (#232): present on recon rows whose vehicle carries
+   * pipeline history (reconStartedAt). Null/absent on cars without it —
+   * those keep the dateStocked basis in reconBasis, exactly as before. */
+  reconStartedAt?: string | null; daysInRecon?: number | null;
+  daysInStep?: number | null; currentStep?: string | null;
 }
 export interface PricingAction {
   id: string; stockNumber: string; vehicle: string; days: number; listPrice: number;
@@ -77,7 +82,12 @@ export interface PricingAction {
 export interface LotAnalytics {
   inventory: OverviewSection<{count: number; totalCost: number; buckets: InventoryReport['buckets']}>;
   sales: OverviewSection<{count: number; medianDays: number | null; grossPerDay: number | null;
-    last30: SalesSummary; last90: SalesSummary; span: number}>;
+    last30: SalesSummary; last90: SalesSummary; span: number;
+    /** Days-to-sell split at readyAt (#232, D-R4a): medians over the sales
+     * with a valid ready date (stocked ≤ readyAt ≤ sold), gated at 5 like
+     * every median here; splitSales + unsplitSales always equals count. */
+    medianDaysToReady: number | null; medianDaysReadyToSell: number | null;
+    splitSales: number; unsplitSales: number}>;
   turn: OverviewSection<{rate: number | null; average: number}>;
   aging: OverviewSection<{rows: AgingAction[]; total: number}>;
   pricing: OverviewSection<{rows: PricingAction[]; total: number; coveredAbove: number; decidableFamilies: number}>;

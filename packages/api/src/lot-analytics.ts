@@ -1,6 +1,7 @@
 import type {AgingAction, LotAnalytics, OverviewSection, PricingAction} from '@freedms/shared';
 import type {TenantRepository} from './repository.js';
 import {inventoryRow, inventorySnapshot, summarizeSales} from './reports.js';
+import {currentStepOf} from './recon-board.js';
 
 const day = 86_400_000;
 const iso = (time: number) => new Date(time).toISOString().slice(0, 10);
@@ -10,7 +11,7 @@ function median(values: number[]) {
 }
 const key = (value: string) => value.trim().toLowerCase();
 const family = (make: string, model: string) => JSON.stringify([key(make), key(model)]);
-interface Sale {id: string; make: string; model: string; stocked: string; sold: string; days: number; gross: number; price: number}
+interface Sale {id: string; make: string; model: string; stocked: string; sold: string; days: number; gross: number; price: number; readyAt: string | null}
 function summary(rows: Sale[]) {
   return {dealsSold: rows.length, totalFrontGross: rows.reduce((sum, r) => sum + r.gross, 0)};
 }
@@ -43,7 +44,8 @@ export async function lotAnalytics(repo: TenantRepository, now: Date): Promise<L
       const v = vehicles.get(deals.get(row.dealId)!.vehicleId)!;
       return {
         id: v.id, make: v.make, model: v.model, stocked: v.dateStocked, sold: row.soldDate,
-        days: Math.max(0, (Date.parse(row.soldDate) - Date.parse(v.dateStocked)) / day), gross: row.frontGross, price: row.price
+        days: Math.max(0, (Date.parse(row.soldDate) - Date.parse(v.dateStocked)) / day), gross: row.frontGross, price: row.price,
+        readyAt: v.readyAt ?? null
       };
     });
   });
@@ -51,10 +53,21 @@ export async function lotAnalytics(repo: TenantRepository, now: Date): Promise<L
   const span = (rows: Sale[]) => rows.length ? (Date.parse(rows.at(-1)!.sold) - Date.parse(rows[0].sold)) / day : 0;
   const [snapshot, metrics, turn, aging, pricing, segments] = await Promise.all([
     settle(inventory.then(({report}) => ({...report.totals, buckets: report.buckets}))),
-    settle(sales.then(rows => ({
-      count: rows.length, span: span(rows), medianDays: rows.length >= 5 ? median(rows.map(r => r.days)) : null,
-      grossPerDay: rows.length >= 5 ? daily(rows) : null, last30: summary(rows.filter(r => r.sold >= cutoff(30))), last90: summary(rows.filter(r => r.sold >= cutoff(90)))
-    }))),
+    settle(sales.then(rows => {
+      // Split days to sell at readyAt (#232): a sale splits only when the
+      // ready date sits on its stocked→sold timeline, so daysToReady +
+      // daysReadyToSell equals that car's days to sell exactly. A missing
+      // or out-of-range ready date leaves the sale counted the old way.
+      const split = rows.filter(r => r.readyAt && r.stocked <= r.readyAt && r.readyAt <= r.sold)
+        .map(r => ({toReady: (Date.parse(r.readyAt!) - Date.parse(r.stocked)) / day, readyToSell: (Date.parse(r.sold) - Date.parse(r.readyAt!)) / day}));
+      return {
+        count: rows.length, span: span(rows), medianDays: rows.length >= 5 ? median(rows.map(r => r.days)) : null,
+        grossPerDay: rows.length >= 5 ? daily(rows) : null, last30: summary(rows.filter(r => r.sold >= cutoff(30))), last90: summary(rows.filter(r => r.sold >= cutoff(90))),
+        medianDaysToReady: split.length >= 5 ? median(split.map(s => s.toReady)) : null,
+        medianDaysReadyToSell: split.length >= 5 ? median(split.map(s => s.readyToSell)) : null,
+        splitSales: split.length, unsplitSales: rows.length - split.length
+      };
+    })),
     settle(both.then(([{vehicles}, rows]) => {
       let total = 0;
       const sold = new Map(rows.map(r => [r.id, r]));
@@ -73,11 +86,24 @@ export async function lotAnalytics(repo: TenantRepository, now: Date): Promise<L
         const v = records.get(r)!, basis = families.get(family(v.make, v.model)) ?? [];
         const price = basis.length >= 5 ? Math.round(median(basis.map(s => s.price))) : null;
         const kind = v.status === 'in recon' ? 'recon' : price !== null && r.listPrice > price ? 'reprice' : 'review';
+        // True recon aging (#232): a recon car with pipeline history ages
+        // on its recon clock — days in recon and days in its current step,
+        // from the board's one derivation — not on dateStocked. A car
+        // without reconStartedAt keeps the old basis and null fields.
+        const step = kind === 'recon' && v.reconStartedAt ? currentStepOf(v, to)?.car : undefined;
         return {
           id: v.id, stockNumber: r.stockNumber, vehicle: r.vehicle, days: r.agingDays, listPrice: r.listPrice, totalCost: r.totalCost,
           kind, suggestedPrice: kind === 'reprice' ? price : null, familySales: basis.length, model: v.model,
           medianDays: basis.length >= 5 ? median(basis.map(s => s.days)) : null,
-          reconBasis: v.reconCosts.length ? 'Stocked ' + v.dateStocked + '; recon work recorded.' : 'No recon work recorded.'
+          reconBasis: step
+            ? 'In recon since ' + v.reconStartedAt + (v.reconCosts.length ? '; recon work recorded.' : '; no recon work recorded.')
+            : v.reconCosts.length ? 'Stocked ' + v.dateStocked + '; recon work recorded.' : 'No recon work recorded.',
+          ...(kind === 'recon' ? {
+            reconStartedAt: v.reconStartedAt ?? null,
+            daysInRecon: step?.daysInRecon ?? null,
+            daysInStep: step?.daysInStep ?? null,
+            currentStep: step?.currentStep ?? null
+          } : {})
         };
       });
       return {rows, total: eligible.length};

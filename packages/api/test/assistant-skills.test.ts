@@ -95,9 +95,11 @@ test('lot review costs exactly its 1-credit chip price and restates only the ana
   const result = await s.run('lot_review', 'analytics');
   assert.equal(result.status, 200); assert.equal(result.data.creditsUsed, 1);
   assert.deepEqual(result.data.transcript, [{tool: 'get_lot_analytics', ok: true}]);
-  // The seeded Honda has sat in recon since 2026-01-01: the reply names it
-  // with its recon basis, exactly as the Analytics page's proposal does.
-  for (const text of ['On lot: 1 vehicle(s)', 'Start recon', v.stockNumber, 'Stocked 2026-01-01; recon work recorded.']) assert.ok(result.data.reply.includes(text), text);
+  // The seeded Honda was stocked 2026-01-01 and entered recon on the
+  // handler's date (2026-11-04), so its basis is the #232 recon-clock
+  // basis: the reply names it with that basis, exactly as the Analytics
+  // page's proposal does.
+  for (const text of ['On lot: 1 vehicle(s)', 'Start recon', v.stockNumber, 'In recon since 2026-11-04; recon work recorded.']) assert.ok(result.data.reply.includes(text), text);
   assert.deepEqual((await s.repo.assistantLedger('2026-11-04')).map(r => r.action), ['skill:lot_review:get_lot_analytics']);
   assert.equal((await s.run('lot_review', 'vehicles')).status, 400);
   assert.equal((await s.req('/assistant/skills?surface=analytics&id=extra')).status, 400);

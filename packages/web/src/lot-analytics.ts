@@ -13,7 +13,11 @@ const header = '<div class="overview-header"><p class="eyebrow">Your store</p><h
 const comparison = '<section class="card"><h2>How you compare</h2><p>When enough dealers are sharing anonymized numbers, this section puts your days to sell and gross per day next to dealers like you. The pool is too small today for a comparison that means anything, so there is nothing here yet. The numbers above stand on their own — they come from your records only.</p></section>';
 const price = (cents: number) => cents % 100 ? currency(cents) : money(cents);
 function proposal(r: AgingAction) {
-  if (r.kind === 'recon') return ['Start or finish recon', r.days + ' days on lot. ' + r.reconBasis + (r.medianDays === null ? '' : ' Your family median is ' + r.medianDays + ' days to sell.')];
+  if (r.kind === 'recon') {
+    const family = r.medianDays === null ? '' : ' Your family median is ' + r.medianDays + ' days to sell.';
+    if (r.daysInStep != null) return ['Start or finish recon', r.daysInStep + ' days ' + (r.currentStep ? 'on ' + r.currentStep : 'since it finished recon') + ', ' + r.days + ' days on lot. ' + r.reconBasis + family];
+    return ['Start or finish recon', r.days + ' days on lot. ' + r.reconBasis + family];
+  }
   if (r.suggestedPrice !== null) return ['Reprice to ' + price(r.suggestedPrice), 'Your ' + r.familySales + ' ' + r.model + ' sales had a median price of ' + price(r.suggestedPrice) + '.'];
   return ['Review this car', r.familySales < 5 ? 'Only ' + r.familySales + ' ' + r.model + ' sales in 12 months. A suggested price needs 5.' : 'Already priced at or below your family median.'];
 }
@@ -38,7 +42,8 @@ function aging(data: LotAnalytics, scope: string) {
   const chart = inv ? '<h3>Inventory aging</h3><div class="overview-chart analytics-chart" role="img" aria-label="' + e(inv.buckets.map(b => b.bucket + ' days: ' + b.count).join(', ')) + '"></div>' : retry;
   const recon = list?.rows.filter(r => r.kind === 'recon') ?? [];
   const reconPanel = recon.length ? '<div><h3>Stuck in recon</h3>' + recon.map(r => {
-    return '<article><strong>' + e(r.stockNumber) + ' · ' + e(r.vehicle) + '</strong><p>' + r.days + ' days · list ' + price(r.listPrice) + ' · cost ' + price(r.totalCost) + '</p>' + proposalHtml(r, scope) + '</article>';
+    const wait = r.daysInStep != null ? r.daysInStep + ' days ' + (r.currentStep ? 'on ' + e(r.currentStep) : 'since ready') + ' · ' + r.days + ' days on lot' : r.days + ' days';
+    return '<article><strong>' + e(r.stockNumber) + ' · ' + e(r.vehicle) + '</strong><p>' + wait + ' · list ' + price(r.listPrice) + ' · cost ' + price(r.totalCost) + '</p>' + proposalHtml(r, scope) + '</article>';
   }).join('') + '</div>' : '';
   return '<div class="analytics-aging"><div>' + chart + '</div>' + reconPanel + '</div>' +
     (!list ? retry : list.total === 0 ? '<p>No cars at 61 days or more and none stuck in recon.</p>' : (list.total > 50 ? `<p>Showing the oldest 50 of ${list.total} vehicles needing a decision.</p>` : '') + (agedRows.length ? '<h3>On the lot 61 days or more</h3>' + actionTable(agedRows, scope) : ''));
@@ -131,6 +136,22 @@ const tiles: Tile[] = [
     label: 'Median days to sell', mode: 'standard', read: data => {
       const sales = value(data.sales);
       return sales && {amount: sales.medianDays === null ? '—' : sales.medianDays + ' days', basis: sales.count + ' sales · trailing 12 months'};
+    }
+  },
+  {
+    label: 'Median days to ready', mode: 'standard', read: data => {
+      const sales = value(data.sales);
+      if (!sales) return;
+      if (sales.medianDaysToReady === null) return {amount: '—', basis: `Needs 5 sales with a ready date. You have ${sales.splitSales}.`};
+      return {amount: sales.medianDaysToReady + ' days', basis: `${sales.splitSales} sales with a ready date · trailing 12 months; ${sales.unsplitSales} without one counted in days to sell only`};
+    }
+  },
+  {
+    label: 'Median days ready to sell', mode: 'standard', read: data => {
+      const sales = value(data.sales);
+      if (!sales) return;
+      if (sales.medianDaysReadyToSell === null) return {amount: '—', basis: `Needs 5 sales with a ready date. You have ${sales.splitSales}.`};
+      return {amount: sales.medianDaysReadyToSell + ' days', basis: `${sales.splitSales} sales with a ready date · trailing 12 months; ${sales.unsplitSales} without one counted in days to sell only`};
     }
   },
   {
