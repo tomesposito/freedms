@@ -37,7 +37,7 @@ import { reportsRoute } from './reports';
 import { jacketRoute } from './jacket';
 import { dealsRoute } from './desking';
 import { crmRoute } from './crm';
-import { vehicleStatuses, type ApiEnvelope, type DecodedVin, type Session, type VehicleInput, type VehicleView } from '@freedms/shared';
+import { vehicleStatuses, type ApiEnvelope, type DecodedVin, type ReconStep, type Session, type User, type VehicleInput, type VehicleView } from '@freedms/shared';
 import { cents, currency, escapeHtml as e } from './format';
 import { mountLogin } from './login';
 import { authFlow, cognito, storeTokens, freshToken, refreshSession, clearSession, finishSignIn, getToken, localMode, setToken, signIn, signOut, onSharedSessionChange } from './auth';
@@ -165,11 +165,41 @@ async function list(sequence: number): Promise<void> {
   document.querySelector('#prev')!.addEventListener('click', () => { offset = Math.max(0, offset - 100); void route(); });
   document.querySelector('#next')!.addEventListener('click', () => { offset += 100; void route(); });
 }
+function reconPipelineHtml(v: VehicleView, users: User[]): string {
+  const steps = [...(v.reconSteps ?? [])].sort((a, b) => a.sort - b.sort);
+  if (!steps.length) return `<div class="recon-pipeline"><p class="muted">No recon pipeline started. Start recon to copy this store's steps onto the car and track it to ready.</p><button type="button" id="recon-start">Start recon</button></div>`;
+  const current = steps.find(s => s.state !== 'done' && s.state !== 'skipped');
+  const ownerOptions = (ownerId: string | null) => `<option value="">Unassigned</option>${users.map(u => `<option value="${u.id}" ${u.id === ownerId ? 'selected' : ''}>${e(u.name)}</option>`).join('')}`;
+  const actions = (s: ReconStep): string => {
+    if (s.state === 'done' || s.state === 'skipped') return `<button type="button" data-recon-move="${s.id}" data-to="not-started">Reopen</button>`;
+    return `${s.state === 'not-started' ? `<button type="button" data-recon-move="${s.id}" data-to="in-progress">Start</button>` : ''}${s.state === 'blocked' ? `<button type="button" data-recon-move="${s.id}" data-to="in-progress">Resume</button>` : ''}<button type="button" data-recon-move="${s.id}" data-to="done">Mark done</button>${s.state !== 'blocked' ? `<button type="button" data-recon-move="${s.id}" data-to="blocked">Block</button>` : ''}<button type="button" data-recon-move="${s.id}" data-to="skipped">Skip</button>`;
+  };
+  return `<div class="recon-pipeline"><p class="muted">${v.reconStartedAt ? `In recon since ${e(v.reconStartedAt)}.` : ''} ${v.readyAt ? `Ready since ${e(v.readyAt)}.` : current ? `Current step: ${e(current.name)}.` : ''}</p><ol class="recon-steps">${steps.map(s => `<li class="recon-step"><div class="recon-step-head"><strong>${e(s.name)}</strong>${badge(s.state.replace('-', ' '))}</div><label>Owner<select data-recon-owner="${s.id}">${ownerOptions(s.ownerId)}</select></label>${s.startedAt ? `<p class="muted">Started ${e(s.startedAt)}${s.completedAt ? ` · Done ${e(s.completedAt)}` : ''}</p>` : ''}${s.state === 'blocked' && s.blockedNote ? `<p class="recon-blocked">Waiting on: ${e(s.blockedNote)}</p>` : ''}${s.state !== 'done' && s.state !== 'skipped' ? `<label>Waiting on<input data-recon-note="${s.id}" maxlength="500" placeholder="What is this step waiting on?"></label>` : ''}<div class="form-actions recon-actions">${actions(s)}</div></li>`).join('')}</ol></div>`;
+}
 async function detail(id: string, sequence: number): Promise<void> {
   shell('<p>Loading vehicle…</p>'); let v = await api<VehicleView>(`/vehicles/${encodeURIComponent(id)}`); if (sequence !== routeSequence) return;
   const serviceHistory = await api<RepairOrderView[]>(`/service/repair-orders?vehicleId=${encodeURIComponent(id)}`); if (sequence !== routeSequence) return;
-  shell(`<a class="back" href="#/">← Inventory</a><div class="heading"><div><p class="eyebrow">STOCK ${e(v.stockNumber)}</p><h1>${e(`${v.year} ${v.make} ${v.model}`)}</h1><p class="muted">${e(v.trim)} · <span class="mono">${e(v.vin)}</span></p></div><div class="form-actions">${v.status !== 'sold' ? `<a class="button primary" href="#/deals/new/vehicle/${v.id}">Start deal</a>` : ''}<button type="button" id="assistant-summary">Assistant: Summarize</button><a class="button" href="#/vehicles/${v.id}/edit">Edit vehicle</a></div></div>${vehiclePhotosCard}<div class="metrics"><div><span>Status</span>${badge(v.status)}</div><div><span>List price</span><strong>${currency(v.listPrice)}</strong></div><div><span>Acquisition cost</span><strong>${currency(v.cost)}</strong></div><div><span>Time on lot</span><strong>${v.agingDays} days</strong></div></div><div class="detail-grid"><section class="card"><h2>Vehicle details</h2><dl><dt>Mileage</dt><dd>${v.mileage == null ? 'Not set' : v.mileage.toLocaleString('en-US')}</dd><dt>Date stocked</dt><dd>${e(v.dateStocked)}</dd><dt>Location</dt><dd>${e(v.location) || 'Not set'}</dd><dt>Notes</dt><dd class="notes">${e(v.notes) || 'No notes added.'}</dd></dl></section><section id="vehicle-recon" class="card"><h2>Reconditioning</h2>${v.reconCosts.length ? `<ul class="recon-summary">${v.reconCosts.map(item => `<li><span>${e(item.description)}</span><strong>${currency(item.amount)}</strong></li>`).join('')}</ul>` : '<p class="muted">No recon costs added.</p>'}<div class="total"><span>Recon total</span><strong>${currency(v.reconTotal)}</strong></div><div class="total"><span>Cost + recon</span><strong>${currency(v.cost + v.reconTotal)}</strong></div></section></div><section class="card"><h2>Service history</h2>${serviceHistoryHtml(serviceHistory)}</section>${session.principal.role === 'admin' ? '<div class="danger-zone"><button id="delete" class="danger">Delete vehicle</button><p class="muted">Removes the vehicle from inventory. The audit event is retained.</p></div>' : ''}`);
+  const users = await api<User[]>('/users').catch(() => [] as User[]); if (sequence !== routeSequence) return;
+  shell(`<a class="back" href="#/">← Inventory</a><div class="heading"><div><p class="eyebrow">STOCK ${e(v.stockNumber)}</p><h1>${e(`${v.year} ${v.make} ${v.model}`)}</h1><p class="muted">${e(v.trim)} · <span class="mono">${e(v.vin)}</span></p></div><div class="form-actions">${v.status !== 'sold' ? `<a class="button primary" href="#/deals/new/vehicle/${v.id}">Start deal</a>` : ''}<button type="button" id="assistant-summary">Assistant: Summarize</button><a class="button" href="#/vehicles/${v.id}/edit">Edit vehicle</a></div></div>${vehiclePhotosCard}<div class="metrics"><div><span>Status</span>${badge(v.status)}</div><div><span>List price</span><strong>${currency(v.listPrice)}</strong></div><div><span>Acquisition cost</span><strong>${currency(v.cost)}</strong></div><div><span>Time on lot</span><strong>${v.agingDays} days</strong></div></div><div class="detail-grid"><section class="card"><h2>Vehicle details</h2><dl><dt>Mileage</dt><dd>${v.mileage == null ? 'Not set' : v.mileage.toLocaleString('en-US')}</dd><dt>Date stocked</dt><dd>${e(v.dateStocked)}</dd><dt>Location</dt><dd>${e(v.location) || 'Not set'}</dd><dt>Notes</dt><dd class="notes">${e(v.notes) || 'No notes added.'}</dd></dl></section><section id="vehicle-recon" class="card"><h2>Reconditioning</h2>${reconPipelineHtml(v, users)}${v.reconCosts.length ? `<ul class="recon-summary">${v.reconCosts.map(item => `<li><span>${e(item.description)}${item.stepId && v.reconSteps?.some(s => s.id === item.stepId) ? ` <small class="muted">(${e(v.reconSteps.find(s => s.id === item.stepId)!.name)})</small>` : ''}</span><strong>${currency(item.amount)}</strong></li>`).join('')}</ul>` : '<p class="muted">No recon costs added.</p>'}<div class="total"><span>Recon total</span><strong>${currency(v.reconTotal)}</strong></div><div class="total"><span>Cost + recon</span><strong>${currency(v.cost + v.reconTotal)}</strong></div></section></div><section class="card"><h2>Service history</h2>${serviceHistoryHtml(serviceHistory)}</section>${session.principal.role === 'admin' ? '<div class="danger-zone"><button id="delete" class="danger">Delete vehicle</button><p class="muted">Removes the vehicle from inventory. The audit event is retained.</p></div>' : ''}`);
   if (new URLSearchParams(location.hash.split('?')[1]).get('section') === 'recon') document.querySelector('#vehicle-recon')?.scrollIntoView();
+  const reconMove = async (stepId: string, body: Record<string, unknown>) => {
+    try { await api<VehicleView>(`/vehicles/${v.id}/recon/steps/${stepId}`, 'POST', {version: v.version, ...body}); await detail(id, sequence); }
+    catch (error) { flash(error); }
+  };
+  document.querySelector('#recon-start')?.addEventListener('click', async event => {
+    const button = event.currentTarget as HTMLButtonElement; button.disabled = true;
+    try { await api<VehicleView>(`/vehicles/${v.id}/recon/start`, 'POST', {version: v.version}); await detail(id, sequence); }
+    catch (error) { flash(error); button.disabled = false; }
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-recon-move]').forEach(button => button.addEventListener('click', () => {
+    const stepId = button.dataset.reconMove!, to = button.dataset.to!;
+    const note = document.querySelector<HTMLInputElement>(`[data-recon-note="${stepId}"]`)?.value.trim();
+    void reconMove(stepId, {to, ...(to === 'blocked' && note ? {blockedNote: note} : {})});
+  }));
+  document.querySelectorAll<HTMLSelectElement>('[data-recon-owner]').forEach(select => select.addEventListener('change', () => {
+    const step = v.reconSteps?.find(s => s.id === select.dataset.reconOwner);
+    if (step) void reconMove(step.id, {to: step.state, ownerId: select.value || null});
+  }));
   const photos = mountVehiclePhotos(document.querySelector('.vehicle-photos')!, v, api, base, saved => { v = saved; }, mountPhotoPrepEntry);
   document.querySelector('#assistant-summary')?.addEventListener('click', () => openAssistantSkill('vehicle_summary'));
   document.querySelector<HTMLButtonElement>('#delete')?.addEventListener('click', async event => {
@@ -206,14 +236,15 @@ async function form(id: string | undefined, sequence: number): Promise<void> {
     try { document.querySelector('#recon-total')!.textContent = `Recon total: ${currency([...formEl.querySelectorAll<HTMLInputElement>('[name=reconAmount]')].reduce((sum, el) => sum + cents(el.value || '0'), 0))}`; }
     catch { document.querySelector('#recon-total')!.textContent = 'Enter valid recon amounts to calculate the total.'; }
   };
-  const addRecon = (description = '', amount = '') => {
+  const addRecon = (description = '', amount = '', stepId = '') => {
     if (formEl.querySelectorAll('.recon-row').length >= 100) { flash(new Error('At most 100 recon items are supported.')); return; }
     const row = document.createElement('div'); row.className = 'recon-row';
-    row.innerHTML = `${field('Work description', 'reconDescription', description, 'required maxlength="200"')}${field('Cost (USD)', 'reconAmount', amount, 'type="number" min="0" max="100000000" step="0.01" required')}<button type="button" aria-label="Remove recon item">Remove</button>`;
+    const stepOptions = `<option value="">No step</option>${[...(v?.reconSteps ?? [])].sort((a, b) => a.sort - b.sort).map(s => `<option value="${s.id}" ${s.id === stepId ? 'selected' : ''}>${e(s.name)}</option>`).join('')}`;
+    row.innerHTML = `${field('Work description', 'reconDescription', description, 'required maxlength="200"')}${field('Cost (USD)', 'reconAmount', amount, 'type="number" min="0" max="100000000" step="0.01" required')}<label>Recon step<select name="reconStep">${stepOptions}</select></label><button type="button" aria-label="Remove recon item">Remove</button>`;
     row.querySelector('button')!.addEventListener('click', () => { row.remove(); total(); }); row.addEventListener('input', total);
     document.querySelector('#recon-items')!.append(row); total();
   };
-  v?.reconCosts.forEach(item => addRecon(item.description, (item.amount / 100).toFixed(2))); total();
+  v?.reconCosts.forEach(item => addRecon(item.description, (item.amount / 100).toFixed(2), item.stepId ?? '')); total();
   document.querySelector('#add-recon')!.addEventListener('click', () => addRecon());
   document.querySelector<HTMLButtonElement>('#decode')!.addEventListener('click', async event => {
     const button = event.currentTarget as HTMLButtonElement; const requestedVin = input('vin').value.trim().toUpperCase();
@@ -232,7 +263,7 @@ async function form(id: string | undefined, sequence: number): Promise<void> {
     try {
       const data: VehicleInput = {mileage: input('mileage').value === '' ? null : Number(input('mileage').value), stockNumber: input('stockNumber').value, vin: input('vin').value, year: Number(input('year').value), make: input('make').value, model: input('model').value, trim: input('trim').value,
         status: input('status').value as VehicleInput['status'], dateStocked: input('dateStocked').value, listPrice: cents(input('listPrice').value), cost: cents(input('cost').value), location: input('location').value, notes: input('notes').value,
-        reconCosts: [...formEl.querySelectorAll('.recon-row')].map(row => ({description: row.querySelector<HTMLInputElement>('[name=reconDescription]')!.value, amount: cents(row.querySelector<HTMLInputElement>('[name=reconAmount]')!.value)}))};
+        reconCosts: [...formEl.querySelectorAll('.recon-row')].map(row => ({description: row.querySelector<HTMLInputElement>('[name=reconDescription]')!.value, amount: cents(row.querySelector<HTMLInputElement>('[name=reconAmount]')!.value), ...(row.querySelector<HTMLSelectElement>('[name=reconStep]')!.value ? {stepId: row.querySelector<HTMLSelectElement>('[name=reconStep]')!.value} : {})}))};
       const saved = await api<VehicleView>(v ? `/vehicles/${v.id}` : '/vehicles', v ? 'PUT' : 'POST', {...data, ...(v ? {version: v.version} : {photos: photos.urlsForCreate()})});
       draftSaved();
       if (!v && !await photos.finishCreate(saved)) {

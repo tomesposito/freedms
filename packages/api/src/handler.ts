@@ -3,6 +3,7 @@ import { createDealerSiteHandler, websiteSettings, type RateLimitBuckets as Deal
 import { createPublicInventoryHandler, type RateLimitBuckets as PublicRateLimitBuckets } from './public-inventory.js';
 export interface SharedRateLimitBuckets { dealerSite?: DealerRateLimitBuckets; publicInventory?: PublicRateLimitBuckets }
 import { searchRecords } from './repository.js';
+import { enterRecon, reconTemplate, reconTemplateSteps, reconVehicle } from './recon.js';
 import { assistantSkillsEndpoint } from './assistant-skills.js';
 import { billingAction, billingReturnUrl, stripeWebhook } from './assistant-stripe.js';
 import { UnconfiguredStripeBilling, type StripeBilling } from './stripe.js';
@@ -144,6 +145,7 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
       const photoRoute = /^\/vehicles\/([^/]+)\/photos$/.exec(path);
       const execute = async (): Promise<ApiResponse> => {
         if (path === '/settings/website') return websiteSettings(request, principal, repo, now());
+        if (path === '/settings/recon-template') return reconTemplate(request, principal, repo, now());
         if (!sandboxAllowed && path.startsWith('/assistant/') &&
             !(path === '/assistant/admin' && method === 'GET') &&
             !(path === '/assistant/admin/waitlist' && ['POST', 'DELETE'].includes(method))) throw sandboxDenied();
@@ -299,6 +301,16 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
           return serveVehiclePhoto(repository, staffPhotoRoute[2], documents?.forTenant(principal.tenantId),
             {staff: true, vehicleId: requireId(staffPhotoRoute[1])});
         }
+        // Recon pipeline (#230): start stamps reconStartedAt and copies the
+        // tenant template; step moves are versioned, audited writes.
+        const reconStartRoute = /^\/vehicles\/([^/]+)\/recon\/start$/.exec(path);
+        const reconStepRoute = /^\/vehicles\/([^/]+)\/recon\/steps\/([^/]+)$/.exec(path);
+        if (reconStartRoute || reconStepRoute) {
+          if (method !== 'POST') throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
+          requireWrite(principal, method);
+          const updated = await reconVehicle(request, principal, repo, date, requireId((reconStartRoute ?? reconStepRoute)![1]), reconStepRoute ? requireId(reconStepRoute[2]) : undefined);
+          return response(200, {data: view(updated, date, photoBase)});
+        }
         if (path !== '/vehicles' && !/^\/vehicles\/[^/]+$/.test(path)) throw new ApiError(404, 'NOT_FOUND', 'Endpoint not found.');
         const id = path === '/vehicles' ? undefined : requireId(path.split('/')[2]);
         if (method === 'GET') {
@@ -317,6 +329,7 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
           const {photos, ...fields} = body;
           const input = vehicleInput(fields, date);
           const vehicle: Vehicle = {...input, id: randomUUID(), tenantId: principal.tenantId, version: 1, createdAt: date.toISOString(), updatedAt: date.toISOString()};
+          if (input.status === 'in recon') Object.assign(vehicle, enterRecon(vehicle, await reconTemplateSteps(repository), date.toISOString().slice(0, 10)));
           if (photos !== undefined) { vehicle.photos = selectVehiclePhotos(photos); vehicle.photoUrls = projectedPhotoUrls(vehicle, photoBase); }
           await repository.create(vehicle, event('vehicle.created', vehicle.id, 1));
           return response(201, {data: view(vehicle, date, photoBase)});
@@ -335,7 +348,7 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
         if (prepared) {
           onlyKeys(body, ['version', 'photoPrep']);
           const {id: _id, tenantId: _tenant, version: _existingVersion, createdAt: _created, updatedAt: _updated,
-            photos: _photos, photoUrls: _urls, ...current} = existing;
+            photos: _photos, photoUrls: _urls, reconSteps: _steps, reconStartedAt: _started, readyAt: _ready, ...current} = existing;
           Object.assign(fields, current, prepared.fields);
         }
         const vehicle: Vehicle = {...vehicleInput(fields, date), ...(fields.photoUrls === undefined && existing.photoUrls ? {photoUrls: existing.photoUrls} : {}), ...(fields.listingDescription === undefined && existing.listingDescription !== undefined ? {listingDescription: existing.listingDescription} : {}), id: existing.id, tenantId: principal.tenantId, version: expected + 1, createdAt: existing.createdAt, updatedAt: date.toISOString()};
@@ -353,6 +366,14 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
             });
           }
         }
+        // Recon fields are server-managed (#230): a normal edit preserves
+        // them; only status transitions stamp them. Entering recon seeds the
+        // pipeline from the template; leaving to available stamps readyAt.
+        if (existing.reconSteps) vehicle.reconSteps = existing.reconSteps;
+        if (existing.reconStartedAt !== undefined) vehicle.reconStartedAt = existing.reconStartedAt;
+        if (existing.readyAt !== undefined) vehicle.readyAt = existing.readyAt;
+        if (existing.status !== 'in recon' && vehicle.status === 'in recon' && !vehicle.reconSteps?.length) Object.assign(vehicle, enterRecon(vehicle, await reconTemplateSteps(repository), date.toISOString().slice(0, 10)));
+        if (existing.status === 'in recon' && vehicle.status === 'available' && vehicle.reconStartedAt && !vehicle.readyAt) vehicle.readyAt = date.toISOString().slice(0, 10);
         if (vehicle.photos) vehicle.photoUrls = projectedPhotoUrls(vehicle, photoBase);
         const store = prepared?.uploads.length ? requireVehiclePhotoStore(documents, principal.tenantId) : undefined;
         try {
