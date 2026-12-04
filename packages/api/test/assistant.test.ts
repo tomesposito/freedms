@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AuthClaims } from '@freedms/shared';
-import { BedrockAssistantProvider, UnconfiguredAssistantProvider, assistantProviderFromEnv, type AssistantMessage, type AssistantProvider } from '../src/assistant-provider.js';
+import { BedrockAssistantProvider, UnconfiguredAssistantProvider, assistantModelsFromEnv, assistantProviderFromEnv, type AssistantMessage, type AssistantProvider } from '../src/assistant-provider.js';
 import { ASSISTANT_TURN_BUDGET_MS, ASSISTANT_SETTLEMENT_RESERVE_MS, assistantToolSpecs, runAssistant } from '../src/assistant.js';
 import { createHandler } from '../src/handler.js';
 import { MemoryRepositories } from '../src/memory.js';
@@ -97,6 +97,23 @@ async function setup(provider: AssistantProvider = new UnconfiguredAssistantProv
   const chat = (body: unknown = {messages: [{role: 'user', text: 'Look up vehicles'}]}, auth: AuthClaims | undefined = claims) => handle({method: 'POST', path: '/assistant/chat', claims: auth, body: JSON.stringify(body)});
   return {repositories, handle, chat};
 }
+test('per-task model split defaults both paths to the configured model and routes photo prep to its own setting', async () => {
+  const seen: string[] = [];
+  const transport = {send: async (command: {input: {modelId?: string}}) => { seen.push(command.input.modelId ?? ''); return {$metadata: {}, stopReason: 'end_turn', usage: {inputTokens: 1, outputTokens: 1, totalTokens: 2}, metrics: {latencyMs: 1}, output: {message: reply()}}; }};
+  assert.deepEqual(assistantModelsFromEnv({FREEDMS_ASSISTANT_MODEL: 'base-model', FREEDMS_ASSISTANT_PHOTO_PREP_MODEL: 'vision-model'}), {chat: 'base-model', photoPrep: 'vision-model'});
+  assert.deepEqual(assistantModelsFromEnv({FREEDMS_ASSISTANT_MODEL: 'base-model', FREEDMS_ASSISTANT_CHAT_MODEL: 'chat-model'}), {chat: 'chat-model', photoPrep: 'base-model'}, 'photo prep defaults to the configured model when its own setting is absent');
+  assert.deepEqual(assistantModelsFromEnv({FREEDMS_ASSISTANT_MODEL: 'base-model'}), {chat: 'base-model', photoPrep: 'base-model'}, 'defaults unchanged when the new settings are absent');
+  assert.ok(assistantProviderFromEnv({FREEDMS_ASSISTANT_PHOTO_PREP_MODEL: 'vision-model'}) instanceof BedrockAssistantProvider);
+  const split = new BedrockAssistantProvider({chat: 'base-model', photoPrep: 'vision-model'}, transport as never);
+  assert.equal(split.chatModel, 'base-model');
+  assert.equal(split.photoPrepModel, 'vision-model');
+  await split.converse(user, assistantToolSpecs);
+  await split.converse(user, [], {task: 'photo-prep'});
+  assert.deepEqual(seen, ['base-model', 'vision-model']);
+  const plain = new BedrockAssistantProvider('one-model', transport as never);
+  assert.equal(plain.modelForTask('photo-prep'), 'one-model');
+  assert.equal(plain.modelForTask(undefined), 'one-model');
+});
 test('assistant provider selection is fail-closed and never selects the local stub', async () => {
   assert.ok(assistantProviderFromEnv({}) instanceof UnconfiguredAssistantProvider);
   assert.ok(assistantProviderFromEnv({FREEDMS_ASSISTANT_MODEL: 'model'}) instanceof BedrockAssistantProvider);
