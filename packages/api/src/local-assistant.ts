@@ -104,7 +104,20 @@ export class LocalAssistantProvider implements AssistantProvider {
             return {role: 'assistant', content: [{text: `Local test double: Equity review. ${lines.join('\n')}`}]};
           }
           const allText = messages.flatMap(m => m.content ?? []).map(b => b.text ?? '').join(' ');
-          const entry = entries.find(e => allText.includes(e.customer.name)) ?? entries.find(e => e.consent.status !== 'revoked');
+          // Declined-work prompts name the recommendation: draft a service
+          // message from that row, never a trade pitch from the worklist.
+          if (allText.includes('service work recommended')) {
+            const declined = (envelope.declinedWork ?? []) as {customer: {name: string}; vehicleDescription: string; description: string; estimatedPriceCents: number; consent: {status: string}}[];
+            const row = declined.find(r => allText.includes(r.customer.name) && allText.includes(r.description)) ?? declined.find(r => allText.includes(r.description));
+            if (!row) return {role: 'assistant', content: [{text: 'Local test double: no declined-work row to draft from.'}]};
+            if (row.consent.status === 'revoked') return {role: 'assistant', content: [{text: `Local test double: ${row.customer.name}'s consent is revoked — do not contact, so no draft.`}]};
+            const first = row.customer.name.trim().split(/\s+/)[0];
+            const money = (cents: number) => `$${(cents / 100).toFixed(2)}`;
+            return {role: 'assistant', content: [{text: `Local test double: Draft for ${row.customer.name}: Hi ${first}, this is your dealership. When your ${row.vehicleDescription} was in, we recommended: ${row.description} (estimated ${money(row.estimatedPriceCents)}). It is still on file if you would like to get it done. (Draft only — nothing is sent.)`}]};
+          }
+          // Match the row the prompt names: customer name AND their car, so a
+          // namesake or a repeat buyer's other deal cannot be picked instead.
+          const entry = entries.find(e => allText.includes(e.customer.name) && (!e.vehicle || allText.includes(`${e.vehicle.year} ${e.vehicle.make} ${e.vehicle.model}`))) ?? entries.find(e => allText.includes(e.customer.name));
           if (!entry) return {role: 'assistant', content: [{text: 'Local test double: no equity opportunity row to draft from.'}]};
           if (entry.consent.status === 'revoked') return {role: 'assistant', content: [{text: `Local test double: ${entry.customer.name}'s consent is revoked — do not contact, so no draft.`}]};
           const first = entry.customer.name.trim().split(/\s+/)[0];

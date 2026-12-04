@@ -272,10 +272,13 @@ export async function assistantIsReady(): Promise<boolean> {
   await refreshPool();
   return state === 'ready';
 }
-export async function askAssistant(text: string): Promise<void> {
-  const current = generation, hash = location.hash;
+export async function askAssistant(text: string): Promise<boolean> {
+  const current = generation, hash = location.hash, before = turns.length;
   await openTray();
   if (current === generation && hash === location.hash && open) { draft = text; await send(text); paint(true); }
+  // True only when the turn actually completed with a reply — a busy tray,
+  // a paywall, or an unconfigured model all leave the caller to fall back.
+  return turns.length > before && !!turns.at(-1)?.result;
 }
 export async function commandSkills(): Promise<AssistantSkill[]> {
   await refreshPool();

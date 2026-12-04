@@ -143,10 +143,13 @@ async function equityMining(ui: UI) {
     button.disabled = true; const card = button.closest('section')!; const status = card.querySelector<HTMLElement>('[data-followup-status]')!;
     const output = card.querySelector<HTMLElement>('[data-draft-output]')!;
     try {
-      if (await assistantIsReady()) {
-        await askAssistant(prompt);
-        if (ui.current()) status.textContent = 'The assistant is drafting from this row\'s facts. Nothing is sent — you send the draft yourself, then log it on the lead.';
-      } else if (ui.current()) {
+      // The template is the fallback both when the assistant is not ready
+      // and when a ready-looking assistant turn does not complete.
+      let drafted = false;
+      if (await assistantIsReady()) drafted = await askAssistant(prompt);
+      if (!ui.current()) return;
+      if (drafted) status.textContent = 'The assistant drafted from this row\'s facts. Nothing is sent — you send the draft yourself, then log it on the lead.';
+      else {
         output.innerHTML = `<div class="draft-box"><h3>Draft outreach</h3><p>${e(template)}</p><p class="muted">Draft built from this row's facts — nothing is sent. Send it yourself through your own phone, text, or email, then log it on the lead.</p></div>`;
         status.textContent = '';
       }

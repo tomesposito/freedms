@@ -17,8 +17,13 @@ export function equityOutreachDraft(r: EquityMiningEntry): string {
   else if (r.servicedRecently && r.service.recentVisitAt) hook = `Thanks for coming in for service on ${date(r.service.recentVisitAt)} — we appreciate it.`;
   else if (r.goneQuiet) hook = `It has been a while since we have seen you here — you bought it on ${date(r.saleDate)}, ${r.monthsOwned} months ago.`;
   else hook = `You have had it ${r.monthsOwned} months now, since ${date(r.saleDate)}.`;
+  // The estimate always travels with its basis (D-E5), and a lease figure is
+  // named for what it is — remaining payments plus the purchase option, not
+  // a balance the customer owes.
   const payoff = r.dealType !== 'cash' && r.estimatedPayoffCents !== null
-    ? ` Our records estimate about ${currency(r.estimatedPayoffCents)} left on the contract — that is an estimate from the contract written here, not a lender quote.`
+    ? r.dealType === 'lease'
+      ? ` Our records estimate about ${currency(r.estimatedPayoffCents)} in remaining lease payments plus the purchase option. ${r.payoffBasis}`
+      : ` Our records estimate about ${currency(r.estimatedPayoffCents)} left on the contract. ${r.payoffBasis}`
     : '';
   return `Hi ${firstName(r.customer.name)}, this is your dealership — you bought your ${car} here. ${hook}${payoff} If you are thinking about what comes next, we would be glad to talk it over. Reply here or call the store.`;
 }

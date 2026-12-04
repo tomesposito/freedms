@@ -322,7 +322,7 @@ export async function assistantSkillsEndpoint(request: ApiRequest, principal: Pr
       const declinedWork = envelope?.declinedWork ?? [], declinedTotal = envelope?.declinedTotal ?? declinedWork.length;
       const consentLine = (status: string) => status === 'revoked' ? ' Consent revoked — do not contact.' : status === 'unknown' ? ' No consent on file — confirm before contacting.' : '';
       const lines: string[] = [];
-      lines.push(`Opportunities now: ${counts.opportunities} past customer(s) with at least one reason to talk. Term ending soon (6 or fewer payments left): ${counts.termEndingSoon}. Serviced here in the last 90 days and flagged: ${counts.servicedRecently}. Gone quiet (no service visit here in 18+ months): ${counts.goneQuiet}.`);
+      lines.push(`Opportunities now: ${counts.opportunities} past customer(s) with at least one reason to talk. Term ending soon (6 or fewer payments left): ${counts.termEndingSoon}. Term ended: ${counts.termEnded}. In the trade window (owned 35 whole months or more): ${counts.tradeWindow}. Serviced here in the last 90 days and flagged: ${counts.servicedRecently}. Gone quiet (no service visit here in 18+ months): ${counts.goneQuiet}.`);
       const rows: string[] = [];
       for (const entry of entries) {
         const car = entry.vehicle ? `${entry.vehicle.year} ${entry.vehicle.make} ${entry.vehicle.model}` : 'Vehicle unavailable';

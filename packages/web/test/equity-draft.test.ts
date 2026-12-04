@@ -28,6 +28,13 @@ test('worklist template uses only row facts and labels the payoff estimate (#236
   assert.doesNotMatch(draft, /your car is worth|value of your|equity of/i);
 });
 
+test('lease rows name the estimate as payments plus purchase option, with its basis', () => {
+  const draft = equityOutreachDraft(entry({dealType: 'lease', payoffBasis: 'Lease estimate: remaining scheduled payments plus purchase option; excludes buyout taxes/fees, not a lessor quote.'}));
+  assert.match(draft, /remaining lease payments plus the purchase option/);
+  assert.match(draft, /not a lessor quote/);
+  assert.doesNotMatch(draft, /left on the contract/);
+});
+
 test('cash rows name no payoff; quiet rows use the bought date', () => {
   const cash = equityOutreachDraft(entry({dealType: 'cash', estimatedPayoffCents: null, termMonths: null, remainingPayments: null, termEndingSoon: false, goneQuiet: true}));
   assert.doesNotMatch(cash, /\$/);
