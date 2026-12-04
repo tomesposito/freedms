@@ -4,11 +4,12 @@ import { escapeHtml as e } from './format';
 import { renderMarkdown } from './markdown';
 import { hydrateStaffPhotos } from './vehicle-photos';
 
-export interface AssistantContext {surface: 'vehicle' | 'contact' | 'lead' | 'deal' | 'vehicles' | 'leads' | 'contacts' | 'analytics' | 'recon'; id?: string}
+export interface AssistantContext {surface: 'vehicle' | 'contact' | 'lead' | 'deal' | 'vehicles' | 'leads' | 'contacts' | 'analytics' | 'recon' | 'equity'; id?: string}
 export function assistantContextFromHash(hash: string): AssistantContext | null {
   const path = hash.split('?')[0].replace(/\/$/, '');
   if (path === '#/analytics') return {surface: 'analytics'};
   if (path === '#/recon') return {surface: 'recon'};
+  if (path === '#/equity') return {surface: 'equity'};
   if (['#', '#/vehicles'].includes(path)) return {surface: 'vehicles'};
   if (path === '#/leads') {
     const id = new URLSearchParams(hash.split('?')[1]).get('customerId');
@@ -266,6 +267,10 @@ async function openTray(skillId?: string): Promise<void> {
   if (current !== generation || hash !== location.hash) return;
   await loadSkills();
   if (skillId && open && current === generation && hash === location.hash) await runSkill(skillId);
+}
+export async function assistantIsReady(): Promise<boolean> {
+  await refreshPool();
+  return state === 'ready';
 }
 export async function askAssistant(text: string): Promise<void> {
   const current = generation, hash = location.hash;

@@ -5,6 +5,7 @@ import { facebookRow } from '../src/facebook-feed.js';
 import { buildPublicInventory } from '../src/public-inventory.js';
 import { MemoryDocumentStore } from '../src/document-store.js';
 import type { AuthClaims, Customer, OutboxEvent } from '@freedms/shared';
+import { defaultSettings, type Deal } from '@freedms/shared';
 import { createHandler } from '../src/handler.js';
 import { AssistantBilling } from '../src/assistant-billing.js';
 import { MemoryRepositories } from '../src/memory.js';
@@ -45,7 +46,7 @@ test('skill registry surfaces, validation and tenant-bound detail lookup', async
   const foreign = await s.addVehicle({stockNumber: 'SECRET'}, 'B');
   for (const [surface, id, ids] of [
     ['vehicle', v.id, ['vehicle_summary']], ['contact', c.id, ['contact_summary', 'clean_record']],
-    ['lead', l.id, ['lead_summary', 'clean_record']], ['leads', '', ['cleanup_pass']], ['contacts', '', ['cleanup_pass']], ['vehicles', '', []], ['analytics', '', ['lot_review']], ['recon', '', ['recon_review']],
+    ['lead', l.id, ['lead_summary', 'clean_record']], ['leads', '', ['cleanup_pass']], ['contacts', '', ['cleanup_pass']], ['vehicles', '', []], ['analytics', '', ['lot_review']], ['recon', '', ['recon_review']], ['equity', '', ['equity_review']],
   ] as const) {
     const result = await s.req(`/assistant/skills?surface=${surface}${id ? `&id=${id}` : ''}`);
     assert.equal(result.status, 200); assert.deepEqual(result.data.skills.map((s: {id: string}) => s.id), ids);
@@ -119,6 +120,31 @@ test('recon review costs exactly its 1-credit chip price and restates only the b
   assert.deepEqual((await s.repo.assistantLedger('2026-11-04')).map(r => r.action), ['skill:recon_review:get_recon_board']);
   assert.equal((await s.run('recon_review', 'vehicles')).status, 400);
   assert.equal((await s.req('/assistant/skills?surface=recon&id=extra')).status, 400);
+});
+test('equity review costs exactly its 1-credit chip price and restates only the equity payload (#236)', async () => {
+  const s = await setup(), v = await s.addVehicle(), l = await s.addLead(v.id);
+  // A sold finance deal the equity.test.ts way: sold 2023-01-31 on a 60-month
+  // term at 0% APR, $12,000 financed — at the harness date (2026-11-04) that
+  // is 45 months owned with 15 scheduled payments and $3,000.00 left.
+  const deal: Deal = {id: 'equity-deal-1', tenantId: 'A', version: 1, createdAt: date.toISOString(), updatedAt: '2023-01-31T12:00:00.000Z', kind: 'deal',
+    vehicleId: v.id, customerId: l.customerId, leadId: l.id, type: 'finance', trade: null,
+    pencils: [{type: 'finance' as const, id: 'p', name: 'Working', price: 1200000, down: 0, term: 60, aprBps: 0, lease: null, fiSelections: []}], workingPencilId: 'p',
+    status: 'sold', history: [{status: 'sold', actorId: 'user-A', timestamp: '2023-01-31T12:00:00.000Z'}], ...defaultSettings};
+  await s.repo.crmWrite([{record: deal, expectedVersion: 0, event: s.event('A', deal.id, 'deal.created' as OutboxEvent['type'])}]);
+  const page = await s.req('/equity-mining');
+  assert.equal(page.counts.opportunities, 1); assert.equal(page.data[0].estimatedPayoffCents, 300000);
+  const listing = await s.req('/assistant/skills?surface=equity');
+  assert.equal(listing.status, 200); assert.deepEqual(listing.data.skills.map((x: {id: string}) => x.id), ['equity_review']);
+  assert.equal(listing.data.skills[0].costCredits, 1);
+  const result = await s.run('equity_review', 'equity');
+  assert.equal(result.status, 200); assert.equal(result.data.creditsUsed, 1);
+  assert.deepEqual(result.data.transcript, [{tool: 'get_equity_opportunities', ok: true}]);
+  // Figures match the page payload exactly: same count, same customer, same
+  // labeled payoff estimate with its basis, same consent flag.
+  for (const text of ['Opportunities now: 1', 'JANE DOE', '2003 Honda Accord', 'Estimated remaining payoff: $3,000.00', page.data[0].payoffBasis, 'No consent on file — confirm before contacting.', 'Nothing is sent by freeDMS']) assert.ok(result.data.reply.includes(text), text);
+  assert.deepEqual((await s.repo.assistantLedger('2026-11-04')).map(r => r.action), ['skill:equity_review:get_equity_opportunities']);
+  assert.equal((await s.run('equity_review', 'vehicles')).status, 400);
+  assert.equal((await s.req('/assistant/skills?surface=equity&id=extra')).status, 400);
 });
 test('clean record reads only; applying changes exactly accepted fields once with agent audit', async () => {
   const s = await setup(), c = await s.addCustomer(), v = await s.addVehicle();

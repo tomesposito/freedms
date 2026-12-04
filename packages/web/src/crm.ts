@@ -1,4 +1,5 @@
-import { openAssistantSkill } from './assistant';
+import { openAssistantSkill, askAssistant, assistantIsReady } from './assistant';
+import { equityOutreachDraft, declinedWorkOutreachDraft } from './equity-draft';
 import { fetchAllVehicles } from './vehicles.js';
 import { serviceHistoryHtml } from './service';
 import type { RepairOrderView } from '@freedms/shared';
@@ -103,12 +104,12 @@ function equityCard(r: EquityMiningEntry): string {
   const payoff = r.dealType === 'cash'
     ? `<dt>Estimated remaining payoff</dt><dd>Not applicable — cash sale<p class="muted">${e(r.payoffBasis)}</p></dd>`
     : `<dt>Estimated ${r.dealType === 'lease' ? 'lease payments plus purchase option' : 'remaining payoff'}</dt><dd>${r.estimatedPayoffCents === null ? 'Not available' : currency(r.estimatedPayoffCents)}<p class="muted">${e(r.payoffBasis)}</p></dd>`;
-  return `<section class="card"><h2>${r.leadId ? `<a href="#/leads/${r.leadId}">${e(r.customer.name)}</a>` : e(r.customer.name)}${r.repeatBuyer ? ' <span class="badge">Repeat buyer</span>' : ''}${revoked ? ' <span class="badge">Consent revoked</span>' : unknown ? ' <span class="badge">No consent on file</span>' : ''}</h2><p>${r.vehicle ? e(`${r.vehicle.year} ${r.vehicle.make} ${r.vehicle.model} · ${r.vehicle.stockNumber}`) : 'Vehicle unavailable'} · <a href="#/deals/${r.dealId}">View ${e(r.dealType)} deal</a></p><dl><dt>Bought here</dt><dd>${e(new Date(r.saleDate).toLocaleDateString())} · ${r.monthsOwned} whole months owned</dd><dt>Contract</dt><dd>${r.termMonths === null ? 'Cash sale' : `${r.termMonths}-month term · ${r.remainingPayments} scheduled payments remain`}</dd>${payoff}${r.service.lastVisitAt ? `<dt>Service here</dt><dd>Last visit ${e(new Date(r.service.lastVisitAt).toLocaleDateString())} · ${r.service.visitsSinceSale} ${r.service.visitsSinceSale === 1 ? 'visit' : 'visits'} since the sale</dd>` : ''}</dl><h3>Why flagged</h3><ul>${r.reasons.map(reason => `<li>${e(reason)}</li>`).join('')}</ul>${revoked ? '<p class="warning" role="status">Consent revoked — do not contact</p>' : `${unknown ? '<p class="muted">No consent on file — confirm before contacting.</p>' : ''}<div class="form-actions"><a class="button" href="${recordHref}">View record</a>${r.leadId ? `<button type="button" data-followup="${r.leadId}">Add follow-up</button>` : ''}</div><p class="muted" data-followup-status role="status"></p>`}</section>`;
+  return `<section class="card"><h2>${r.leadId ? `<a href="#/leads/${r.leadId}">${e(r.customer.name)}</a>` : e(r.customer.name)}${r.repeatBuyer ? ' <span class="badge">Repeat buyer</span>' : ''}${revoked ? ' <span class="badge">Consent revoked</span>' : unknown ? ' <span class="badge">No consent on file</span>' : ''}</h2><p>${r.vehicle ? e(`${r.vehicle.year} ${r.vehicle.make} ${r.vehicle.model} · ${r.vehicle.stockNumber}`) : 'Vehicle unavailable'} · <a href="#/deals/${r.dealId}">View ${e(r.dealType)} deal</a></p><dl><dt>Bought here</dt><dd>${e(new Date(r.saleDate).toLocaleDateString())} · ${r.monthsOwned} whole months owned</dd><dt>Contract</dt><dd>${r.termMonths === null ? 'Cash sale' : `${r.termMonths}-month term · ${r.remainingPayments} scheduled payments remain`}</dd>${payoff}${r.service.lastVisitAt ? `<dt>Service here</dt><dd>Last visit ${e(new Date(r.service.lastVisitAt).toLocaleDateString())} · ${r.service.visitsSinceSale} ${r.service.visitsSinceSale === 1 ? 'visit' : 'visits'} since the sale</dd>` : ''}</dl><h3>Why flagged</h3><ul>${r.reasons.map(reason => `<li>${e(reason)}</li>`).join('')}</ul>${revoked ? '<p class="warning" role="status">Consent revoked — do not contact</p>' : `${unknown ? '<p class="muted">No consent on file — confirm before contacting.</p>' : ''}<div class="form-actions"><a class="button" href="${recordHref}">View record</a><button type="button" data-draft-equity="${r.dealId}">Draft outreach</button>${r.leadId ? `<button type="button" data-followup="${r.leadId}">Add follow-up</button>` : ''}</div><p class="muted" data-followup-status role="status"></p><div data-draft-output></div>`}</section>`;
 }
 function declinedWorkCard(r: DeclinedWorkEntry): string {
   const revoked = r.consent.status === 'revoked', unknown = r.consent.status === 'unknown';
   const recordHref = r.leadId ? `#/leads/${r.leadId}` : `#/leads?customerId=${r.customerId}`;
-  return `<section class="card"><h2>${r.leadId ? `<a href="#/leads/${r.leadId}">${e(r.customer.name)}</a>` : e(r.customer.name)}${revoked ? ' <span class="badge">Consent revoked</span>' : unknown ? ' <span class="badge">No consent on file</span>' : ''}</h2><p>${e(r.vehicleDescription)} · <a href="#/service/repair-orders/${r.repairOrderId}">View repair order</a></p><dl><dt>Recommendation</dt><dd>${e(r.description)}</dd><dt>Status</dt><dd>${e(r.status)} · estimated ${currency(r.estimatedPriceCents)}</dd><dt>Repair order</dt><dd>${e(new Date(r.repairOrderDate).toLocaleDateString())} · ${r.daysSince} days ago</dd></dl>${revoked ? '<p class="warning" role="status">Consent revoked — do not contact</p>' : `${unknown ? '<p class="muted">No consent on file — confirm before contacting.</p>' : ''}<div class="form-actions"><a class="button" href="${recordHref}">View record</a>${r.leadId ? `<button type="button" data-followup="${r.leadId}">Add follow-up</button>` : ''}</div><p class="muted" data-followup-status role="status"></p>`}</section>`;
+  return `<section class="card"><h2>${r.leadId ? `<a href="#/leads/${r.leadId}">${e(r.customer.name)}</a>` : e(r.customer.name)}${revoked ? ' <span class="badge">Consent revoked</span>' : unknown ? ' <span class="badge">No consent on file</span>' : ''}</h2><p>${e(r.vehicleDescription)} · <a href="#/service/repair-orders/${r.repairOrderId}">View repair order</a></p><dl><dt>Recommendation</dt><dd>${e(r.description)}</dd><dt>Status</dt><dd>${e(r.status)} · estimated ${currency(r.estimatedPriceCents)}</dd><dt>Repair order</dt><dd>${e(new Date(r.repairOrderDate).toLocaleDateString())} · ${r.daysSince} days ago</dd></dl>${revoked ? '<p class="warning" role="status">Consent revoked — do not contact</p>' : `${unknown ? '<p class="muted">No consent on file — confirm before contacting.</p>' : ''}<div class="form-actions"><a class="button" href="${recordHref}">View record</a><button type="button" data-draft-declined="${r.recommendationId}">Draft outreach</button>${r.leadId ? `<button type="button" data-followup="${r.leadId}">Add follow-up</button>` : ''}</div><p class="muted" data-followup-status role="status"></p><div data-draft-output></div>`}</section>`;
 }
 async function equityMining(ui: UI) {
   const heading = `<div class="heading"><div><p class="eyebrow">YOUR CUSTOMERS</p><h1>Equity mining</h1><p class="muted">Past customers whose contract, car, or service history says it may be time to talk — from your own records.</p></div><div class="form-actions"><button type="button" id="generate-cycle">Generate ownership-cycle follow-ups</button></div></div>`;
@@ -134,6 +135,34 @@ async function equityMining(ui: UI) {
       if (ui.current()) document.querySelector('#cycle-result')!.textContent = `Created ${result.created} follow-ups on ${result.leadsUpdated} leads; ${result.skippedDeals} deals skipped (no lead or activity limit). Nothing was sent.`;
     } catch (error) { if (ui.current()) ui.flash(error); } finally { button.disabled = false; }
   });
+  // Draft outreach (#236, D-E3): drafts only — the assistant drafts from the
+  // row's facts when it is ready; otherwise the fixed template filled from
+  // the same row shows in the card. Nothing is sent and nothing is logged
+  // by the product either way. Revoked rows render no Draft button at all.
+  const draftFromRow = async (button: HTMLButtonElement, template: string, prompt: string) => {
+    button.disabled = true; const card = button.closest('section')!; const status = card.querySelector<HTMLElement>('[data-followup-status]')!;
+    const output = card.querySelector<HTMLElement>('[data-draft-output]')!;
+    try {
+      if (await assistantIsReady()) {
+        await askAssistant(prompt);
+        if (ui.current()) status.textContent = 'The assistant is drafting from this row\'s facts. Nothing is sent — you send the draft yourself, then log it on the lead.';
+      } else if (ui.current()) {
+        output.innerHTML = `<div class="draft-box"><h3>Draft outreach</h3><p>${e(template)}</p><p class="muted">Draft built from this row's facts — nothing is sent. Send it yourself through your own phone, text, or email, then log it on the lead.</p></div>`;
+        status.textContent = '';
+      }
+    } catch (error) { if (ui.current()) ui.flash(error); } finally { button.disabled = false; }
+  };
+  document.querySelectorAll<HTMLButtonElement>('[data-draft-equity]').forEach(button => button.addEventListener('click', () => {
+    const row = entries.find(r => r.dealId === button.dataset.draftEquity); if (!row || row.consent.status === 'revoked') return;
+    const car = row.vehicle ? `${row.vehicle.year} ${row.vehicle.make} ${row.vehicle.model}` : 'car';
+    void draftFromRow(button, equityOutreachDraft(row),
+      `Draft an outreach message for ${row.customer.name} about the ${car} they bought here. Use get_equity_opportunities for the facts; quote any payoff only as the labeled estimate with its basis, name no value for their car, and do not draft anything if their consent is revoked. The draft is a proposal for me to send myself through my own channels — nothing is sent by freeDMS.`);
+  }));
+  document.querySelectorAll<HTMLButtonElement>('[data-draft-declined]').forEach(button => button.addEventListener('click', () => {
+    const row = declinedWork.find(r => r.recommendationId === button.dataset.draftDeclined); if (!row || row.consent.status === 'revoked') return;
+    void draftFromRow(button, declinedWorkOutreachDraft(row),
+      `Draft an outreach message for ${row.customer.name} about the service work recommended for their ${row.vehicleDescription}: ${row.description} (estimated ${currency(row.estimatedPriceCents)}). Use get_equity_opportunities for the facts and do not draft anything if their consent is revoked. The draft is a proposal for me to send myself through my own channels — nothing is sent by freeDMS.`);
+  }));
   document.querySelectorAll<HTMLButtonElement>('[data-followup]').forEach(button => button.addEventListener('click', async () => {
     button.disabled = true; const card = button.closest('section')!; const status = card.querySelector<HTMLElement>('[data-followup-status]')!;
     try {

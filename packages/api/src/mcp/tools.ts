@@ -181,6 +181,8 @@ export const tools = [
     'Get lot analytics for this workspace: turn rate, median days to sell, gross per day, aging and pricing action proposals, and segment stocking guidance — the same payload the Analytics page renders, computed from this dealer\'s own records only.'),
   tool('get_recon_board', '/recon/board', {}, [], 'GET',
     'Get the recon board for this workspace: cars in recon grouped by current step, tiles, stalled and ready proposals — the same payload the Reconditioning page renders, computed from this dealer\'s own records only.'),
+  tool('get_equity_opportunities', '/equity-mining', {}, [], 'GET',
+    'Get equity-mining opportunities for this workspace: past customers flagged by contract, car, or service signals from this dealer\'s own records, with counts and declined work — the same payload the Equity mining page renders. Each row carries its consent state; a customer whose consent is revoked must not be contacted. Payoff figures are labeled estimates replayed from the contract written here, not lender quotes, and no figure here is a customer\'s car current value.'),
   tool('move_recon_step', '/vehicles/:id/recon/steps/:stepId', {id: string, stepId: string, version: integer, to: {type: 'string', enum: [...reconStepStates]}, ownerId: {type: ['string', 'null']}, blockedNote: string}, ['id', 'stepId', 'version', 'to'], 'POST',
     'Move one recon step on one vehicle, exactly as the board does: versioned, audited, one car and one step per call. A blocked step needs blockedNote.'),
   tool('get_trial_balance', '/accounting/trial-balance', range), tool('get_lead_summary', '/reports/leads'),

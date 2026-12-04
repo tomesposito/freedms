@@ -272,9 +272,16 @@ Truck photos by Kevauto, resized and cropped in the app. [Front photo](https://c
 **Equity mining** — sold customers flagged as trade opportunities with visible reasons.
 A worklist for humans — nothing is contacted automatically. This capture is from a
 local verification workspace: counts on top, one card per flagged customer, consent
-states gating the follow-up action, and the limits panel at the bottom.
+states gating the follow-up action, and the limits panel at the bottom. The assistant
+reads the same list: an Equity review skill (1 credit) restates the counts and top
+rows with their labeled payoff estimates, and Draft outreach on a row drafts a
+message from that row's facts — or shows a fixed template when the assistant is
+off. Drafts are never sent by the product, and a consent-revoked row offers no
+draft at all.
 
 ![Equity mining](docs/screenshots/equity-mining.png)
+
+![Equity review skill in the assistant on the Equity mining page, with its 1-credit chip and receipt](docs/screenshots/equity-assistant.png)
 
 **The pencil** — finance worksheet with live totals, a payment grid, and saved
 finance/cash alternatives that retain their own deal types and terms. Lease

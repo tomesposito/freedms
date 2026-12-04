@@ -2,7 +2,7 @@ import { effectiveVehiclePhotos, PHOTO_PREP_BODY_LIMIT, PHOTO_PREP_SKILL } from 
 import type { AssistantProvider, PhotoPrepImageEditor } from './assistant-provider.js';
 import { assistantUnavailable } from './assistant-provider.js';
 import { runPhotoPrep } from './assistant-photo-prep.js';
-import type { AuthClaims, Principal, Customer, LeadView, Vehicle, DealView, FeedConfig, FeedOptions, CustomerTimelineEntry, LotAnalytics, AgingAction, PricingAction, MakeMetrics, ReconBoard, ReconProposal } from '@freedms/shared';
+import type { AuthClaims, Principal, Customer, LeadView, Vehicle, DealView, FeedConfig, FeedOptions, CustomerTimelineEntry, LotAnalytics, AgingAction, PricingAction, MakeMetrics, ReconBoard, ReconProposal, EquityMiningEntry, DeclinedWorkEntry } from '@freedms/shared';
 import { AssistantBilling, PHOTO_PRICE, priceForTool, type AssistantMeter } from './assistant-billing.js';
 import { ASSISTANT_SETTLEMENT_RESERVE_MS, ASSISTANT_TURN_BUDGET_MS, expired, timeLimit, withinAssistantBudget, type AssistantEntitlement } from './assistant.js';
 import { ApiError, requireId } from './errors.js';
@@ -11,7 +11,7 @@ import { parseBody, response, type ApiRequest, type ApiResponse } from './handle
 import { tools } from './mcp/tools.js';
 import { executeTool, type ToolResult } from './mcp/execute.js';
 
-const surfaces = ['vehicle', 'contact', 'lead', 'deal', 'vehicles', 'leads', 'contacts', 'analytics', 'recon'] as const;
+const surfaces = ['vehicle', 'contact', 'lead', 'deal', 'vehicles', 'leads', 'contacts', 'analytics', 'recon', 'equity'] as const;
 export type AssistantContext = {surface: typeof surfaces[number]; id?: string};
 type Execute = (request: ApiRequest) => Promise<ApiResponse>;
 type CustomerView = Customer & {timeline: CustomerTimelineEntry[]; communications: CustomerTimelineEntry[]};
@@ -50,6 +50,7 @@ export const assistantSkills: SkillDefinition[] = [
   {id: 'cleanup_pass', name: 'Cleanup pass', kind: 'cleanup', surfaces: ['leads', 'contacts'], reads: ['list_customers', 'list_leads'], writes: ['update_customer']},
   {id: 'lot_review', name: 'Lot review', kind: 'summary', surfaces: ['analytics'], reads: ['get_lot_analytics'], writes: []},
   {id: 'recon_review', name: 'Recon review', kind: 'summary', surfaces: ['recon'], reads: ['get_recon_board'], writes: []},
+  {id: 'equity_review', name: 'Equity review', kind: 'summary', surfaces: ['equity'], reads: ['get_equity_opportunities'], writes: []},
 ];
 // Conditional steps use the same plan for the displayed price and execution.
 function readPlan(skill: SkillDefinition, context: AssistantContext, record: ContextRecord | null) {
@@ -157,6 +158,10 @@ export async function assistantSkillsEndpoint(request: ApiRequest, principal: Pr
   const controller = new AbortController();
   let meter: AssistantMeter | undefined, settledCredits = 0;
   const transcript: {tool: string; ok: boolean}[] = [], applied: string[] = [];
+  // Full tool envelopes: some payloads (equity mining) carry counts and
+  // side lists beside `data`, and the skill reply must use the same numbers
+  // the page renders, not recompute them from the rows alone.
+  const envelopes = new Map<string, unknown>();
   let reply = '', proposals: Proposal[] | undefined, creditsUsed = 0;
   const call = async <T>(name: string, args: object = {}, onExecuted?: () => void): Promise<T> => {
     if (!(skill.reads.includes(name) || (apply && skill.writes.includes(name)))) throw new Error('Tool outside skill definition');
@@ -199,6 +204,7 @@ export async function assistantSkillsEndpoint(request: ApiRequest, principal: Pr
       // cannot be confirmed in the remaining budget.
     }
     transcript.push({tool: name, ok: !result.isError});
+    envelopes.set(name, result.structuredContent);
     if (result.isError) throw new SkillStop(`Could not complete ${name.replace(/_/g, ' ')}. No further actions ran.`);
     onExecuted?.();
     if (meter) {
@@ -300,6 +306,51 @@ export async function assistantSkillsEndpoint(request: ApiRequest, principal: Pr
         if (ready.total > ready.rows.length) lines.push(`Plus ${ready.total - ready.rows.length} more ready car(s) beyond the ${ready.rows.length} shown.`);
       }
       if (failed.length) lines.push(`Some sections could not be loaded: ${failed.join(', ')}. The numbers above are only from the sections that loaded.`);
+      reply = lines.join('\n');
+    } else if (skill.id === 'equity_review') {
+      // Facts only from the get_equity_opportunities payload (#129 grounding):
+      // the same entries, counts and declined work the Equity mining page
+      // renders. Payoff figures travel with their basis line (D-E5) and are
+      // never combined into a figure called equity; consent state gates any
+      // outreach suggestion (D-E6). Nothing here sends a message (D-E3).
+      // The page formats money with Intl (commas); match it exactly here —
+      // the module-level money() helper does not group thousands.
+      const moneyPage = (cents: number) => new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD'}).format(cents / 100);
+      const entries = await call<EquityMiningEntry[]>('get_equity_opportunities');
+      const envelope = envelopes.get('get_equity_opportunities') as {counts?: {opportunities: number; termEndingSoon: number; termEnded: number; tradeWindow: number; servicedRecently: number; goneQuiet: number}; summary?: {soldDeals: number; oldestSaleMonths: number | null}; declinedWork?: DeclinedWorkEntry[]; declinedTotal?: number} | undefined;
+      const counts = envelope?.counts ?? {opportunities: entries.length, termEndingSoon: 0, termEnded: 0, tradeWindow: 0, servicedRecently: 0, goneQuiet: 0};
+      const declinedWork = envelope?.declinedWork ?? [], declinedTotal = envelope?.declinedTotal ?? declinedWork.length;
+      const consentLine = (status: string) => status === 'revoked' ? ' Consent revoked — do not contact.' : status === 'unknown' ? ' No consent on file — confirm before contacting.' : '';
+      const lines: string[] = [];
+      lines.push(`Opportunities now: ${counts.opportunities} past customer(s) with at least one reason to talk. Term ending soon (6 or fewer payments left): ${counts.termEndingSoon}. Serviced here in the last 90 days and flagged: ${counts.servicedRecently}. Gone quiet (no service visit here in 18+ months): ${counts.goneQuiet}.`);
+      const rows: string[] = [];
+      for (const entry of entries) {
+        const car = entry.vehicle ? `${entry.vehicle.year} ${entry.vehicle.make} ${entry.vehicle.model}` : 'Vehicle unavailable';
+        const payoff = entry.dealType === 'cash' ? 'Cash sale — no payoff estimate.' :
+          entry.estimatedPayoffCents === null ? `Estimated payoff not available. ${entry.payoffBasis}` :
+          `Estimated ${entry.dealType === 'lease' ? 'lease payments plus purchase option' : 'remaining payoff'}: ${moneyPage(entry.estimatedPayoffCents)}. ${entry.payoffBasis}`;
+        rows.push(`${entry.customer.name} — ${car}, bought ${entry.saleDate.slice(0, 10)}, ${entry.monthsOwned} whole months owned${entry.repeatBuyer ? ' (repeat buyer)' : ''}. Why flagged: ${entry.reasons.join(' ')} ${payoff}${consentLine(entry.consent.status)}`);
+      }
+      // Bound the row list like the lot review: the reply rides back into
+      // chat history, which rejects a turn over 16,000 characters.
+      if (rows.length) {
+        let used = lines.join('\n').length;
+        const shown: string[] = [];
+        for (const row of rows) {
+          if (shown.length && used + row.length + 3 > 12000) break;
+          shown.push(row); used += row.length + 3;
+        }
+        lines.push(`Top rows:\n${shown.map(r => `- ${r}`).join('\n')}${rows.length - shown.length ? `\nPlus ${rows.length - shown.length} more row(s) — the Equity mining page shows the full list.` : ''}`);
+      } else {
+        const sold = envelope?.summary?.soldDeals ?? 0;
+        lines.push(sold === 0 ? 'No opportunities yet — this workspace has no sold deals for the list to build from.' :
+          `No opportunities yet. ${sold} car(s) sold here; nothing has fired — the earliest signals need an older sale, a contract near its end, or a recent service visit on an older or long-owned car.`);
+      }
+      if (declinedTotal) {
+        const shown = declinedWork.slice(0, 5).map(r => `- ${r.customer.name}: ${r.description} on ${r.vehicleDescription}, estimated ${moneyPage(r.estimatedPriceCents)}, ${r.status} ${r.daysSince} days ago (repair order ${r.repairOrderDate.slice(0, 10)}).${consentLine(r.consent.status)}`);
+        lines.push(`Declined work (service opportunities, kept apart from the trade list): ${declinedTotal} row(s) at 90+ days.\n${shown.join('\n')}${declinedTotal > shown.length ? `\nPlus ${declinedTotal - shown.length} more — the Equity mining page shows the full list.` : ''}`);
+      } else lines.push('No declined work at 90+ days right now.');
+      lines.push('Drafts are proposals only: ask me to draft an outreach message for a customer and I will build it from these facts alone — no value for their car, and no balance beyond the labeled estimate above. Nothing is sent by freeDMS; you send it yourself and log it on the lead.');
       reply = lines.join('\n');
     } else if (skill.kind === 'summary') {
       const lead = context.surface === 'lead' ? await call<LeadView>('get_lead', {id: context.id}) : undefined;

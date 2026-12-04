@@ -92,6 +92,26 @@ export class LocalAssistantProvider implements AssistantProvider {
           return {role: 'assistant', content: [{text: `Local test double: Recon review. ${lines.join('\n')}`}]};
         } catch { return {role: 'assistant', content: [{text: 'Local test double: recon board results were truncated.'}]}; }
       }
+      if (result.toolUseId === 'local-equity-review' || result.toolUseId === 'local-equity-draft') {
+        if (result.status === 'error') return {role: 'assistant', content: [{text: 'Local test double: the equity opportunities lookup failed.'}]};
+        try {
+          const envelope = JSON.parse(result.content?.[0]?.text ?? '{}');
+          const entries = (envelope.data ?? []) as {customer: {name: string}; vehicle: {year: number; make: string; model: string} | null; monthsOwned: number; reasons: string[]; consent: {status: string}}[];
+          const counts = envelope.counts as {opportunities: number; termEndingSoon: number; servicedRecently: number; goneQuiet: number} | undefined;
+          if (result.toolUseId === 'local-equity-review') {
+            const lines = [`Opportunities now: ${counts?.opportunities ?? entries.length} past customer(s). Term ending soon: ${counts?.termEndingSoon ?? 0}. Serviced here in the last 90 days and flagged: ${counts?.servicedRecently ?? 0}. Gone quiet: ${counts?.goneQuiet ?? 0}.`];
+            for (const entry of entries.slice(0, 3)) lines.push(`${entry.customer.name} — ${entry.vehicle ? `${entry.vehicle.year} ${entry.vehicle.make} ${entry.vehicle.model}` : 'Vehicle unavailable'}, ${entry.monthsOwned} months owned. ${entry.reasons.join(' ')}${entry.consent.status === 'revoked' ? ' Consent revoked — do not contact.' : ''}`);
+            return {role: 'assistant', content: [{text: `Local test double: Equity review. ${lines.join('\n')}`}]};
+          }
+          const allText = messages.flatMap(m => m.content ?? []).map(b => b.text ?? '').join(' ');
+          const entry = entries.find(e => allText.includes(e.customer.name)) ?? entries.find(e => e.consent.status !== 'revoked');
+          if (!entry) return {role: 'assistant', content: [{text: 'Local test double: no equity opportunity row to draft from.'}]};
+          if (entry.consent.status === 'revoked') return {role: 'assistant', content: [{text: `Local test double: ${entry.customer.name}'s consent is revoked — do not contact, so no draft.`}]};
+          const first = entry.customer.name.trim().split(/\s+/)[0];
+          const car = entry.vehicle ? `${entry.vehicle.year} ${entry.vehicle.make} ${entry.vehicle.model}` : 'car';
+          return {role: 'assistant', content: [{text: `Local test double: Draft for ${entry.customer.name}: Hi ${first}, this is your dealership — you bought your ${car} here. ${entry.reasons[0] ?? ''} If you are thinking about what comes next, we would be glad to talk it over. (Draft only — nothing is sent.)`}]};
+        } catch { return {role: 'assistant', content: [{text: 'Local test double: equity results were truncated.'}]}; }
+      }
       if (result.status === 'error') return {role: 'assistant', content: [{text: 'Local test double: the inventory lookup failed.'}]};
       const raw = result.content?.[0]?.text ?? '{}';
       let summary = 'Inventory lookup completed.';
@@ -113,6 +133,14 @@ export class LocalAssistantProvider implements AssistantProvider {
     }
     if (/\blot review\b/i.test(text) || /\breview (?:my|the|our) lot\b/i.test(text)) {
       return {role: 'assistant', content: [{toolUse: {toolUseId: 'local-lot-review', name: 'get_lot_analytics', input: {}}}]};
+    }
+    // #236: equity review / draft-outreach prompts route to the same priced
+    // read the Equity review skill runs.
+    if (/\bdraft an outreach\b/i.test(text)) {
+      return {role: 'assistant', content: [{toolUse: {toolUseId: 'local-equity-draft', name: 'get_equity_opportunities', input: {}}}]};
+    }
+    if (/\bequity review\b/i.test(text) || /who should I call/i.test(text)) {
+      return {role: 'assistant', content: [{toolUse: {toolUseId: 'local-equity-review', name: 'get_equity_opportunities', input: {}}}]};
     }
     if (/vehicle|\bvin\b|\bstock\b/i.test(text)) {
       const search = text.match(/\b[A-HJ-NPR-Z0-9]{17}\b/i)?.[0] ?? text.match(/\bstock\s+(?:number\s+)?[#:]?\s*([\w-]+)/i)?.[1];

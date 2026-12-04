@@ -102,6 +102,7 @@ import '../packages/api/test/stripe.test.js';
 import '../packages/api/test/assistant-sandbox.test.js';
 import '../packages/api/test/assistant-waitlist.test.js';
 import '../packages/api/test/assistant-skills.test.js';
+import '../packages/web/test/equity-draft.test.js';
 
 import '../packages/api/test/search.test.js';
 import '../packages/web/test/command-bar.test.js';
