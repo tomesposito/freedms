@@ -37,7 +37,10 @@ export interface AssistantModelConfig { chat?: string; photoPrep?: string }
 export function assistantModelsFromEnv(env: NodeJS.ProcessEnv = process.env): AssistantModelConfig {
   const base = env.FREEDMS_ASSISTANT_MODEL?.trim() || undefined;
   const chat = env.FREEDMS_ASSISTANT_CHAT_MODEL?.trim() || base;
-  const photoPrep = env.FREEDMS_ASSISTANT_PHOTO_PREP_MODEL?.trim() || base || chat;
+  // Photo prep falls back only to the shared configured model, never to a
+  // chat-only override: a text-only chat model (e.g. Ergo) must not silently
+  // receive photo work. Unset means photo prep refuses cleanly (unavailable).
+  const photoPrep = env.FREEDMS_ASSISTANT_PHOTO_PREP_MODEL?.trim() || base;
   return {chat, photoPrep};
 }
 export class BedrockAssistantProvider implements AssistantProvider {

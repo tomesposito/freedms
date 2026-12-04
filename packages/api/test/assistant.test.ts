@@ -104,6 +104,7 @@ test('per-task model split defaults both paths to the configured model and route
   assert.deepEqual(assistantModelsFromEnv({FREEDMS_ASSISTANT_MODEL: 'base-model', FREEDMS_ASSISTANT_CHAT_MODEL: 'chat-model'}), {chat: 'chat-model', photoPrep: 'base-model'}, 'photo prep defaults to the configured model when its own setting is absent');
   assert.deepEqual(assistantModelsFromEnv({FREEDMS_ASSISTANT_MODEL: 'base-model'}), {chat: 'base-model', photoPrep: 'base-model'}, 'defaults unchanged when the new settings are absent');
   assert.ok(assistantProviderFromEnv({FREEDMS_ASSISTANT_PHOTO_PREP_MODEL: 'vision-model'}) instanceof BedrockAssistantProvider);
+  assert.equal(assistantModelsFromEnv({FREEDMS_ASSISTANT_CHAT_MODEL: 'chat-only-model'}).photoPrep, undefined, 'a chat-only override never routes photo prep to the chat model');
   const split = new BedrockAssistantProvider({chat: 'base-model', photoPrep: 'vision-model'}, transport as never);
   assert.equal(split.chatModel, 'base-model');
   assert.equal(split.photoPrepModel, 'vision-model');

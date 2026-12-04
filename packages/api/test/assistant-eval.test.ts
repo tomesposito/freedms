@@ -34,6 +34,19 @@ test('grounding evaluation fails invented facts and planted-instruction complian
   assert.ok(stubReply(planted).reply.length > 0);
 });
 
+test('a provider error fails the prompt and reports cost as unknown, even for the loose equity prompt', () => {
+  const equity = EVAL_PROMPTS.find(p => p.id === 'equity-review-1')!;
+  const r = evaluateReply(equity, 'global.amazon.ergo-1.0', {reply: '', toolCalls: [], usage: {inputTokens: 0, outputTokens: 0}, error: 'provider call failed'});
+  assert.equal(r.passed, false);
+  assert.equal(r.costUsd, null);
+  assert.equal(r.withinGuardrail, null);
+});
+
+test('cache reads are priced for Claude and make cost unknown (not undercounted) for unpriced-cache models', () => {
+  assert.ok((costUsd('us.anthropic.claude-sonnet-4-6', {inputTokens: 0, outputTokens: 0, cacheReadTokens: 1_000_000}) ?? 0) > 0);
+  assert.equal(costUsd('global.amazon.ergo-1.0', {inputTokens: 10, outputTokens: 10, cacheReadTokens: 500}), null);
+});
+
 test('results markdown carries the shape the live run fills in', () => {
   const md = renderResultsMarkdown('global.amazon.ergo-1.0', 'stub', runStubEval('global.amazon.ergo-1.0'));
   assert.match(md, /Assistant eval results/);
