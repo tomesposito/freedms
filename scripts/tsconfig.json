@@ -1,1 +1,1 @@
-{"extends":"../tsconfig.json","compilerOptions":{"types":["node"]},"include":["pilot.ts","scale-lib.ts","scale-seed.ts","scale-measure.ts","assistant-eval-lib.ts","assistant-eval.ts"]}
+{"extends": "../tsconfig.json", "compilerOptions": {"types": ["node"]}, "include": ["pilot.ts", "scale-lib.ts", "scale-seed.ts", "scale-measure.ts", "assistant-eval-lib.ts", "assistant-eval.ts", "photo-eval.ts", "photo-eval-lib.ts", "photo-eval-fixtures.ts"]}

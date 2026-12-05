@@ -1,0 +1,7 @@
+{
+  "reserveInputTokens": 1000000,
+  "checked": "2026-12-05",
+  "inputPerMillion": 0.2,
+  "outputPerMillion": 0.6,
+  "source": "https://aws.amazon.com/bedrock/pricing/"
+}

@@ -1,0 +1,14 @@
+{
+  "generator": "Built-in imagegen tool",
+  "date": "2026-12-05",
+  "daylight": {
+    "prompt": "Use case: photorealistic-natural. Asset type: synthetic test fixture for dealership photo analysis and background replacement evaluation. Create a realistic landscape 3:2 photograph of a generic unbranded silver gray sedan in a parking lot, viewed from front-left three-quarter angle at eye level. Whole car comfortably inside frame; both visible wheels have distinct five-spoke silver alloys. Clear daylight, crisp focus. A conspicuous shallow dent and three dark horizontal scratches on the visible front-left fender just above the wheel must remain plainly visible. Reflect surrounding trees in windows and paint. Background contains a plain beige building and trees; asphalt floor. No people, license plate numbers, badges, text, watermarks, VIN or odometer. This is a fictional car for a test dataset. Make it look like an ordinary dealer phone photograph, not advertising.",
+    "normalization": "Generated PNG resized to 1200x800 and converted to JPEG; jpeg-js quality 10 to fit the production 96 KiB limit."
+  },
+  "dusk": {
+    "prompt": "Use case: lighting-weather. Asset type: synthetic photo-evaluation fixture. Edit the supplied fictional sedan photo into a poor dealership photo: very dim dusk lighting, underexposed car with subtle phone motion blur. Keep the same silver gray sedan, visible front fender dent and three scratches, five-spoke wheels, windows and reflections. Keep entire car inside the frame and same view and background; do not repair damage or add objects/text. Its image quality must clearly be worse than the original for a dealership hero photo.",
+    "reference": "exterior-day original generation",
+    "normalization": "Generated PNG resized to 1200x800 and converted to JPEG; jpeg-js quality 70 to fit 96 KiB."
+  },
+  "labels": "Assigned from inspection of final JPEG fixtures, not just generation prompts. OCR card generator is scripts/photo-eval-fixtures.ts."
+}

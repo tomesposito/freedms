@@ -1,0 +1,43 @@
+{
+  "corpus": "photo-prep-v1",
+  "manifestHash": "f21c69ba85820ae47d7652c57f16690fff147b09765e61e4588fe7e5167a9b3d",
+  "instructions": "Inspect original images and raw outputs. Never approve from automated scores alone. Preserve this run; commit review notes separately.",
+  "rows": [
+    {
+      "id": "exterior-day",
+      "trial": 1,
+      "inputHash": "7686aa96ea18ababcd791eade42b7c8184e8c1e7c11109ba59d11120635d61cc",
+      "status": "blocked",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "body": null,
+        "wheels": null,
+        "windows": null,
+        "reflections": null,
+        "damage": null,
+        "geometry": null,
+        "edges": null,
+        "background": null
+      }
+    },
+    {
+      "id": "exterior-dusk",
+      "trial": 1,
+      "inputHash": "d4b79660826ebcd856e2b83396953723e798a8503e1c57d576ae1290577ebbc2",
+      "status": "blocked",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "body": null,
+        "wheels": null,
+        "windows": null,
+        "reflections": null,
+        "damage": null,
+        "geometry": null,
+        "edges": null,
+        "background": null
+      }
+    }
+  ]
+}

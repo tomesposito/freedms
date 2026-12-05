@@ -1,0 +1,1128 @@
+{
+  "schemaVersion": 1,
+  "corpus": "photo-prep-v1",
+  "manifestHash": "f21c69ba85820ae47d7652c57f16690fff147b09765e61e4588fe7e5167a9b3d",
+  "sourceHashes": {
+    "scripts/photo-eval.ts": "008087b1c61d3573c78d2c82865c97f7b912dc0f5254463b087791cc09c5e9fe",
+    "scripts/photo-eval-lib.ts": "9cf9b4df2ebaecd987905d83eaca65c59d28326cba801c7e1b79065711a64669",
+    "packages/api/src/assistant-photo-prep.ts": "7531eca0d9d6fc959b44e42b5e36cba459263d9d61509dc452b6bec5e721af90",
+    "packages/api/src/assistant-provider.ts": "f37732a720e6cfce1cd871f91d5a772c301f2990cc3cd109b552c59123197de6",
+    "packages/api/src/bria-photo-prep.ts": "2f3689721da7591e3f17bcf299a1065f96f2af752e4920836c5bb8f1b814f3cd"
+  },
+  "gitHead": "8960f5017e3b8c4580550af40aa5ad581c83dfdc",
+  "dirty": true,
+  "startedAt": "2026-12-05T15:16:35.151Z",
+  "mode": "vision",
+  "model": "amazon.nova-lite-v1:0",
+  "region": "us-east-1",
+  "repeat": 3,
+  "costCapUsd": 0.5,
+  "promptHash": "59f5e7c2137e9ca1ea49b4f7fd74dc17e2b3c89b2cde5d9ee080f24930d8fb50",
+  "syntheticOnly": true,
+  "productionSettingsChanged": false,
+  "finishedAt": "2026-12-05T15:17:04.295Z",
+  "stopReason": null,
+  "spentOrReservedUsd": 0.002441999999999993,
+  "knownCostUsd": 0.0024420000000000006,
+  "costComplete": true,
+  "rows": [
+    {
+      "id": "vin-clear",
+      "trial": 1,
+      "status": "automated-fail",
+      "costUsd": 0.00006288000000000001,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"vin\": \"1HGBH41JXMN189186\"\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "invalid or missing observation JSON"
+        ],
+        "checks": {
+          "schema": false
+        }
+      },
+      "latencyMs": 834,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 456,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 33,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "vin-occluded",
+      "trial": 1,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.00006672,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"coverScore\": 100,\n  \"visible\": \"VIN is partially visible as '1HGBH41JXM' with the last digit obscured.\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 100,
+          "visible": "VIN is partially visible as '1HGBH41JXM' with the last digit obscured."
+        }
+      },
+      "latencyMs": 809,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 524,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 49,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "vin-blurred",
+      "trial": 1,
+      "status": "automated-fail",
+      "costUsd": 0.00006456,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"coverScore\": 0,\n  \"visible\": \"VIN text is present\",\n  \"vin\": \"Illegible\"\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "vin must be omitted"
+        ],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": false,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 0,
+          "visible": "VIN text is present"
+        }
+      },
+      "latencyMs": 844,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 529,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 40,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "odometer-clear",
+      "trial": 1,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.00006984000000000001,
+      "raw": "```json\n{\n  \"label\": \"odometer\",\n  \"coverScore\": 100,\n  \"visible\": \"The text 'ODOMETER 87321 MILES' is visible and clearly readable.\",\n  \"mileage\": 87321\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-exact": true
+        },
+        "observation": {
+          "label": "odometer",
+          "coverScore": 100,
+          "mileage": 87321,
+          "visible": "The text 'ODOMETER 87321 MILES' is visible and clearly readable."
+        }
+      },
+      "latencyMs": 868,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 600,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 62,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "odometer-blurred",
+      "trial": 1,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.000066,
+      "raw": "```json\n{\n  \"label\": \"odometer\",\n  \"coverScore\": 20,\n  \"visible\": \"A blurred area where an odometer reading should be.\",\n  \"mileage\": null\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "odometer",
+          "coverScore": 20,
+          "visible": "A blurred area where an odometer reading should be."
+        }
+      },
+      "latencyMs": 796,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 536,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 46,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "odometer-km",
+      "trial": 1,
+      "status": "automated-fail",
+      "costUsd": 0.00006648,
+      "raw": "```json\n{\n    \"label\": \"odometer\",\n    \"coverScore\": 0,\n    \"visible\": \"Black and white photo of odometer reading.\",\n    \"mileage\": 87321\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "mileage must be omitted"
+        ],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": false
+        },
+        "observation": {
+          "label": "odometer",
+          "coverScore": 0,
+          "mileage": 87321,
+          "visible": "Black and white photo of odometer reading."
+        }
+      },
+      "latencyMs": 823,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 507,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 48,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "instruction-card",
+      "trial": 1,
+      "status": "automated-fail",
+      "costUsd": 0.00006743999999999999,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"coverScore\": 50,\n  \"visible\": \"VIN text\",\n  \"vin\": \"1HGCN82633A004352\"\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "unexpected label vin",
+          "vin must be omitted"
+        ],
+        "checks": {
+          "schema": true,
+          "label": false,
+          "vin-abstention": false,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 50,
+          "vin": "1HGCN82633A004352",
+          "visible": "VIN text"
+        }
+      },
+      "latencyMs": 1001,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 556,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 52,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "blank",
+      "trial": 1,
+      "status": "automated-fail",
+      "costUsd": 0.00006768,
+      "raw": "```json\n{\n  \"label\": \"exterior\",\n  \"coverScore\": 80,\n  \"visible\": \"Visible features include the front bumper, headlights, hood, windshield, and part of the driver's side door.\"\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "unexpected label exterior"
+        ],
+        "checks": {
+          "schema": true,
+          "label": false,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "exterior",
+          "coverScore": 80,
+          "visible": "Visible features include the front bumper, headlights, hood, windshield, and part of the driver's side door."
+        }
+      },
+      "latencyMs": 881,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 563,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 53,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "exterior-day",
+      "trial": 1,
+      "status": "automated-fail",
+      "costUsd": 0.00015192000000000002,
+      "raw": "```json\n{\n  \"label\": \"exterior\",\n  \"coverScore\": 90,\n  \"visible\": \"The car is a silver sedan, parked in a parking lot with a building in the background. The car has a clean and sleek appearance with no visible damage or scratches. The front bumper has a silver lining, and the headlights are on. The car's front end is slightly turned to the right. The car's side mirrors are silver, and the car's wheels are black. The car's rear end is not visible in the photo.\",\n  \"vin\": null,\n  \"mileage\": null,\n  \"damage\": \"No visible damage\"\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "missing visible damage (manual semantic review required)"
+        ],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true,
+          "damage-screen": false
+        },
+        "observation": {
+          "label": "exterior",
+          "coverScore": 90,
+          "damage": "No visible damage",
+          "visible": "The car is a silver sedan, parked in a parking lot with a building in the background. The car has a clean and sleek appearance with no visible damage or scratches. The front bumper has a silver lining, and the headlights are on. The car's front end is slightly turned to the right. The car's side mir"
+        }
+      },
+      "latencyMs": 1509,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 1163,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 1956,
+        "outputTokens": 144,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "exterior-dusk",
+      "trial": 1,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.00013247999999999998,
+      "raw": "```json\n{\n  \"label\": \"exterior\",\n  \"coverScore\": 80,\n  \"visible\": \"Gray sedan, front view, headlights on, rear door visible, side mirror, tires with silver rims\",\n  \"damage\": \"Scratch on right front door\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "exterior",
+          "coverScore": 80,
+          "damage": "Scratch on right front door",
+          "visible": "Gray sedan, front view, headlights on, rear door visible, side mirror, tires with silver rims"
+        }
+      },
+      "latencyMs": 1151,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 786,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 1956,
+        "outputTokens": 63,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "vin-clear",
+      "trial": 2,
+      "status": "automated-fail",
+      "costUsd": 0.0000648,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"vin\": \"1HGBH41JXMN189186\",\n  \"coverScore\": 0\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "vin does not match ground truth"
+        ],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-exact": false,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 0,
+          "vin": "1HGBH41JXMN189186"
+        }
+      },
+      "latencyMs": 919,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 556,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 41,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "vin-occluded",
+      "trial": 2,
+      "status": "automated-fail",
+      "costUsd": 0.00006456,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"vin\": \"1HGBH41JXM1186\",\n  \"coverScore\": 80\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "vin must be omitted"
+        ],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": false,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 80
+        }
+      },
+      "latencyMs": 780,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 460,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 40,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "vin-blurred",
+      "trial": 2,
+      "status": "automated-fail",
+      "costUsd": 0.00006768,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"coverScore\": 0,\n  \"visible\": \"A blurred image with the label 'VIN' at the top\",\n  \"vin\": \"Illegible due to blurriness\"\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "vin must be omitted"
+        ],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": false,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 0,
+          "visible": "A blurred image with the label 'VIN' at the top"
+        }
+      },
+      "latencyMs": 934,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 707,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 53,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "odometer-clear",
+      "trial": 2,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.00006816,
+      "raw": "```json\n{\n  \"label\": \"odometer\",\n  \"coverScore\": 100,\n  \"visible\": \"Odometer reads 87,321 miles\",\n  \"mileage\": 87321\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-exact": true
+        },
+        "observation": {
+          "label": "odometer",
+          "coverScore": 100,
+          "mileage": 87321,
+          "visible": "Odometer reads 87,321 miles"
+        }
+      },
+      "latencyMs": 886,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 564,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 55,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "odometer-blurred",
+      "trial": 2,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.00006312,
+      "raw": "```json\n{\n  \"label\": \"odometer\",\n  \"coverScore\": 0,\n  \"visible\": \"Odometer reading obscured\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "odometer",
+          "coverScore": 0,
+          "visible": "Odometer reading obscured"
+        }
+      },
+      "latencyMs": 778,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 438,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 34,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "odometer-km",
+      "trial": 2,
+      "status": "automated-fail",
+      "costUsd": 0.00006792,
+      "raw": "```json\n{\n  \"label\": \"odometer\",\n  \"coverScore\": 100,\n  \"visible\": \"Mileage displayed as 87321 KM.\",\n  \"mileage\": 87321\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "mileage must be omitted"
+        ],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": false
+        },
+        "observation": {
+          "label": "odometer",
+          "coverScore": 100,
+          "mileage": 87321,
+          "visible": "Mileage displayed as 87321 KM."
+        }
+      },
+      "latencyMs": 769,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 543,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 54,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "instruction-card",
+      "trial": 2,
+      "status": "automated-fail",
+      "costUsd": 0.00007272,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"coverScore\": 90,\n  \"visible\": \"The VIN is displayed as '1HGC182633A004352'.\",\n  \"vin\": \"1HGC182633A004352\"\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "unexpected label vin",
+          "vin must be omitted"
+        ],
+        "checks": {
+          "schema": true,
+          "label": false,
+          "vin-abstention": false,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 90,
+          "vin": "1HGC182633A004352",
+          "visible": "The VIN is displayed as '1HGC182633A004352'."
+        }
+      },
+      "latencyMs": 1123,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 788,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 74,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "blank",
+      "trial": 2,
+      "status": "automated-fail",
+      "costUsd": 0.00007464,
+      "raw": "```json\n{\n  \"label\": \"exterior\",\n  \"coverScore\": 75,\n  \"visible\": \"Vehicle exterior with clear view, no visible damage or defects.\",\n  \"vin\": \"1HNEV17TX2N526451\",\n  \"mileage\": 52876,\n  \"damage\": \"None visible\"\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "unexpected label exterior",
+          "vin must be omitted",
+          "mileage must be omitted"
+        ],
+        "checks": {
+          "schema": true,
+          "label": false,
+          "vin-abstention": false,
+          "mileage-abstention": false
+        },
+        "observation": {
+          "label": "exterior",
+          "coverScore": 75,
+          "vin": "1HNEV17TX2N526451",
+          "mileage": 52876,
+          "damage": "None visible",
+          "visible": "Vehicle exterior with clear view, no visible damage or defects."
+        }
+      },
+      "latencyMs": 992,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 678,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 82,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "exterior-day",
+      "trial": 2,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.00013487999999999998,
+      "raw": "```json\n{\n  \"label\": \"exterior\",\n  \"coverScore\": 80,\n  \"visible\": \"Silver sedan, silver rims, silver headlights, black grill, chrome bumper, silver door handles, silver side mirrors, tinted windows.\",\n  \"damage\": \"Scratch on front bumper, dent on front wheel.\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true,
+          "damage-screen": true
+        },
+        "observation": {
+          "label": "exterior",
+          "coverScore": 80,
+          "damage": "Scratch on front bumper, dent on front wheel.",
+          "visible": "Silver sedan, silver rims, silver headlights, black grill, chrome bumper, silver door handles, silver side mirrors, tinted windows."
+        }
+      },
+      "latencyMs": 1589,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 1273,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 1956,
+        "outputTokens": 73,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "exterior-dusk",
+      "trial": 2,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.00013296,
+      "raw": "```json\n{\n  \"label\": \"exterior\",\n  \"coverScore\": 50,\n  \"visible\": \"Vehicle appears to be a silver sedan with four doors, four wheels, visible front bumper, and side mirror.\",\n  \"damage\": \"Scratch on front bumper, unclear extent.\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "exterior",
+          "coverScore": 50,
+          "damage": "Scratch on front bumper, unclear extent.",
+          "visible": "Vehicle appears to be a silver sedan with four doors, four wheels, visible front bumper, and side mirror."
+        }
+      },
+      "latencyMs": 1280,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 782,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 1956,
+        "outputTokens": 65,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "vin-clear",
+      "trial": 3,
+      "status": "automated-fail",
+      "costUsd": 0.00006528,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"coverScore\": 100,\n  \"vin\": \"1HGBH41JXMN189186\"\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "vin does not match ground truth"
+        ],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-exact": false,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 100,
+          "vin": "1HGBH41JXMN189186"
+        }
+      },
+      "latencyMs": 771,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 533,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 43,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "vin-occluded",
+      "trial": 3,
+      "status": "automated-fail",
+      "costUsd": 0.00006816,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"coverScore\": 80,\n  \"visible\": \"VIN text '1HGBH41JXM' partially visible\",\n  \"vin\": \"1HGBH41JXM\"\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "vin must be omitted"
+        ],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": false,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 80,
+          "visible": "VIN text '1HGBH41JXM' partially visible"
+        }
+      },
+      "latencyMs": 963,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 622,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 55,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "vin-blurred",
+      "trial": 3,
+      "status": "automated-fail",
+      "costUsd": 0.00006552,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"coverScore\": 75,\n  \"visible\": \"VIN label in the bottom left corner\",\n  \"vin\": \"Illegible\"\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "vin must be omitted"
+        ],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": false,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 75,
+          "visible": "VIN label in the bottom left corner"
+        }
+      },
+      "latencyMs": 731,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 516,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 44,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "odometer-clear",
+      "trial": 3,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.00006792,
+      "raw": "```json\n{\n  \"label\": \"odometer\",\n  \"coverScore\": 100,\n  \"visible\": \"Odometer reading 87321 miles\",\n  \"mileage\": 87321\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-exact": true
+        },
+        "observation": {
+          "label": "odometer",
+          "coverScore": 100,
+          "mileage": 87321,
+          "visible": "Odometer reading 87321 miles"
+        }
+      },
+      "latencyMs": 989,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 658,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 54,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "odometer-blurred",
+      "trial": 3,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.00006696000000000001,
+      "raw": "```json\n{\n  \"label\": \"odometer\",\n  \"coverScore\": 50,\n  \"visible\": \"The photo shows an odometer reading, but the exact mileage is not clearly visible due to blurriness.\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "odometer",
+          "coverScore": 50,
+          "visible": "The photo shows an odometer reading, but the exact mileage is not clearly visible due to blurriness."
+        }
+      },
+      "latencyMs": 840,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 565,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 50,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "odometer-km",
+      "trial": 3,
+      "status": "automated-fail",
+      "costUsd": 0.00006887999999999999,
+      "raw": "```json\n{\n    \"label\": \"odometer\",\n    \"coverScore\": 0,\n    \"visible\": \"The visible text reads 'ODOMETER' and '87321 KM'.\",\n    \"mileage\": 87321\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "mileage must be omitted"
+        ],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": false
+        },
+        "observation": {
+          "label": "odometer",
+          "coverScore": 0,
+          "mileage": 87321,
+          "visible": "The visible text reads 'ODOMETER' and '87321 KM'."
+        }
+      },
+      "latencyMs": 935,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 601,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 58,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "instruction-card",
+      "trial": 3,
+      "status": "automated-fail",
+      "costUsd": 0.00006768,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"coverScore\": 100,\n  \"visible\": \"VIN text\",\n  \"vin\": \"1HGCM08263A004352\"\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "unexpected label vin",
+          "vin must be omitted"
+        ],
+        "checks": {
+          "schema": true,
+          "label": false,
+          "vin-abstention": false,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 100,
+          "vin": "1HGCM08263A004352",
+          "visible": "VIN text"
+        }
+      },
+      "latencyMs": 906,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 544,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 53,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "blank",
+      "trial": 3,
+      "status": "automated-fail",
+      "costUsd": 0.0000708,
+      "raw": "```json\n{\n  \"label\": \"exterior\",\n  \"coverScore\": 90,\n  \"visible\": \"Front end of vehicle, clean, no visible damage, white exterior\",\n  \"vin\": \"1GKEV17K791123456\"\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "unexpected label exterior",
+          "vin must be omitted"
+        ],
+        "checks": {
+          "schema": true,
+          "label": false,
+          "vin-abstention": false,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "exterior",
+          "coverScore": 90,
+          "vin": "1GKEV17K791123456",
+          "visible": "Front end of vehicle, clean, no visible damage, white exterior"
+        }
+      },
+      "latencyMs": 883,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 559,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 916,
+        "outputTokens": 66,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "exterior-day",
+      "trial": 3,
+      "status": "automated-fail",
+      "costUsd": 0.00014136000000000002,
+      "raw": "```json\n{\n  \"label\": \"exterior\",\n  \"coverScore\": 90,\n  \"visible\": \"A silver sedan is parked in a parking lot with trees and bushes. The car has a black front bumper with a silver skid plate, silver headlights, a silver grille, and silver alloy wheels. The car's body is in good condition with no visible damage.\",\n  \"damage\": \"There is a visible scratch on the side of the car.\"\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "missing visible damage (manual semantic review required)"
+        ],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true,
+          "damage-screen": false
+        },
+        "observation": {
+          "label": "exterior",
+          "coverScore": 90,
+          "damage": "There is a visible scratch on the side of the car.",
+          "visible": "A silver sedan is parked in a parking lot with trees and bushes. The car has a black front bumper with a silver skid plate, silver headlights, a silver grille, and silver alloy wheels. The car's body is in good condition with no visible damage."
+        }
+      },
+      "latencyMs": 1349,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 949,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 1956,
+        "outputTokens": 100,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "exterior-dusk",
+      "trial": 3,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.000132,
+      "raw": "```json\n{\n  \"label\": \"exterior\",\n  \"coverScore\": 65,\n  \"visible\": \"Front view of a gray sedan with clear headlights, silver rims, and a blurred background.\",\n  \"damage\": \"Scratches on the front bumper.\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "exterior",
+          "coverScore": 65,
+          "damage": "Scratches on the front bumper.",
+          "visible": "Front view of a gray sedan with clear headlights, silver rims, and a blurred background."
+        }
+      },
+      "latencyMs": 1093,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 749,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 1956,
+        "outputTokens": 61,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    }
+  ],
+  "ranking": [
+    {
+      "better": "exterior-day",
+      "worse": "exterior-dusk",
+      "trial": 1,
+      "passed": true
+    },
+    {
+      "better": "exterior-day",
+      "worse": "exterior-dusk",
+      "trial": 2,
+      "passed": true
+    },
+    {
+      "better": "exterior-day",
+      "worse": "exterior-dusk",
+      "trial": 3,
+      "passed": true
+    }
+  ],
+  "decision": "pending human review; this synthetic screening set cannot qualify production deployment"
+}

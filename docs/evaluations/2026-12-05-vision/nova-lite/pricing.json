@@ -1,0 +1,7 @@
+{
+  "reserveInputTokens": 1000000,
+  "checked": "2026-12-05",
+  "inputPerMillion": 0.06,
+  "outputPerMillion": 0.24,
+  "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/us-east-1/index.json"
+}

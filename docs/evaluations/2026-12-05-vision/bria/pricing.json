@@ -1,0 +1,6 @@
+{
+  "perJobUsd": 0.032,
+  "source": "https://platform.bria.ai/api-building-blocks",
+  "checked": "2026-12-05",
+  "note": "List-price estimate, not invoice. Failed jobs remain reserved."
+}
