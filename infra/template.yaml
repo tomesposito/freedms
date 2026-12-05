@@ -870,6 +870,15 @@ Resources:
         - !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
         - !GetAtt WebAcl.Arn
         - !Sub 'arn:${AWS::Partition}:route53:::hostedzone/${HostedZoneId}'
+  DmarcRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub '_dmarc.${RootDomain}'
+      Type: TXT
+      TTL: 300
+      ResourceRecords:
+        - !Sub '"v=DMARC1; p=none; adkim=r; aspf=r; rua=mailto:support@${RootDomain}"'
   SiteDns:
     Type: AWS::Route53::RecordSetGroup
     Condition: Publish

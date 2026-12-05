@@ -100,6 +100,12 @@ Resources:
                   - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/marketing/favicon.ico'
                   - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/marketing/favicon.svg'
                   - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/marketing/apple-touch-icon.png'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/manifest.webmanifest'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/offline.html'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/sw.js'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/icons/icon-192.png'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/icons/icon-512.png'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/icons/maskable-512.png'
 Outputs:
   OperationsBucket: {Value: !Ref Operations}
   DeployRoleArn: {Value: !GetAtt DeployRole.Arn}
