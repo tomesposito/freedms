@@ -77,6 +77,8 @@ test('past due has a distinct locked state and payment note', () => {
 test('assistant hash context mirrors detail and list routes without treating action pages as records', async () => {
   const {assistantContextFromHash: context} = await import('../src/assistant.js');
   for (const hash of ['#/', '#/vehicles', '#/vehicles/']) assert.deepEqual(context(hash), {surface: 'vehicles'});
+  assert.deepEqual(context('#/analytics'), {surface: 'analytics'});
+  assert.deepEqual(context('#/equity'), {surface: 'equity'});
   assert.deepEqual(context('#/leads'), {surface: 'leads'});
   for (const [route, surface] of [['vehicles', 'vehicle'], ['leads', 'lead'], ['deals', 'deal']]) assert.deepEqual(context(`#/${route}/record-104`), {surface, id: 'record-104'});
   for (const hash of ['#/leads/new', '#/leads/equity', '#/deals/new/lead/abc', '#/deals/new/vehicle/abc', '#/deals/settings', '#/vehicles/abc/edit', '#/reports', '#/account']) assert.equal(context(hash), null, hash);

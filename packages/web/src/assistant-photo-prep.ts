@@ -1,6 +1,6 @@
-import { effectiveVehiclePhotos, MAX_VEHICLE_PHOTO_BYTES, MAX_VEHICLE_PHOTOS, PHOTO_PREP_IMAGE_BYTES, vehiclePhotoUrl, type PhotoPrepImage, type PhotoPrepSuggestion, type VehicleView } from '@freedms/shared';
+import { effectiveVehiclePhotos, MAX_VEHICLE_PHOTO_BYTES, MAX_VEHICLE_PHOTOS, PHOTO_PREP_IMAGE_BYTES, staffVehiclePhotoUrl, vehiclePhotoUrl, type PhotoPrepImage, type PhotoPrepSuggestion, type VehicleView } from '@freedms/shared';
 import { escapeHtml as e } from './format';
-import { encode, resize } from './vehicle-photos';
+import { encode, fetchStaffPhoto, isStaffPhotoUrl, resize } from './vehicle-photos';
 
 export interface PhotoPrepScope {
   vehicle: VehicleView;
@@ -31,7 +31,11 @@ function photoUrl(vehicle: VehicleView, index: number, size: 'thumb' | 'display'
   if (!photo) return '';
   if (photo.source === 'url') return /^https?:\/\//i.test(photo.url) ? photo.url : '';
   const base = (import.meta.env.VITE_API_URL || '/api').replace(/\/$/, '');
-  return vehiclePhotoUrl(photo, vehicle.tenantId, base, size);
+  // Non-available vehicles read through the authenticated staff route
+  // (#213); hydrateStaffPhotos swaps these URLs for object URLs in the tray.
+  return vehicle.status !== 'available'
+    ? staffVehiclePhotoUrl(photo, vehicle.id, base, size)
+    : vehiclePhotoUrl(photo, vehicle.tenantId, base, size);
 }
 
 async function crop(bitmap: ImageBitmap, ratio: number, edge: number, bytes: number) {
@@ -77,9 +81,15 @@ async function preparePhoto(scope: PhotoPrepScope, index: number): Promise<{imag
   try {
     const url = photoUrl(scope.vehicle, index, 'display');
     if (!url) throw new Error('Photo unavailable');
-    const response = await fetch(url, {credentials: 'same-origin', referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(6000)});
-    if (!response.ok) throw new Error('Photo unavailable');
-    const blob = await response.blob();
+    // Staff-route URLs need the bearer token; public and external URLs keep
+    // the plain same-origin fetch.
+    const blob = isStaffPhotoUrl(url)
+      ? await fetchStaffPhoto(url)
+      : await (async () => {
+          const response = await fetch(url, {credentials: 'same-origin', referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(6000)});
+          if (!response.ok) throw new Error('Photo unavailable');
+          return response.blob();
+        })();
     if (blob.size > MAX_VEHICLE_PHOTO_BYTES) throw new Error('Photo is too large');
     const bitmap = await createImageBitmap(blob);
     let jpeg: string, quality: number;

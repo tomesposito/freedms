@@ -61,7 +61,7 @@ test('branded OAuth code + S256, resource binding, one-time consent, opaque stor
   const config = {resource, clientId: 'dedicated', issuer: 'issuer', customOAuth: true};
   const handler = createHandler(s.repositories, {decode: async () => {throw Error();}}, undefined, undefined, undefined, undefined, undefined, {oauth: s.service, mcp: config});
   const result = await handler({method: 'POST', path: '/mcp', authorization: `Bearer ${t.access_token}`, body: JSON.stringify({jsonrpc: '2.0', id: 1, method: 'tools/list'})});
-  assert.equal(result.statusCode, 200); assert.equal(JSON.parse(result.body).result.tools.length, 131);
+  assert.equal(result.statusCode, 200); assert.equal(JSON.parse(result.body).result.tools.length, 135);
   const metadata = JSON.parse((await handler({method: 'GET', path: '/.well-known/oauth-authorization-server'})).body);
   assert.equal(metadata.authorization_endpoint, origin+'/?mcp_oauth=1'); assert.equal(metadata.token_endpoint, resource+'/oauth/token');
 });
@@ -144,6 +144,15 @@ test('Dynamo OAuth writes hash keys, use consistent reads and conditional consum
 test('consent escapes app and identity labels and displays permissions and removal path', () => {
   const html = consentHtml({id:'',csrf:'',appName:'<script>bad</script>',redirectUri:'http://127.0.0.1:42/cb',scopes:['freedms/mcp.read']}, {user:'<user>',dealership:'<dealer>'});
   assert.ok(!html.includes('<script>')); assert.match(html,/&lt;dealer&gt;/); assert.match(html,/127.0.0.1:42/); assert.match(html,/AI connections/); assert.ok(!html.includes('Create and update'));
+  // #217: a read grant can call list/get_credit_application, so the consent
+  // screen must name credit applications and the consumer financial
+  // information a full application exposes before the dealer clicks Allow.
+  assert.match(html,/credit applications/); assert.match(html,/consumer financial information/);
+  assert.match(html,/date of birth/); assert.match(html,/Social Security number \(last four digits only\)/);
+  assert.match(html,/address, employment and income/);
+  // The disclosure is tied to the read scope: without it, it is not shown.
+  const noRead = consentHtml({id:'',csrf:'',appName:'App',redirectUri:'http://127.0.0.1:42/cb',scopes:['freedms/mcp.write']}, {user:'u',dealership:'d'});
+  assert.ok(!noRead.includes('credit applications')); assert.match(noRead,/Create and update/);
 });
 
 test('membership removal immediately rejects both access and refresh', async () => {

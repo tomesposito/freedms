@@ -1,5 +1,8 @@
 // A single entry point keeps test reporting consistent across Node 20 and newer.
 import '../packages/api/test/inventory.test.js';
+import '../packages/api/test/recon.test.js';
+import '../packages/api/test/recon-board.test.js';
+import '../packages/api/test/lot-analytics-recon.test.js';
 import '../packages/api/test/dynamo.test.js';
 import '../packages/api/test/vin.test.js';
 import '../packages/web/test/format.test.js';
@@ -61,6 +64,7 @@ import '../packages/api/test/signatures.test.js';
 import '../packages/api/test/privacy.test.js';
 
 import '../packages/api/test/hosted.test.js';
+import '../packages/api/test/hosted-rate-limits.test.js';
 import '../packages/api/test/scale.test.js';
 import '../packages/web/test/hosted.test.js';
 import '../packages/web/test/vehicles.test.js';
@@ -86,6 +90,7 @@ import '../packages/api/test/mcp-grants.test.js';
 import '../packages/web/test/ai-connections.test.js';
 
 import '../packages/api/test/assistant.test.js';
+import '../packages/api/test/assistant-eval.test.js';
 
 import "../packages/api/test/assistant-billing.test.js";
 
@@ -98,6 +103,7 @@ import '../packages/api/test/stripe.test.js';
 import '../packages/api/test/assistant-sandbox.test.js';
 import '../packages/api/test/assistant-waitlist.test.js';
 import '../packages/api/test/assistant-skills.test.js';
+import '../packages/web/test/equity-draft.test.js';
 
 import '../packages/api/test/search.test.js';
 import '../packages/web/test/command-bar.test.js';
@@ -108,5 +114,7 @@ import '../packages/api/test/facebook-feed.test.js';
 import '../packages/api/test/destination-feeds.test.js';
 
 import '../packages/api/test/dealer-site.test.js';
+import '../packages/api/test/site-chat.test.js';
+import '../packages/web/test/pwa.test.js';
 
 import '../packages/api/test/mcp-oauth.test.js';

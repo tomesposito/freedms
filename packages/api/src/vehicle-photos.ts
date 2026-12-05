@@ -8,6 +8,8 @@ import { invalid, object, onlyKeys, text } from './validation.js';
 
 export const VEHICLE_PHOTO_BODY_LIMIT = VEHICLE_PHOTO_PART_BYTES / 3 * 4 + 1024;
 export const vehiclePhotoBase = (appBaseUrl?: string) => appBaseUrl ? `${appBaseUrl.replace(/\/$/, '')}/api` : '';
+/** The trusted configured public origin itself (no path suffix), for consumer-ready /public/* URLs (#210). Empty when unconfigured, so local development keeps relative URLs. */
+export const publicBaseUrl = (appBaseUrl?: string) => appBaseUrl ? appBaseUrl.replace(/\/$/, '') : '';
 // The one public-visibility rule: only available vehicles are public. The
 // inventory document, the dealer site, and photo reads all use this, so
 // pulling a vehicle from public sale pulls its photos at the same moment.
@@ -101,13 +103,20 @@ export async function removeVehiclePhotos(store: ReturnType<DocumentStore['forTe
   if (results.some(result => result.status === 'rejected')) console.error('Vehicle photo storage cleanup failed');
 }
 
-export async function serveVehiclePhoto(repo: TenantRepository, id: string, store?: ReturnType<DocumentStore['forTenant']>): Promise<ApiResponse> {
+export async function serveVehiclePhoto(repo: TenantRepository, id: string, store?: ReturnType<DocumentStore['forTenant']>,
+    options: {staff?: boolean; vehicleId?: string} = {}): Promise<ApiResponse> {
   const originalId = id.replace(/-(thumb|hero|feed)$/, '');
   const match = /^([\w-]+)_[a-f0-9-]{36}$/.exec(originalId);
   if (!match) throw missing();
   const vehicle = await repo.get(match[1]);
   const photo = vehicle?.photos?.find(photo => photo.source === 'upload' && photo.id === originalId);
-  if (!vehicle || !isPubliclyVisibleVehicle(vehicle) || !photo || photo.source !== 'upload') throw missing();
+  // Public reads stay gated on public visibility (#169). Staff reads (#213)
+  // arrive through an authenticated, tenant-scoped route instead, so they
+  // skip the visibility gate but nothing else: the photo must still be an
+  // upload on a vehicle in the caller's tenant, and a caller naming the
+  // vehicle in the path must name the photo's own vehicle.
+  if (!vehicle || (options.vehicleId !== undefined && vehicle.id !== options.vehicleId)
+    || (!options.staff && !isPubliclyVisibleVehicle(vehicle)) || !photo || photo.source !== 'upload') throw missing();
   const key = id !== originalId ? id : `${id}-display`;
   if (/(?:-hero|-feed)$/.test(key) && !photo.derivedFrom) throw missing();
   const bytes = await store?.get(key);

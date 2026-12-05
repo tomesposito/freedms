@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AuthClaims } from '@freedms/shared';
-import { BedrockAssistantProvider, UnconfiguredAssistantProvider, assistantProviderFromEnv, type AssistantMessage, type AssistantProvider } from '../src/assistant-provider.js';
+import { BedrockAssistantProvider, UnconfiguredAssistantProvider, assistantModelsFromEnv, assistantProviderFromEnv, type AssistantMessage, type AssistantProvider } from '../src/assistant-provider.js';
 import { ASSISTANT_TURN_BUDGET_MS, ASSISTANT_SETTLEMENT_RESERVE_MS, assistantToolSpecs, runAssistant } from '../src/assistant.js';
 import { createHandler } from '../src/handler.js';
 import { MemoryRepositories } from '../src/memory.js';
@@ -97,6 +97,24 @@ async function setup(provider: AssistantProvider = new UnconfiguredAssistantProv
   const chat = (body: unknown = {messages: [{role: 'user', text: 'Look up vehicles'}]}, auth: AuthClaims | undefined = claims) => handle({method: 'POST', path: '/assistant/chat', claims: auth, body: JSON.stringify(body)});
   return {repositories, handle, chat};
 }
+test('per-task model split defaults both paths to the configured model and routes photo prep to its own setting', async () => {
+  const seen: string[] = [];
+  const transport = {send: async (command: {input: {modelId?: string}}) => { seen.push(command.input.modelId ?? ''); return {$metadata: {}, stopReason: 'end_turn', usage: {inputTokens: 1, outputTokens: 1, totalTokens: 2}, metrics: {latencyMs: 1}, output: {message: reply()}}; }};
+  assert.deepEqual(assistantModelsFromEnv({FREEDMS_ASSISTANT_MODEL: 'base-model', FREEDMS_ASSISTANT_PHOTO_PREP_MODEL: 'vision-model'}), {chat: 'base-model', photoPrep: 'vision-model'});
+  assert.deepEqual(assistantModelsFromEnv({FREEDMS_ASSISTANT_MODEL: 'base-model', FREEDMS_ASSISTANT_CHAT_MODEL: 'chat-model'}), {chat: 'chat-model', photoPrep: 'base-model'}, 'photo prep defaults to the configured model when its own setting is absent');
+  assert.deepEqual(assistantModelsFromEnv({FREEDMS_ASSISTANT_MODEL: 'base-model'}), {chat: 'base-model', photoPrep: 'base-model'}, 'defaults unchanged when the new settings are absent');
+  assert.ok(assistantProviderFromEnv({FREEDMS_ASSISTANT_PHOTO_PREP_MODEL: 'vision-model'}) instanceof BedrockAssistantProvider);
+  assert.equal(assistantModelsFromEnv({FREEDMS_ASSISTANT_CHAT_MODEL: 'chat-only-model'}).photoPrep, undefined, 'a chat-only override never routes photo prep to the chat model');
+  const split = new BedrockAssistantProvider({chat: 'base-model', photoPrep: 'vision-model'}, transport as never);
+  assert.equal(split.chatModel, 'base-model');
+  assert.equal(split.photoPrepModel, 'vision-model');
+  await split.converse(user, assistantToolSpecs);
+  await split.converse(user, [], {task: 'photo-prep'});
+  assert.deepEqual(seen, ['base-model', 'vision-model']);
+  const plain = new BedrockAssistantProvider('one-model', transport as never);
+  assert.equal(plain.modelForTask('photo-prep'), 'one-model');
+  assert.equal(plain.modelForTask(undefined), 'one-model');
+});
 test('assistant provider selection is fail-closed and never selects the local stub', async () => {
   assert.ok(assistantProviderFromEnv({}) instanceof UnconfiguredAssistantProvider);
   assert.ok(assistantProviderFromEnv({FREEDMS_ASSISTANT_MODEL: 'model'}) instanceof BedrockAssistantProvider);
@@ -207,6 +225,30 @@ test('local test double uses the shared inventory tool and identifies itself', a
   const result = JSON.parse((await s.chat({messages: [{role: 'user', text: 'Find stock STOCK-98'}]})).body).data;
   assert.deepEqual(result.transcript, [{tool: 'search_vehicles', ok: true}]); assert.match(result.reply, /Local test double: Found 1 vehicle/);
   assert.match(result.reply, /STOCK-98/);
+});
+
+test('local test double routes a free-text lot review to get_lot_analytics and restates Analytics (#229)', async () => {
+  const s = await setup(new LocalAssistantProvider());
+  await s.handle({method: 'POST', path: '/vehicles', claims, body: JSON.stringify(vehicle)});
+  const fromAnalytics = JSON.parse((await s.chat({messages: [{role: 'user', text: 'Give me a lot review'}], context: {surface: 'analytics'}})).body).data;
+  assert.deepEqual(fromAnalytics.transcript, [{tool: 'get_lot_analytics', ok: true}]);
+  assert.match(fromAnalytics.reply, /Local test double: Lot review\./);
+  assert.match(fromAnalytics.reply, /On lot: 1 vehicle\(s\), \$500\.00 in cost/);
+  assert.match(fromAnalytics.reply, /Sales numbers need 5 sales before medians are shown; you have 0 sale\(s\)/);
+  const otherWords = JSON.parse((await s.chat({messages: [{role: 'user', text: 'Review my lot'}]})).body).data;
+  assert.deepEqual(otherWords.transcript, [{tool: 'get_lot_analytics', ok: true}]);
+  assert.match(otherWords.reply, /On lot: 1 vehicle\(s\)/);
+});
+
+test('local test double routes a free-text recon ask to get_recon_board and restates the board (#233)', async () => {
+  const s = await setup(new LocalAssistantProvider());
+  await s.handle({method: 'POST', path: '/vehicles', claims, body: JSON.stringify({...vehicle, status: 'in recon'})});
+  const stuck = JSON.parse((await s.chat({messages: [{role: 'user', text: "What's stuck in recon?"}], context: {surface: 'recon'}})).body).data;
+  assert.deepEqual(stuck.transcript, [{tool: 'get_recon_board', ok: true}]);
+  assert.match(stuck.reply, /Local test double: Recon review\./);
+  assert.match(stuck.reply, /Cars in recon: 1/);
+  const review = JSON.parse((await s.chat({messages: [{role: 'user', text: 'Give me a recon review'}]})).body).data;
+  assert.deepEqual(review.transcript, [{tool: 'get_recon_board', ok: true}]);
 });
 
 test('local test double keeps context metadata out of keyword matching for the offline tour', async () => {

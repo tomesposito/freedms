@@ -648,6 +648,20 @@ Resources:
             Path: '/public/{tenantId}/site/vehicles/{vehicleId}'
             Method: POST
             Auth: {Authorizer: NONE}
+        PublicSiteChat:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Path: '/public/{tenantId}/site/chat'
+            Method: POST
+            Auth: {Authorizer: NONE}
+        PublicSiteChatLead:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Path: '/public/{tenantId}/site/chat/lead'
+            Method: POST
+            Auth: {Authorizer: NONE}
         PublicVehiclePhoto:
           Type: HttpApi
           Properties:

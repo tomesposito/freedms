@@ -43,9 +43,11 @@ export function publicInventoryHtml(dealer: string, document: ReturnType<typeof 
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${escapeHtml(document.name)}</title><script type="application/ld+json">${JSON.stringify(document).replace(/</g, '\\u003c')}</script></head><body><h1>${escapeHtml(dealer)}</h1>${list ? `<ul>${list}</ul>` : '<p>No vehicles are currently available.</p>'}</body></html>`;
 }
 
-export function createPublicInventoryHandler(documents?: DocumentStore, photoBase = '') {
+export type RateLimitBuckets = Map<string, {start: number; count: number}>;
+export function createPublicInventoryHandler(documents?: DocumentStore, photoBase = '', publicBase = '', buckets: RateLimitBuckets = new Map()) {
   // Best-effort per-process protection only: Lambda instances do not share buckets.
-  const buckets = new Map<string, {start: number; count: number}>();
+  // #216: the hosted path injects a module-scope map so limits survive
+  // across Lambda invocations in the same process.
   return async (request: ApiRequest, repositories: RepositoryFactory, now: Date): Promise<ApiResponse> => {
     const match = /^\/public\/([\w-]{1,128})\/(inventory\.json|inventory\.html|llms\.txt|facebook\.csv|google\.csv|carsforsale\.csv|photos\/([\w-]{1,128}))$/.exec(request.path);
     if (!match || Object.keys(request.query ?? {}).length) throw missing();
@@ -76,9 +78,9 @@ export function createPublicInventoryHandler(documents?: DocumentStore, photoBas
       const vehicles = await repo.list({});
       const result = response(200, null);
       result.headers['content-type'] = 'text/csv; charset=utf-8';
-      result.body = destination === 'facebook' ? facebookCsv(buildFacebookRows(vehicles, config!, tenantId, tenant.name, photoBase))
-        : destination === 'google' ? googleCsv(buildGoogleRows(vehicles, config!, tenantId, tenant.name, photoBase))
-        : carsforsaleCsv(buildCarsforsaleRows(vehicles, config!, tenantId, tenant.name, photoBase));
+      result.body = destination === 'facebook' ? facebookCsv(buildFacebookRows(vehicles, config!, tenantId, tenant.name, photoBase, publicBase))
+        : destination === 'google' ? googleCsv(buildGoogleRows(vehicles, config!, tenantId, tenant.name, photoBase, publicBase))
+        : carsforsaleCsv(buildCarsforsaleRows(vehicles, config!, tenantId, tenant.name, photoBase, publicBase));
       return result;
     }
     // The agent index is a static pointer list: serve it without reading any

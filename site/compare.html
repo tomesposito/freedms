@@ -227,14 +227,16 @@ table.cost th{background:var(--wash)}
     before_send(event) {
       if (event.event !== '$pageview') return null;
 
-      // Keep the anonymous event envelope and discard SDK-added metadata.
+      // Keep only the no-persistent-identifier event envelope and discard
+      // SDK-added metadata. The referrer is reduced to its origin below,
+      // so no referrer path (which could carry an identifier) is sent.
       const properties = event.properties;
       event.properties = {
         token: properties.token,
         distinct_id: properties.distinct_id,
         $process_person_profile: false,
         $current_url: properties.$current_url?.split(/[?#]/, 1)[0],
-        $referrer: properties.$referrer?.split(/[?#]/, 1)[0],
+        $referrer: properties.$referrer?.match(/^https?:\/\/(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(:\d+)?(?=[/?#]|$)/)?.[0],
       };
       return event;
     },
@@ -283,7 +285,7 @@ table.cost th{background:var(--wash)}
     </ul>
 
     <h2>Frazer</h2>
-    <p>Start with the respect, because it is earned. Frazer says more than 16,500 independent dealers run on it. It does inventory, deals, forms, buy here pay here, and real accounting, and it connects to over 200 other tools. When something breaks, there is a support desk that has answered the same question a thousand times.</p>
+    <p>Start with the respect, because it is earned. Frazer says over 19,000 independent dealers run on it. It does inventory, deals, forms, buy here pay here, and real accounting, and it connects to over 200 other tools. When something breaks, there is a support desk that has answered the same question a thousand times.</p>
     <p>It costs $129 a month on your own computer, or from $199 hosted. That is $1,548 to $2,388 a year, every year, and the software is never yours. Your deals, your customers, your history sit in their format, and leaving means leaving most of that behind.</p>
     <p>freeDMS is the opposite trade. It costs nothing, the code is public, and your data exports whenever you want it. In exchange you get a pilot product with a short history and rough edges Frazer ironed out years ago. If you want the safe pair of hands, pay Frazer. Most dealers do.</p>
 

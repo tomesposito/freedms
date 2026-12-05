@@ -63,6 +63,18 @@ Deals → Workspace settings → Website; sites are free with the DMS.
 ![Demo Motors public home](docs/screenshots/dealer-site-home.png)
 ![Demo Motors public inventory](docs/screenshots/dealer-site-inventory.png)
 
+The site also carries an optional sales chat (Website settings, off by
+default): shoppers ask about live inventory and can request a callback
+without leaving the page. Answers come only from the public listings and
+site settings, and each answered question uses one credit from the
+dealer's AI assistant pool. The captures above show the site with the
+chat on — the "Ask about a car" pill at the bottom right; with the chat
+off, nothing about it appears on the site. The chat capture below is a
+local test-double tour, using the real handler and credit ledger; it is
+not a live model response.
+
+![Demo Motors website sales chat](docs/screenshots/dealer-site-chat.png)
+
 **Lot overview**
 
 Current inventory and lead snapshots alongside trailing 30-day sales, using the
@@ -70,6 +82,10 @@ same aggregates as Reports. Captured from the built app with a seeded local demo
 tenant; these are sample dealership numbers.
 
 ![Lot overview with inventory aging, daily sales, and lead pipeline](docs/screenshots/lot-overview.png)
+
+Lot analytics shows which vehicles need a decision and how each make sells from the dealer’s own records.
+
+![Lot analytics with aging and pricing proposals, sales by make and stocking guidance](docs/screenshots/lot-analytics.png)
 
 **AI assistant**
 
@@ -233,6 +249,16 @@ the record on the Users screen.
 
 ![Vehicle detail with an uploaded cover photo and photo controls](docs/screenshots/vehicle-photos.png)
 
+**Reconditioning** — every car in recon carries a step pipeline copied from the store's own template (Workspace settings → Reconditioning steps): owner, dates, and a blocked note per step, with cost lines linked to the step that caused them. Finishing the last step records the ready date; the car's status still changes only when a person changes it.
+
+![Vehicle detail showing the recon pipeline with a blocked Tires step and step-linked costs](docs/screenshots/vehicle-recon.png)
+
+**Recon board** — the Reconditioning page is the morning work queue: every car in recon grouped by its current step, with days in step, recon cost so far, the step's owner, and blocked notes. Three tiles cover the lot: cars in recon and the cost tied up in them, median days to ready, and the car waiting longest. The stalled list names each stuck car's step and owner with a proposal to open its record; a car that finished its last step waits there for a person to mark it available. Proposals never change a record. The assistant reads the same board: a Recon review skill (1 credit) restates the tiles and the stalled list, and a step can be moved from chat with the same versioned, audited write the board uses (2 credits).
+
+![Recon board with cars grouped by step and the stalled list](docs/screenshots/recon-board.png)
+
+![Recon review skill in the assistant on the Reconditioning page, with its 1-credit chip and receipt](docs/screenshots/recon-assistant.png)
+
 Truck photos by Kevauto, resized and cropped in the app. [Front photo](https://commons.wikimedia.org/wiki/File:2021_Ford_F-150_SuperCrew,_front_4.28.21.jpg) and [rear photo](https://commons.wikimedia.org/wiki/File:2021_Ford_F-150_SuperCrew,_rear_4.28.21.jpg) are licensed [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 
 **Slim sidebar** — an icon rail leaves more room for the workspace.
@@ -244,10 +270,18 @@ Truck photos by Kevauto, resized and cropped in the app. [Front photo](https://c
 ![Leads list](docs/screenshots/leads-list.png)
 
 **Equity mining** — sold customers flagged as trade opportunities with visible reasons.
-A worklist for humans — nothing is contacted automatically. This capture shows a new
-workspace before any customer has owned long enough to qualify.
+A worklist for humans — nothing is contacted automatically. This capture is from a
+local verification workspace: counts on top, one card per flagged customer, consent
+states gating the follow-up action, and the limits panel at the bottom. The assistant
+reads the same list: an Equity review skill (1 credit) restates the counts and top
+rows with their labeled payoff estimates, and Draft outreach on a row drafts a
+message from that row's facts — or shows a fixed template when the assistant is
+off. Drafts are never sent by the product, and a consent-revoked row offers no
+draft at all.
 
 ![Equity mining](docs/screenshots/equity-mining.png)
+
+![Equity review skill in the assistant on the Equity mining page, with its 1-credit chip and receipt](docs/screenshots/equity-assistant.png)
 
 **The pencil** — finance worksheet with live totals, a payment grid, and saved
 finance/cash alternatives that retain their own deal types and terms. Lease
@@ -638,9 +672,33 @@ production operational readiness have not been established by the offline tests.
 
 ## Leads and CRM (build 2)
 
-Equity mining lives under Leads (`#/leads/equity`). It returns one entry per sold
+Equity mining has its own page (`#/equity`, in the sidebar next to Leads; the old
+`#/leads/equity` route redirects there). It returns one entry per sold
 deal if **ownership is at least 35 whole months**, **a finance/lease term has
-ended**, or **vehicle age is at least 8 years AND ownership is at least 24 months**.
+ended**, **a finance/lease term is ending soon (1–6 scheduled payments left)**,
+**vehicle age is at least 8 years AND ownership is at least 24 months**,
+**the customer was in for service in the last 90 days and the car bought here
+is 6+ years old or owned 36+ months** (service-to-sales; the basis says
+whether the visit was for this car or only on the customer's record), or
+**the customer has had no service visit in our records since a sale 18+
+months ago** (gone quiet — the basis states plainly that it is based on
+missing visits in our records only; they may be servicing elsewhere).
+A customer with 2+ sold deals or a recorded trade carries a **Repeat buyer**
+badge; the badge never creates a row on its own. Each entry also carries the
+customer's service facts (last visit, visits since the sale) from the same
+repair orders and appointments the service board shows. Below the worklist,
+a **Declined work** section lists repair-order recommendations still
+declined or pending at 90+ days — status and estimated price on the row,
+oldest first, capped at 50 rows with the true total stated — as its own
+service opportunity, never mixed into the trade list.
+The endpoint also returns a counts block (opportunities, term ending soon, term
+ended, in the trade window, serviced recently, gone quiet) computed from the same entries, a summary of sold
+deals for the empty states, and each customer's consent status: a `revoked`
+customer shows "Consent revoked — do not contact" with no follow-up action, and
+an `unknown` consent is flagged "confirm before contacting" — on declined-work
+rows exactly as on worklist rows. The page never
+shows a dollar figure called equity; the estimated payoff always travels with
+its basis line.
 Age uses the current UTC year minus model year (minimum zero). Ownership uses
 completed UTC month anniversaries, clamping month-end days. Sale date is the latest
 sold history timestamp, falling back to `updatedAt` for sold records without one.

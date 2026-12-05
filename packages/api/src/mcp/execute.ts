@@ -24,10 +24,11 @@ export async function executeTool(tool: typeof tools[number], arguments_: unknow
     // the error says which arguments to supply.
     const missingArgs = tool.inputSchema.required.filter(key => args[key] === undefined);
     if (missingArgs.length) throw invalid(`Required tool arguments are missing: ${missingArgs.join(', ')}.`);
-    const {id: entityId, taskId, documentId, pencilId, ...fields} = args;
+    const {id: entityId, taskId, documentId, pencilId, stepId, ...fields} = args;
     let path = tool.path.includes(':id') ? tool.path.replace(':id', namedId(entityId, 'id')) : tool.path;
     if ('taskId' in tool.inputSchema.properties) path = path.replace(':taskId', namedId(taskId, 'taskId'));
     if ('documentId' in tool.inputSchema.properties) path = path.replace(':documentId', namedId(documentId, 'documentId'));
+    if ('stepId' in tool.inputSchema.properties) path = path.replace(':stepId', namedId(stepId, 'stepId'));
     const internal: ApiRequest = {method: tool.method, path, claims, agent: true};
     if (tool.method === 'GET') {
       internal.query = {};

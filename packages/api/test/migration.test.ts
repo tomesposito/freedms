@@ -6,7 +6,7 @@ import { LocalTokens } from '../src/auth.js';
 import { DynamoRepositories } from '../src/dynamo.js';
 import { createHandler } from '../src/handler.js';
 import { MemoryRepositories } from '../src/memory.js';
-import type { MigrationCommit } from '../src/repository.js';
+import type { MigrationCommit, TenantRepository } from '../src/repository.js';
 import { bodyLimit } from '../src/quick-entry.js';
 
 const now = new Date('2026-11-25T12:00:00.000Z');
@@ -126,7 +126,7 @@ test('Dynamo migration reads and atomic writes use the tenant partition and reje
     occurredAt: now.toISOString(), deliveryStatus: 'pending' as const, type: 'migration.imported' as const};
   const record = {id: 'customer', tenantId: 'A', kind: 'customer' as const, version: 1, createdAt: now.toISOString(), updatedAt: now.toISOString(),
     name: 'Ada', email: '', address: '', phone: '', notes: '', consent: {status: 'unknown' as const, timestamp: null, source: ''}};
-  const commit: MigrationCommit = {report, event, expectedVersion: 0, writes: [{record, event: {...event, id: 'created', type: 'customer.created', aggregateId: record.id}}]};
+  const commit: MigrationCommit = {report, event, expectedVersion: 0, guards: [], writes: [{record, event: {...event, id: 'created', type: 'customer.created', aggregateId: record.id}}]};
   for (const repo of [repositories.forTenant('A'), new MemoryRepositories().forTenant('A')]) {
     await assert.rejects(repo.commitMigration({...commit, report: {...report, tenantId: 'B'}}));
     await assert.rejects(repo.commitMigration({...commit, writes: [{...commit.writes[0], record: {...record, tenantId: 'B'}}]}));
@@ -139,4 +139,142 @@ test('Dynamo migration reads and atomic writes use the tenant partition and reje
   assert.ok(items.every(item => item.Put?.Item?.PK === 'TENANT#A'));
   assert.deepEqual(items.map(item => item.Put?.Item?.SK),
     ['MIGRATION#EPOCH', 'MIGRATION-REPORT#report', 'MIGRATION-HISTORY#report', 'EVENT#import', 'CUSTOMER#customer', 'EVENT#created', 'LEADLIST#EPOCH']);
+});
+
+test('migration approval fails by name when the linked vehicle moves after preparation (#220)', async () => {
+  const repositories = new MemoryRepositories();
+  const tokens = new LocalTokens('migration-tests-static-secret-32-chars', () => now.getTime());
+  for (const tenantId of ['A', 'B']) {
+    await repositories.forTenant(tenantId).provision({id: tenantId, name: tenantId, createdAt: now.toISOString()}, {id: 'owner', name: 'Owner'},
+      {tenantId, userId: 'owner', role: 'admin', active: true},
+      {id: 'provision', tenantId, actorId: 'owner', aggregateId: tenantId, aggregateVersion: 1, type: 'tenant.created', occurredAt: now.toISOString(), deliveryStatus: 'pending'});
+  }
+  // Simulate the race: a write that lands after the approval's preparation
+  // reads the vehicle but before its transaction commits.
+  let moveVehicle: null | ((repo: TenantRepository) => Promise<void>) = null;
+  const forTenant = repositories.forTenant.bind(repositories);
+  repositories.forTenant = (tenantId: string) => {
+    const repo = forTenant(tenantId);
+    return {...repo, commitMigration: async (commit: MigrationCommit) => {
+      if (moveVehicle && commit.guards?.length) { const move = moveVehicle; moveVehicle = null; await move(repo); }
+      return repo.commitMigration(commit);
+    }};
+  };
+  const handler = createHandler(repositories, {decode: async () => { assert.fail('Unexpected VIN decode'); }}, () => now);
+  const call = async <T = unknown>(path: string, body?: unknown, tenant = 'A') => {
+    const result = await handler({method: body === undefined ? 'GET' : 'POST', path: '/migration' + path,
+      claims: tokens.verify(tokens.issue('owner', tenant)), ...(body === undefined ? {} : {body: JSON.stringify(body)})});
+    const parsed = JSON.parse(result.body);
+    return {status: result.statusCode, data: parsed.data as T, error: parsed.error};
+  };
+  const importEntity = async (entity: keyof typeof fixtures, tenant: string) => {
+    const payload = fixtures[entity];
+    const preview = await call<MigrationPreview>(`/${entity}/import/preview`, payload, tenant);
+    assert.equal(preview.status, 200, JSON.stringify(preview.error));
+    const committed = await call<MigrationImport>(`/${entity}/import`, {...payload, approval: preview.data.approval}, tenant);
+    assert.equal(committed.status, 201, JSON.stringify(committed.error));
+    return preview.data.approval;
+  };
+  const move = (tenant: string, change: 'sold' | 'repriced') => async (repo: TenantRepository) => {
+    const [vehicle] = await repo.list({});
+    await repo.update({...vehicle, ...(change === 'sold' ? {status: 'sold' as const} : {listPrice: vehicle.listPrice + 100}),
+      version: vehicle.version + 1, updatedAt: now.toISOString()}, vehicle.version,
+      {id: `race-${change}`, tenantId: tenant, actorId: 'owner', aggregateId: vehicle.id, aggregateVersion: vehicle.version + 1,
+        type: 'vehicle.updated', occurredAt: now.toISOString(), deliveryStatus: 'pending'});
+  };
+  for (const [tenant, change] of [['A', 'sold'], ['B', 'repriced']] as const) {
+    const repo = forTenant(tenant);
+    for (const entity of ['inventory', 'customers', 'leads'] as const) await importEntity(entity, tenant);
+    const payload = fixtures.deals;
+    const preview = await call<MigrationPreview>('/deals/import/preview', payload, tenant);
+    assert.equal(preview.status, 200, JSON.stringify(preview.error));
+    assert.deepEqual(preview.data.actual, {count: 1, amountCents: 1_175_025});
+    moveVehicle = move(tenant, change);
+    const raced = await call('/deals/import', {...payload, approval: preview.data.approval}, tenant);
+    assert.equal(raced.status, 409, JSON.stringify(raced));
+    assert.ok(JSON.stringify(raced.error).includes('An open deal requires an unsold vehicle.'), JSON.stringify(raced.error));
+    assert.deepEqual(await repo.crmList('deal'), []);
+    assert.equal((await repo.migrationHistory()).length, 3);
+    assert.equal(await repo.migrationVersion(), 3);
+    // The other tenant's book is untouched by this tenant's failed approval.
+    assert.equal(await forTenant(tenant === 'A' ? 'B' : 'A').migrationVersion(), tenant === 'A' ? 0 : 3);
+  }
+});
+
+test('Dynamo migration guards an open deal with a condition check on its vehicle (#220)', async () => {
+  const report: MigrationImport = {id: 'report', tenantId: 'A', actorId: 'owner', createdAt: now.toISOString(),
+    entity: 'deals', columns: [], rows: [], expected: {count: 1, amountCents: 500}, actual: {count: 1, amountCents: 500}};
+  const event = {id: 'import', tenantId: 'A', actorId: 'owner', aggregateId: 'report', aggregateVersion: 1,
+    occurredAt: now.toISOString(), deliveryStatus: 'pending' as const, type: 'migration.imported' as const};
+  const deal = {id: 'deal', tenantId: 'A', kind: 'deal' as const, version: 1, createdAt: now.toISOString(), updatedAt: now.toISOString(),
+    customerId: 'customer', vehicleId: 'vehicle', leadId: null, type: 'cash' as const, trade: null, taxRateBps: 0,
+    taxTradeDifference: false, docFee: 0, pencils: [], workingPencilId: 'pencil', status: 'working' as const, history: []};
+  const commit: MigrationCommit = {report, event, expectedVersion: 0, guards: [{vehicleId: 'vehicle', expectedVersion: 3}],
+    writes: [{record: deal, event: {...event, id: 'created', type: 'deal.created', aggregateId: deal.id}}]};
+  // Guard validation is shared: an unguarded or mis-guarded deal never commits.
+  const memory = new MemoryRepositories().forTenant('A');
+  const {guards: _omitted, ...unguarded} = commit;
+  await assert.rejects(memory.commitMigration(unguarded as MigrationCommit), /Invalid migration guard/);
+  await assert.rejects(memory.commitMigration({...commit, guards: []}), /Invalid migration guard/);
+  await assert.rejects(memory.commitMigration({...commit, guards: [{vehicleId: 'other', expectedVersion: 3}]}), /Invalid migration guard/);
+  await assert.rejects(memory.commitMigration({...commit, guards: [{vehicleId: 'vehicle', expectedVersion: 0}]}), /Invalid migration guard/);
+
+  const commands: (GetCommand | QueryCommand | TransactWriteCommand)[] = [];
+  const client = {send: async (command: GetCommand | QueryCommand | TransactWriteCommand) => { commands.push(command); return {}; }};
+  const repo = new DynamoRepositories('test', client as unknown as DynamoDBDocumentClient).forTenant('A');
+  await repo.commitMigration(commit);
+  const transaction = commands.at(-1);
+  assert.ok(transaction instanceof TransactWriteCommand);
+  const items = transaction.input.TransactItems ?? [];
+  const check = items[0]?.ConditionCheck;
+  assert.equal(check?.Key?.PK, 'TENANT#A');
+  assert.equal(check?.Key?.SK, 'VEHICLE#vehicle');
+  assert.equal(check?.ConditionExpression, '#d.#v = :gv AND #d.#s <> :sold');
+  assert.deepEqual(check?.ExpressionAttributeValues, {':gv': 3, ':sold': 'sold'});
+  assert.deepEqual(items.slice(1).map(item => item.Put?.Item?.SK),
+    ['MIGRATION#EPOCH', 'MIGRATION-REPORT#report', 'MIGRATION-HISTORY#report', 'EVENT#import', 'DEAL#deal', 'EVENT#created']);
+
+  // When the guard's own condition check fails, the cancelled transaction is
+  // reported with the named reason; a failure in any other slot stays the
+  // generic conflict.
+  const cancelling = (reasons: {Code?: string}[]) => ({send: async (command: GetCommand | QueryCommand | TransactWriteCommand) => {
+    if (command instanceof TransactWriteCommand) {
+      const error = new Error('cancelled') as Error & {CancellationReasons?: {Code?: string}[]};
+      error.name = 'TransactionCanceledException';
+      error.CancellationReasons = reasons;
+      throw error;
+    }
+    return {};
+  }});
+  const raced = new DynamoRepositories('test', cancelling([{Code: 'ConditionalCheckFailed'}]) as unknown as DynamoDBDocumentClient).forTenant('A');
+  await assert.rejects(raced.commitMigration(commit), /An open deal requires an unsold vehicle\./);
+  const other = new DynamoRepositories('test', cancelling([{Code: 'None'}, {Code: 'ConditionalCheckFailed'}]) as unknown as DynamoDBDocumentClient).forTenant('A');
+  await assert.rejects(other.commitMigration(commit), /This record changed\. Reload it before saving again\./);
+});
+
+test('migration approval names the sale and rejects any vehicle change after the preview (#220)', async () => {
+  const {repositories, call} = await setup();
+  const importEntity = async (entity: keyof typeof fixtures, tenant: string) => {
+    const payload = fixtures[entity];
+    const preview = await call<MigrationPreview>(`/${entity}/import/preview`, payload, tenant);
+    assert.equal(preview.status, 200, JSON.stringify(preview.error));
+    const committed = await call<MigrationImport>(`/${entity}/import`, {...payload, approval: preview.data.approval}, tenant);
+    assert.equal(committed.status, 201, JSON.stringify(committed.error));
+  };
+  for (const [tenant, change] of [['A', 'sold'], ['B', 'repriced']] as const) {
+    const repo = repositories.forTenant(tenant);
+    for (const entity of ['inventory', 'customers', 'leads'] as const) await importEntity(entity, tenant);
+    const preview = await call<MigrationPreview>('/deals/import/preview', fixtures.deals, tenant);
+    assert.equal(preview.status, 200, JSON.stringify(preview.error));
+    const [vehicle] = await repo.list({});
+    await repo.update({...vehicle, ...(change === 'sold' ? {status: 'sold' as const} : {listPrice: vehicle.listPrice + 100}),
+      version: vehicle.version + 1, updatedAt: now.toISOString()}, vehicle.version,
+      {id: `post-preview-${change}`, tenantId: tenant, actorId: 'owner', aggregateId: vehicle.id, aggregateVersion: vehicle.version + 1,
+        type: 'vehicle.updated', occurredAt: now.toISOString(), deliveryStatus: 'pending'});
+    const approval = await call('/deals/import', {...fixtures.deals, approval: preview.data.approval}, tenant);
+    assert.equal(approval.status, 409, JSON.stringify(approval));
+    if (change === 'sold') assert.ok(JSON.stringify(approval.error).includes('An open deal requires an unsold vehicle.'), JSON.stringify(approval.error));
+    assert.deepEqual(await repo.crmList('deal'), []);
+    assert.equal((await repo.migrationHistory()).length, 3);
+  }
 });

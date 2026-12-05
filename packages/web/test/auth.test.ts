@@ -86,6 +86,56 @@ test('session lifecycle, proactive renewal, sign-out, PKCE rollback and local re
   } finally { globals.forEach((key,i)=>{const descriptor=descriptors[i];if(descriptor)Object.defineProperty(globalThis,key,descriptor);else delete (globalThis as any)[key];}); }
 });
 
+test('legacy tab token cannot revive a session after sign-out in another tab (#218)', async () => {
+  const {transform}=await import('esbuild'); const {readFile}=await import('node:fs/promises');
+  const source=await readFile(new URL('../src/auth.ts',import.meta.url),'utf8');
+  const shared=new Map<string,string>(); const tabAStore=new Map<string,string>(); const tabBStore=new Map<string,string>();
+  const globals=['localStorage','sessionStorage','location','history','fetch','__authFixture','navigator','BroadcastChannel'] as const;
+  const descriptors=globals.map(key=>Object.getOwnPropertyDescriptor(globalThis,key));
+  const install=(key:string,value:unknown)=>Object.defineProperty(globalThis,key,{configurable:true,writable:true,value});
+  const store=(map:Map<string,string>)=>({getItem:(k:string)=>map.get(k)??null,setItem:(k:string,v:string)=>{map.set(k,v);},removeItem:(k:string)=>{map.delete(k);}});
+  const token=(sub:string,exp:number)=>`e30.${Buffer.from(JSON.stringify({exp,sub})).toString('base64url')}.fixture`;
+  install('localStorage',store(shared));
+  install('location',{origin:'http://localhost',pathname:'/',hash:'',search:'',assign:()=>{}});
+  install('history',{replaceState:()=>{}});
+  install('BroadcastChannel',class { addEventListener(): void {} postMessage(): void {} close(): void {} });
+  install('__authFixture',{refresh:async()=>({id:token('user-1',9999999999),refresh:'r1',access:'a2'}),revoke:async()=>{}});
+  const load=async(env:Record<string,unknown>)=>{
+    const replaced=source.replace(/import \{ createCognito, type Tokens \} from '.\/cognito';/, 'const createCognito = () => globalThis.__authFixture;');
+    const {code}=await transform(replaced,{loader:'ts',format:'esm',define:{'import.meta.env':JSON.stringify(env)}});
+    return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}#${Math.random()}`);
+  };
+  try {
+    const config={VITE_COGNITO_DOMAIN:'https://hosted.example.test',VITE_COGNITO_CLIENT_ID:'client',VITE_COGNITO_USER_POOL_ID:'us-east-1_test'};
+    // Control: with no sign-out ever recorded, a genuine pre-#190 legacy
+    // session in tab B still migrates into the shared store exactly once.
+    const legacyId=token('user-1',9999999999);
+    tabBStore.set('freedms-token',legacyId); tabBStore.set('freedms-refresh-token','legacy-refresh'); tabBStore.set('freedms-access-token','legacy-access');
+    install('sessionStorage',store(tabBStore));
+    const tabB=await load(config);
+    assert.equal(tabB.getToken(),legacyId); assert.equal(shared.get('freedms-token'),legacyId); assert.equal(tabBStore.has('freedms-token'),false);
+    assert.equal(tabB.getAccessToken(),'legacy-access'); assert.equal(shared.get('freedms-access-token'),'legacy-access'); assert.equal(tabBStore.has('freedms-access-token'),false);
+    // The legacy refresh token migrates too: a refresh succeeds off it and
+    // the renewed tokens land in the shared store.
+    assert.equal(await tabB.refreshSession(),true); assert.equal(shared.get('freedms-refresh-token'),'r1'); assert.equal(tabBStore.has('freedms-refresh-token'),false);
+    // Sign-out in tab A: clears the shared store and bumps the shared epoch.
+    // Tab B's sessionStorage is a different store and keeps its legacy copy.
+    shared.clear(); tabBStore.set('freedms-token',legacyId); tabBStore.set('freedms-refresh-token','legacy-refresh'); tabBStore.set('freedms-access-token','legacy-access');
+    install('sessionStorage',store(tabAStore));
+    const tabA=await load(config);
+    tabA.clearSession(); assert.equal(shared.get('freedms-session-epoch'),'1');
+    // Tab B's next reads must not migrate the surviving legacy tokens, must
+    // not restore the session, and must discard the stale copies. Reuse the
+    // already-loaded tab B instance: an open tab must see the epoch at read
+    // time, not a value cached when its module loaded.
+    install('sessionStorage',store(tabBStore));
+    assert.equal(tabB.getToken(),null); assert.equal(tabB.getAccessToken(),null);
+    assert.equal(await tabB.refreshSession(),false);
+    assert.equal(shared.has('freedms-token'),false); assert.equal(shared.has('freedms-refresh-token'),false); assert.equal(shared.has('freedms-access-token'),false);
+    assert.equal(tabBStore.has('freedms-token'),false); assert.equal(tabBStore.has('freedms-refresh-token'),false); assert.equal(tabBStore.has('freedms-access-token'),false);
+  } finally { globals.forEach((key,i)=>{const descriptor=descriptors[i];if(descriptor)Object.defineProperty(globalThis,key,descriptor);else delete (globalThis as any)[key];}); }
+});
+
 test('shared session across tabs: shared store, PKCE isolation, cross-tab refresh lock, sign-out epoch (#190)', async () => {
   const {transform}=await import('esbuild'); const {readFile}=await import('node:fs/promises');
   const source=await readFile(new URL('../src/auth.ts',import.meta.url),'utf8');

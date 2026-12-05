@@ -45,16 +45,16 @@ test('MCP initialize, ping, scoped tool discovery, metadata and adapter dispatch
   const initialized = await s.request('initialize', {protocolVersion: '2025-11-25', capabilities: {}, clientInfo: {name: 'offline', version: '1'}});
   assert.equal(initialized.result.protocolVersion, '2025-11-25'); assert.ok(initialized.result.capabilities.tools);
   assert.deepEqual((await s.request('ping')).result, {});
-  assert.equal((await s.request('tools/list')).result.tools.length, 131);
+  assert.equal((await s.request('tools/list')).result.tools.length, 135);
   const reads = (await s.request('tools/list', {}, token({scope: 'freedms/mcp.read'}))).result.tools;
-  assert.equal(reads.length, 52); assert.ok(reads.every((t: {annotations: {readOnlyHint: boolean}}) => t.annotations.readOnlyHint));
+  assert.equal(reads.length, 55); assert.ok(reads.every((t: {annotations: {readOnlyHint: boolean}}) => t.annotations.readOnlyHint));
   assert.equal((await s.request('tools/call', {name: 'create_vehicle', arguments: {}}, token({scope: 'freedms/mcp.read'}))).error.message, 'Tool unavailable.');
   for (const sub of ['unknown', 'admin-C']) assert.deepEqual((await s.request('tools/list', {}, token({sub}))).result.tools, []);
   const metadata = await s.handle({method: 'GET', path: '/.well-known/oauth-protected-resource'});
   assert.deepEqual(JSON.parse(metadata.body).authorization_servers, [new URL(config.resource).origin]); assert.equal(JSON.parse(metadata.body).resource, config.resource);
   const gateway = gatewayHandler(s.handle, 'web-issuer', 'web-audience');
   const result = await gateway({rawPath: '/mcp', requestContext: {http: {method: 'POST'}}, headers: {Authorization: `Bearer ${token()}`}, body: JSON.stringify({jsonrpc: '2.0', id: 7, method: 'tools/list'})});
-  assert.equal(JSON.parse(result.body).result.tools.length, 131);
+  assert.equal(JSON.parse(result.body).result.tools.length, 135);
   assert.deepEqual(localAuth('/mcp', false, 'access-token', {verify: () => {throw Error('Must not verify as ID token');}}), {authorization: 'Bearer access-token'});
 });
 test('MCP tools/call accepts standard _meta request metadata and ignores it (#200)', async () => {
@@ -67,6 +67,13 @@ test('MCP tools/call accepts standard _meta request metadata and ignores it (#20
   assert.equal(aging.result.isError, false);
   const sales = await callMeta('get_sales_report', {from: '2026-10-01', to: '2026-10-30'}, {progressToken: 7, 'io.modelcontextprotocol/client': {name: 'codex'}});
   assert.equal(sales.result.isError, false);
+  // #225: get_lot_analytics returns the same settled-sections payload as
+  // GET /reports/analytics, under the read scope.
+  const analytics = await callMeta('get_lot_analytics', {}, {progressToken: 'abc'}, token({scope: 'freedms/mcp.read'}));
+  assert.equal(analytics.result.isError, false);
+  const payload = analytics.result.structuredContent.data;
+  assert.deepEqual(Object.keys(payload).sort(), ['aging', 'inventory', 'pricing', 'sales', 'segments', 'turn']);
+  assert.ok(Object.values(payload).every((section: unknown) => (section as {status: string}).status === 'fulfilled'));
   // Extension metadata with namespaced keys and nested objects, and empty metadata.
   assert.equal((await callMeta('get_inventory_aging', {}, {'com.example/feature': {x: 1, nested: {y: [1, 2]}}})).result.isError, false);
   assert.equal((await callMeta('get_inventory_aging', {}, {})).result.isError, false);
@@ -305,7 +312,7 @@ test('Dynamo MCP subject bindings are conditional, atomic, and resolved without 
   await repo.forTenant('A').provision({id: 'A', name: 'A', createdAt: now.toISOString()}, {id: 'subject', name: 'Admin'}, member,
     {id: 'event', tenantId: 'A', actorId: 'subject', aggregateId: 'A', aggregateVersion: 1, type: 'tenant.created', occurredAt: now.toISOString(), deliveryStatus: 'pending'});
   const items = (commands[0] as InstanceType<typeof TransactWriteCommand>).input.TransactItems!;
-  assert.equal(items.length, 5); assert.equal(items[0].Put?.Item?.PK, 'SUBJECT#subject');
+  assert.equal(items.length, 6); assert.equal(items[0].Put?.Item?.PK, 'SUBJECT#subject');
   assert.equal(items[0].Put?.ExpressionAttributeValues?.[':tenant'], 'A'); assert.ok(items[0].Put?.ConditionExpression?.includes('attribute_not_exists'));
   assert.ok(items.some(i => i.Put?.Item?.SK === 'MEMBER#subject')); assert.ok(items.some(i => i.Put?.Item?.SK === 'EVENT#event'));
   assert.equal(await repo.tenantForSubject('subject'), 'A');

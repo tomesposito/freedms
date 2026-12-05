@@ -38,7 +38,7 @@ export function vehicleInput(value: unknown, now: Date): VehicleInput {
   const dateStocked = text(b.dateStocked, 'Date stocked', 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStocked) || !Number.isFinite(Date.parse(dateStocked)) || new Date(dateStocked).toISOString().slice(0, 10) !== dateStocked || dateStocked > now.toISOString().slice(0, 10)) throw invalid('Date stocked must be a valid date no later than today (UTC).');
   if (!Array.isArray(b.reconCosts) || b.reconCosts.length > 100) throw invalid('Recon costs must be an array with at most 100 line items.');
-  const reconCosts = b.reconCosts.map(value => { const row = object(value); onlyKeys(row, ['description', 'amount']); return {description: text(row.description, 'Recon description', 200), amount: money(row.amount, 'Recon amount')}; });
+  const reconCosts = b.reconCosts.map(value => { const row = object(value); onlyKeys(row, ['description', 'amount', 'stepId']); return {description: text(row.description, 'Recon description', 200), amount: money(row.amount, 'Recon amount'), ...(row.stepId === undefined ? {} : {stepId: text(row.stepId, 'Recon step', 128)})}; });
   const photos = b.photoUrls;
   if (photos !== undefined && (!Array.isArray(photos) || photos.length > 20 || photos.some(url => typeof url !== 'string' || url.length > 2000 || !/^https?:\/\//i.test(url)))) throw invalid('Photos must be at most 20 HTTP(S) URLs.');
   return {...(b.listingDescription === undefined ? {} : {listingDescription: text(b.listingDescription, 'Listing description', 5000, true)}), ...(photos === undefined ? {} : {photoUrls: photos as string[]}), stockNumber: text(b.stockNumber, 'Stock number', 50), vin: vin(b.vin), year: b.year, mileage,

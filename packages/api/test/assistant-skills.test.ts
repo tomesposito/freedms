@@ -5,6 +5,7 @@ import { facebookRow } from '../src/facebook-feed.js';
 import { buildPublicInventory } from '../src/public-inventory.js';
 import { MemoryDocumentStore } from '../src/document-store.js';
 import type { AuthClaims, Customer, OutboxEvent } from '@freedms/shared';
+import { defaultSettings, type Deal } from '@freedms/shared';
 import { createHandler } from '../src/handler.js';
 import { AssistantBilling } from '../src/assistant-billing.js';
 import { MemoryRepositories } from '../src/memory.js';
@@ -45,7 +46,7 @@ test('skill registry surfaces, validation and tenant-bound detail lookup', async
   const foreign = await s.addVehicle({stockNumber: 'SECRET'}, 'B');
   for (const [surface, id, ids] of [
     ['vehicle', v.id, ['vehicle_summary']], ['contact', c.id, ['contact_summary', 'clean_record']],
-    ['lead', l.id, ['lead_summary', 'clean_record']], ['leads', '', ['cleanup_pass']], ['contacts', '', ['cleanup_pass']], ['vehicles', '', []],
+    ['lead', l.id, ['lead_summary', 'clean_record']], ['leads', '', ['cleanup_pass']], ['contacts', '', ['cleanup_pass']], ['vehicles', '', []], ['analytics', '', ['lot_review']], ['recon', '', ['recon_review']], ['equity', '', ['equity_review']],
   ] as const) {
     const result = await s.req(`/assistant/skills?surface=${surface}${id ? `&id=${id}` : ''}`);
     assert.equal(result.status, 200); assert.deepEqual(result.data.skills.map((s: {id: string}) => s.id), ids);
@@ -86,6 +87,64 @@ test('vehicle summary costs exactly its chip price and records skill usage by us
   const fresh = await s.addVehicle({stockNumber: 'FRESH', vin: '1HGCM82633A004353', status: 'available', listPrice: 100000, dateStocked: '2026-11-04'});
   const clear = await s.run('vehicle_summary', 'vehicle', fresh.id);
   assert.match(clear.data.reply, /No sale blockers found/); assert.match(clear.data.reply, /Feed: listed/);
+});
+test('lot review costs exactly its 1-credit chip price and restates only the analytics payload (#225)', async () => {
+  const s = await setup(), v = await s.addVehicle();
+  const listing = await s.req('/assistant/skills?surface=analytics');
+  assert.equal(listing.status, 200); assert.deepEqual(listing.data.skills.map((x: {id: string}) => x.id), ['lot_review']);
+  assert.equal(listing.data.skills[0].costCredits, 1);
+  const result = await s.run('lot_review', 'analytics');
+  assert.equal(result.status, 200); assert.equal(result.data.creditsUsed, 1);
+  assert.deepEqual(result.data.transcript, [{tool: 'get_lot_analytics', ok: true}]);
+  // The seeded Honda was stocked 2026-01-01 and entered recon on the
+  // handler's date (2026-11-04), so its basis is the #232 recon-clock
+  // basis: the reply names it with that basis, exactly as the Analytics
+  // page's proposal does.
+  for (const text of ['On lot: 1 vehicle(s)', 'Start recon', v.stockNumber, 'In recon since 2026-11-04; recon work recorded.']) assert.ok(result.data.reply.includes(text), text);
+  assert.deepEqual((await s.repo.assistantLedger('2026-11-04')).map(r => r.action), ['skill:lot_review:get_lot_analytics']);
+  assert.equal((await s.run('lot_review', 'vehicles')).status, 400);
+  assert.equal((await s.req('/assistant/skills?surface=analytics&id=extra')).status, 400);
+});
+test('recon review costs exactly its 1-credit chip price and restates only the board payload (#233)', async () => {
+  const s = await setup(), v = await s.addVehicle();
+  const listing = await s.req('/assistant/skills?surface=recon');
+  assert.equal(listing.status, 200); assert.deepEqual(listing.data.skills.map((x: {id: string}) => x.id), ['recon_review']);
+  assert.equal(listing.data.skills[0].costCredits, 1);
+  const board = await s.req('/recon/board');
+  const result = await s.run('recon_review', 'recon');
+  assert.equal(result.status, 200); assert.equal(result.data.creditsUsed, 1);
+  assert.deepEqual(result.data.transcript, [{tool: 'get_recon_board', ok: true}]);
+  // Figures match the board payload exactly: the seeded in-recon Honda is the one car.
+  assert.equal(board.data.tiles.value.carsInRecon, 1);
+  for (const text of ['Cars in recon: 1', '$600.00 of cost tied up', v.stockNumber]) assert.ok(result.data.reply.includes(text), text);
+  assert.deepEqual((await s.repo.assistantLedger('2026-11-04')).map(r => r.action), ['skill:recon_review:get_recon_board']);
+  assert.equal((await s.run('recon_review', 'vehicles')).status, 400);
+  assert.equal((await s.req('/assistant/skills?surface=recon&id=extra')).status, 400);
+});
+test('equity review costs exactly its 1-credit chip price and restates only the equity payload (#236)', async () => {
+  const s = await setup(), v = await s.addVehicle(), l = await s.addLead(v.id);
+  // A sold finance deal the equity.test.ts way: sold 2023-01-31 on a 60-month
+  // term at 0% APR, $12,000 financed — at the harness date (2026-11-04) that
+  // is 45 months owned with 15 scheduled payments and $3,000.00 left.
+  const deal: Deal = {id: 'equity-deal-1', tenantId: 'A', version: 1, createdAt: date.toISOString(), updatedAt: '2023-01-31T12:00:00.000Z', kind: 'deal',
+    vehicleId: v.id, customerId: l.customerId, leadId: l.id, type: 'finance', trade: null,
+    pencils: [{type: 'finance' as const, id: 'p', name: 'Working', price: 1200000, down: 0, term: 60, aprBps: 0, lease: null, fiSelections: []}], workingPencilId: 'p',
+    status: 'sold', history: [{status: 'sold', actorId: 'user-A', timestamp: '2023-01-31T12:00:00.000Z'}], ...defaultSettings};
+  await s.repo.crmWrite([{record: deal, expectedVersion: 0, event: s.event('A', deal.id, 'deal.created' as OutboxEvent['type'])}]);
+  const page = await s.req('/equity-mining');
+  assert.equal(page.counts.opportunities, 1); assert.equal(page.data[0].estimatedPayoffCents, 300000);
+  const listing = await s.req('/assistant/skills?surface=equity');
+  assert.equal(listing.status, 200); assert.deepEqual(listing.data.skills.map((x: {id: string}) => x.id), ['equity_review']);
+  assert.equal(listing.data.skills[0].costCredits, 1);
+  const result = await s.run('equity_review', 'equity');
+  assert.equal(result.status, 200); assert.equal(result.data.creditsUsed, 1);
+  assert.deepEqual(result.data.transcript, [{tool: 'get_equity_opportunities', ok: true}]);
+  // Figures match the page payload exactly: same count, same customer, same
+  // labeled payoff estimate with its basis, same consent flag.
+  for (const text of ['Opportunities now: 1', 'JANE DOE', '2003 Honda Accord', 'Estimated remaining payoff: $3,000.00', page.data[0].payoffBasis, 'No consent on file — confirm before contacting.', 'Nothing is sent by freeDMS']) assert.ok(result.data.reply.includes(text), text);
+  assert.deepEqual((await s.repo.assistantLedger('2026-11-04')).map(r => r.action), ['skill:equity_review:get_equity_opportunities']);
+  assert.equal((await s.run('equity_review', 'vehicles')).status, 400);
+  assert.equal((await s.req('/assistant/skills?surface=equity&id=extra')).status, 400);
 });
 test('clean record reads only; applying changes exactly accepted fields once with agent audit', async () => {
   const s = await setup(), c = await s.addCustomer(), v = await s.addVehicle();
@@ -253,6 +312,114 @@ test('a skill tool that completes after the work deadline is not charged or repo
   assert.deepEqual(data.transcript, []);
   assert.equal(data.creditsUsed, 0);
   assert.equal((await s.repo.assistantLedger('2026-11-04')).length, 0);
+});
+// #219: a skill write that lands after the work deadline must be reported and
+// charged — the dealer was told it timed out while the change took effect.
+type FakeResponse = {statusCode: number; headers: object; body: string};
+const ok = (data: unknown): FakeResponse => ({statusCode: 200, headers: {}, body: JSON.stringify({data})});
+const applyPhoneFix = async (s: Awaited<ReturnType<typeof setup>>, execute: (customer: Customer, request: {method: string}) => Promise<FakeResponse>, clock: () => number) => {
+  const c = await s.addCustomer();
+  await s.req('/assistant/pool');
+  const billing = new AssistantBilling(s.repo, () => date);
+  const proposal = customerProposals(c).find(p => p.kind === 'fix' && p.field === 'phone')!;
+  const result = await assistantSkillsEndpoint({method: 'POST', path: '/assistant/skills/apply', claims: auth(),
+    body: JSON.stringify({skill: 'clean_record', surface: 'contact', id: c.id, accepted: [proposal.proposalId]})},
+    {tenantId: 'A', userId: 'user-A', role: 'admin'}, billing, ((request: {method: string}) => execute(c, request)) as never, date, undefined, undefined, clock);
+  return {c, proposal, data: JSON.parse(result.body).data};
+};
+test('a skill write that completes after the work deadline is reported and charged', async () => {
+  const s = await setup();
+  let now = 0;
+  const {proposal, data} = await applyPhoneFix(s, async (c, request) => {
+    if (request.method === 'GET') return ok(c);
+    now = skillWorkBudget + 1;
+    return ok({...c, phone: '(212) 555-1234', version: c.version + 1});
+  }, () => now);
+  assert.deepEqual(data.applied, [proposal.proposalId]);
+  assert.deepEqual(data.transcript, [{tool: 'get_customer', ok: true}, {tool: 'update_customer', ok: true}]);
+  assert.equal(data.creditsUsed, 3);
+  assert.match(data.reply, /Applied 1 selected change\(s\)/);
+  assert.deepEqual((await s.repo.assistantLedger('2026-11-04')).map(r => r.action), ['skill:clean_record:get_customer', 'skill:clean_record:update_customer']);
+});
+test('a skill write whose deadline race expires but lands in the reserve is reported and charged', {timeout: 10000}, async () => {
+  const s = await setup();
+  let now = 0;
+  const {proposal, data} = await applyPhoneFix(s, async (c, request) => {
+    // The read leaves 10ms of work budget, so the write's race really expires;
+    // the write itself lands 60ms later, inside the settlement reserve.
+    if (request.method === 'GET') { now = skillWorkBudget - 10; return ok(c); }
+    const landed = {...c, phone: '(212) 555-1234', version: c.version + 1};
+    return new Promise(resolve => setTimeout(() => resolve(ok(landed)), 60));
+  }, () => now);
+  assert.deepEqual(data.applied, [proposal.proposalId]);
+  assert.deepEqual(data.transcript, [{tool: 'get_customer', ok: true}, {tool: 'update_customer', ok: true}]);
+  assert.equal(data.creditsUsed, 3);
+  assert.deepEqual((await s.repo.assistantLedger('2026-11-04')).map(r => r.action), ['skill:clean_record:get_customer', 'skill:clean_record:update_customer']);
+});
+test('a skill write that never settles in budget is reported when the re-read proves it landed', {timeout: 10000}, async () => {
+  const s = await setup();
+  let now = 0, gets = 0;
+  const {proposal, data} = await applyPhoneFix(s, async (c, request) => {
+    if (request.method === 'GET') {
+      gets++;
+      if (gets === 1) now = skillWorkBudget - 10;
+      return ok(gets === 1 ? c : {...c, phone: '(212) 555-1234', version: c.version + 1});
+    }
+    // The write starts inside the work budget but never settles; by the time
+    // the reserve wait runs, only 100ms of total budget remains for it.
+    now = ASSISTANT_TURN_BUDGET_MS - 100;
+    return new Promise(() => {});
+  }, () => now);
+  assert.deepEqual(data.applied, [proposal.proposalId]);
+  assert.deepEqual(data.transcript, [{tool: 'get_customer', ok: true}, {tool: 'update_customer', ok: true}]);
+  assert.equal(data.creditsUsed, 3);
+  assert.deepEqual((await s.repo.assistantLedger('2026-11-04')).map(r => r.action), ['skill:clean_record:get_customer', 'skill:clean_record:update_customer']);
+});
+test('a skill write that never settles and did not land on re-read is not reported or charged', {timeout: 10000}, async () => {
+  const s = await setup();
+  let now = 0;
+  let gets = 0;
+  const {proposal, data} = await applyPhoneFix(s, async (c, request) => {
+    if (request.method === 'GET') { gets++; if (gets === 1) now = skillWorkBudget - 10; return ok(c); }
+    now = ASSISTANT_TURN_BUDGET_MS - 100;
+    return new Promise(() => {});
+  }, () => now);
+  assert.deepEqual(data.applied, []);
+  assert.deepEqual(data.transcript, [{tool: 'get_customer', ok: true}]);
+  assert.equal(data.creditsUsed, 1);
+  assert.match(data.reply, /ran out of time/);
+  assert.deepEqual((await s.repo.assistantLedger('2026-11-04')).map(r => r.action), ['skill:clean_record:get_customer']);
+  assert.ok(proposal.proposalId);
+});
+test('a skill write that errors late but landed on re-read is reported and charged', async () => {
+  const s = await setup();
+  let now = 0, gets = 0;
+  const {proposal, data} = await applyPhoneFix(s, async (c, request) => {
+    if (request.method === 'GET') { gets++; return ok(gets === 1 ? c : {...c, phone: '(212) 555-1234', version: c.version + 1}); }
+    // The transaction committed but its acknowledgement was lost: a late 500.
+    now = skillWorkBudget + 1;
+    return {statusCode: 500, headers: {}, body: JSON.stringify({error: {code: 'INTERNAL', message: 'The operation could not be completed.'}})};
+  }, () => now);
+  assert.deepEqual(data.applied, [proposal.proposalId]);
+  assert.deepEqual(data.transcript, [{tool: 'get_customer', ok: true}, {tool: 'update_customer', ok: true}]);
+  assert.equal(data.creditsUsed, 3);
+  assert.deepEqual((await s.repo.assistantLedger('2026-11-04')).map(r => r.action), ['skill:clean_record:get_customer', 'skill:clean_record:update_customer']);
+});
+test('a skill write rejected with a late version conflict is not reconciled or charged', async () => {
+  const s = await setup();
+  let now = 0, gets = 0;
+  const {data} = await applyPhoneFix(s, async (c, request) => {
+    if (request.method === 'GET') { gets++; return ok(gets === 1 ? c : {...c, phone: '(212) 555-1234', version: c.version + 1}); }
+    now = skillWorkBudget + 1;
+    return {statusCode: 409, headers: {}, body: JSON.stringify({error: {code: 'CONFLICT', message: 'This record changed. Reload it before saving again.'}})};
+  }, () => now);
+  // The conflict proves this attempt did not land, so no re-read happens even
+  // though the record now shows another writer's identical change.
+  assert.equal(gets, 1);
+  assert.deepEqual(data.applied, []);
+  assert.deepEqual(data.transcript, [{tool: 'get_customer', ok: true}]);
+  assert.equal(data.creditsUsed, 1);
+  assert.match(data.reply, /ran out of time/);
 });
 test('a hanging skill tool is bounded by the work deadline', {timeout: 2000}, async () => {
   const s = await setup(), v = await s.addVehicle();

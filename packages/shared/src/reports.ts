@@ -63,3 +63,39 @@ export interface OverviewReport {
   sales: OverviewSection<Omit<SalesReport, 'rows'>>;
   leads: OverviewSection<Pick<LeadReport, 'byStage' | 'total'>>;
 }
+
+export interface AgingAction {
+  id: string; stockNumber: string; vehicle: string; days: number; listPrice: number; totalCost: number;
+  kind: 'reprice' | 'review' | 'recon'; suggestedPrice: number | null; familySales: number;
+  model: string; medianDays: number | null; reconBasis: string;
+  /** True recon aging (#232): present on recon rows whose vehicle carries
+   * pipeline history (reconStartedAt). Null/absent on cars without it —
+   * those keep the dateStocked basis in reconBasis, exactly as before. */
+  reconStartedAt?: string | null; daysInRecon?: number | null;
+  daysInStep?: number | null; currentStep?: string | null;
+}
+export interface PricingAction {
+  id: string; stockNumber: string; vehicle: string; days: number; listPrice: number;
+  kind: 'reprice' | 'hold'; suggestedPrice: number | null; familySales: number;
+  model: string; familyMedianPrice: number; familyHighestPrice: number; familyMedianDays: number;
+}
+export interface LotAnalytics {
+  inventory: OverviewSection<{count: number; totalCost: number; buckets: InventoryReport['buckets']}>;
+  sales: OverviewSection<{count: number; medianDays: number | null; grossPerDay: number | null;
+    last30: SalesSummary; last90: SalesSummary; span: number;
+    /** Days-to-sell split at readyAt (#232, D-R4a): medians over the sales
+     * with a valid ready date (stocked ≤ readyAt ≤ sold), gated at 5 like
+     * every median here; splitSales + unsplitSales always equals count. */
+    medianDaysToReady: number | null; medianDaysReadyToSell: number | null;
+    splitSales: number; unsplitSales: number}>;
+  turn: OverviewSection<{rate: number | null; average: number}>;
+  aging: OverviewSection<{rows: AgingAction[]; total: number}>;
+  pricing: OverviewSection<{rows: PricingAction[]; total: number; coveredAbove: number; decidableFamilies: number}>;
+  segments: OverviewSection<{rows: MakeMetrics[]; omittedMakes: number; omittedSales: number}>;
+}
+export interface SalesSummary {dealsSold: number; totalFrontGross: number}
+export type StockingGuidance = 'stock-more' | 'dont-stock-more' | 'about-right' | 'no-sales';
+export interface MakeMetrics {
+  make: string; count: number; medianDays: number | null; averageGross: number; grossPerDay: number;
+  onLot: number; sold90: number; daysSupply: number | null; guidance: StockingGuidance | null;
+}

@@ -58,7 +58,8 @@ test('hosted public routes allow only inventory reads and dealer inquiries, with
   const reads = ['inventory.json', 'inventory.html', 'llms.txt', 'facebook.csv', 'google.csv', 'carsforsale.csv', 'photos/{photoId}',
     'site', 'site/inventory', 'site/about', 'site/contact', 'site/vehicles/{vehicleId}'];
   const expected = [...reads.map(path => `GET /public/{tenantId}/${path}`),
-    'POST /public/{tenantId}/site/contact', 'POST /public/{tenantId}/site/vehicles/{vehicleId}'];
+    'POST /public/{tenantId}/site/contact', 'POST /public/{tenantId}/site/vehicles/{vehicleId}',
+    'POST /public/{tenantId}/site/chat', 'POST /public/{tenantId}/site/chat/lead'];
   assert.deepEqual(configured.sort(), expected.sort());
   let handled = 0;
   const gateway = gatewayHandler(async () => { handled++; return response(200, {}); }, 'issuer', 'audience', 'origin');

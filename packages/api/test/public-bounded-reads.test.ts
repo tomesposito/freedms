@@ -12,12 +12,13 @@ import type { RepositoryFactory, TenantRepository, VehicleQuery } from '../src/r
 const start = new Date('2026-11-21T12:00:00Z');
 const input: VehicleInput = {stockNumber: 'A1', vin: '1HGCM82633A004352', year: 2020, make: 'Ford', model: 'F-150', trim: 'XLT', mileage: 62410, status: 'available', listPrice: 3199500, cost: 1111000, reconCosts: [], dateStocked: '2026-11-01', location: 'Private location', notes: 'Private notes'};
 
-type Reads = {list: VehicleQuery[]; listPage: {limit: number; offset: number; status?: string}[]; get: string[]};
+type Reads = {featured: number; list: VehicleQuery[]; listPage: {limit: number; offset: number; status?: string}[]; get: string[]};
 async function setup() {
   const inner = new MemoryRepositories();
   for (const id of ['A', 'B']) await inner.forTenant(id).provision({id, name: `Dealer ${id}`, createdAt: start.toISOString()}, {id: 'admin', name: 'Owner'}, {tenantId: id, userId: 'admin', role: 'admin', active: true}, {id: 'provision', tenantId: id, actorId: 'admin', aggregateId: id, aggregateVersion: 1, type: 'tenant.created', occurredAt: start.toISOString(), deliveryStatus: 'pending'});
-  const reads: Reads = {list: [], listPage: [], get: []};
+  const reads: Reads = {featured: 0, list: [], listPage: [], get: []};
   const wrap = (repo: TenantRepository): TenantRepository => ({...repo,
+    featuredAvailable: async () => { reads.featured++; return repo.featuredAvailable(); },
     list: async query => { reads.list.push(query); return repo.list(query); },
     listPage: async query => { reads.listPage.push(query); return repo.listPage(query); },
     get: async id => { reads.get.push(id); return repo.get(id); }});
@@ -25,8 +26,8 @@ async function setup() {
   const handler = createHandler(repositories, {decode: async () => { throw new Error('Offline only'); }}, () => start);
   const admin = (path: string, method = 'GET', body?: unknown, tenant = 'A') => handler({path, method, claims: {sub: 'admin', 'custom:tenant_id': tenant, iss: '', aud: '', exp: 0, token_use: 'id'}, body: JSON.stringify(body)});
   const add = async (changes: Partial<VehicleInput> = {}, tenant = 'A') => { const r = await admin('/vehicles', 'POST', {...input, ...changes}, tenant); assert.equal(r.statusCode, 201, r.body); return JSON.parse(r.body).data; };
-  const reset = () => { reads.list = []; reads.listPage = []; reads.get = []; };
-  const noReads = () => { assert.deepEqual(reads, {list: [], listPage: [], get: []}); };
+  const reset = () => { reads.featured = 0; reads.list = []; reads.listPage = []; reads.get = []; };
+  const noReads = () => { assert.deepEqual(reads, {featured: 0, list: [], listPage: [], get: []}); };
   const schemaItems = (body: string) => JSON.parse(body.match(/<script type="application\/ld\+json">(.*?)<\/script>/)![1]).numberOfItems as number;
   return {inner, handler, add, reads, reset, noReads, schemaItems};
 }
@@ -54,7 +55,7 @@ test('vehicle pages resolve one vehicle by point read and stay scoped (#170)', a
   reset();
   const page = await handler({path: `/public/A/site/vehicles/${v.id}`, method: 'GET', sourceIp: 'one'});
   assert.equal(page.statusCode, 200); assert.equal(schemaItems(page.body), 1);
-  assert.deepEqual(reads, {list: [], listPage: [], get: [v.id]});
+  assert.deepEqual(reads, {featured: 0, list: [], listPage: [], get: [v.id]});
   reset();
   const submit = await handler({path: `/public/A/site/vehicles/${v.id}`, method: 'POST', sourceIp: 'form', body: new URLSearchParams({name: 'Shopper', contact: 'shopper@example.com', message: 'Hello'}).toString()});
   assert.equal(submit.statusCode, 200, submit.body);
@@ -81,8 +82,8 @@ test('home page uses one bounded page query; public lists ask for available vehi
   const home = await handler({path: '/public/A/site/', method: 'GET', sourceIp: 'one'});
   assert.equal(home.statusCode, 200);
   assert.deepEqual(reads.list, []);
-  assert.equal(reads.listPage.length, 1);
-  assert.deepEqual([reads.listPage[0].limit, reads.listPage[0].offset, reads.listPage[0].status], [3, 0, 'available']);
+  assert.equal(reads.featured, 1);
+  assert.deepEqual(reads.listPage, []);
   assert.equal((home.body.match(/<article/g) ?? []).length, 3);
   assert.equal(schemaItems(home.body), 3);
   // All fixtures share a creation timestamp, so listPage's page is the first

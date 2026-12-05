@@ -2,10 +2,14 @@ import { effectiveVehiclePhotos, PHOTO_PREP_SKILL, type VehicleView } from '@fre
 import { approvalFields, prepareBackgroundMedia, preparePhotoInputs, reviewHtml, scopeHtml, type PhotoPrepScope, type PrepReview } from './assistant-photo-prep';
 import { escapeHtml as e } from './format';
 import { renderMarkdown } from './markdown';
+import { hydrateStaffPhotos } from './vehicle-photos';
 
-export interface AssistantContext {surface: 'vehicle' | 'contact' | 'lead' | 'deal' | 'vehicles' | 'leads' | 'contacts'; id?: string}
+export interface AssistantContext {surface: 'vehicle' | 'contact' | 'lead' | 'deal' | 'vehicles' | 'leads' | 'contacts' | 'analytics' | 'recon' | 'equity'; id?: string}
 export function assistantContextFromHash(hash: string): AssistantContext | null {
   const path = hash.split('?')[0].replace(/\/$/, '');
+  if (path === '#/analytics') return {surface: 'analytics'};
+  if (path === '#/recon') return {surface: 'recon'};
+  if (path === '#/equity') return {surface: 'equity'};
   if (['#', '#/vehicles'].includes(path)) return {surface: 'vehicles'};
   if (path === '#/leads') {
     const id = new URLSearchParams(hash.split('?')[1]).get('customerId');
@@ -128,6 +132,7 @@ function paint(focus = false, preserveScroll = false): void {
     : '';
   panel.innerHTML = trayHtml(state, turns, pool, busy, draft, skills, prep);
   bindPhotoPrep(panel);
+  hydrateStaffPhotos(panel);
   if (skillsError) { const note = document.createElement('p'); note.className = 'assistant-error'; note.textContent = skillsError; panel.querySelector('.assistant-body')?.prepend(note); }
   document.body.classList.toggle('assistant-dock-open', open);
   panel.inert = !open;
@@ -263,10 +268,17 @@ async function openTray(skillId?: string): Promise<void> {
   await loadSkills();
   if (skillId && open && current === generation && hash === location.hash) await runSkill(skillId);
 }
-export async function askAssistant(text: string): Promise<void> {
-  const current = generation, hash = location.hash;
+export async function assistantIsReady(): Promise<boolean> {
+  await refreshPool();
+  return state === 'ready';
+}
+export async function askAssistant(text: string): Promise<boolean> {
+  const current = generation, hash = location.hash, before = turns.length;
   await openTray();
   if (current === generation && hash === location.hash && open) { draft = text; await send(text); paint(true); }
+  // True only when the turn actually completed with a reply — a busy tray,
+  // a paywall, or an unconfigured model all leave the caller to fall back.
+  return turns.length > before && !!turns.at(-1)?.result;
 }
 export async function commandSkills(): Promise<AssistantSkill[]> {
   await refreshPool();

@@ -1,4 +1,6 @@
 export * from './photo-prep.js';
+import type { ReconStep, ReconTemplate } from './recon.js';
+export * from './recon.js';
 export * from './mcp-grants.js';
 export * from './ideas.js';
 import type { TermsAcceptance } from './legal.js';
@@ -26,7 +28,7 @@ export * from './jacket.js';
 import type { Deal, WorkspaceSettings } from './desking.js';
 export * from './desking.js';
 export type Role = 'admin' | 'staff';
-export interface Tenant { id: string; name: string; createdAt: string; inviteAcceptedAt?: string; address?: string; phone?: string; dealerType?: 'independent' | 'franchise' | 'other' }
+export interface Tenant { id: string; name: string; createdAt: string; inviteAcceptedAt?: string; address?: string; phone?: string; dealerType?: 'independent' | 'franchise' | 'other'; hearAbout?: string; hearAboutPrompt?: string }
 export interface User { id: string; name: string; email?: string }
 export interface Membership { tenantId: string; userId: string; role: Role; active: boolean; version?: number }
 export interface SessionUser { id: string; name: string; email: string | null }
@@ -34,7 +36,7 @@ export interface Session { canManagePilotRequests?: boolean; principal: Principa
 export interface Principal { tenantId: string; userId: string; role: Role }
 export const vehicleStatuses = ['available', 'reserved', 'sold', 'in recon'] as const;
 export type VehicleStatus = typeof vehicleStatuses[number];
-export interface ReconItem { description: string; amount: number }
+export interface ReconItem { description: string; amount: number; stepId?: string }
 /** All money is integer USD cents. Dates stocked are UTC calendar dates. */
 export type VehiclePhotoType = 'image/jpeg' | 'image/png' | 'image/webp';
 export type VehiclePhoto =
@@ -52,6 +54,14 @@ export function vehiclePhotoUrl(photo: VehiclePhoto, tenantId: string, base = ''
   const suffix = size === 'thumb' || (size !== 'display' && photo.derivedFrom) ? `-${size}` : '';
   return `${base}/public/${encodeURIComponent(tenantId)}/photos/${encodeURIComponent(photo.id + suffix)}`;
 }
+/** Authenticated staff variant of vehiclePhotoUrl (#213): the API serves
+ * uploaded photos to the owning tenant's staff for vehicles in any status,
+ * while the public route above stays gated on public visibility. */
+export function staffVehiclePhotoUrl(photo: VehiclePhoto, vehicleId: string, base = '', size: VehiclePhotoSize = 'display'): string {
+  if (photo.source === 'url') return photo.url;
+  const suffix = size === 'thumb' || (size !== 'display' && photo.derivedFrom) ? `-${size}` : '';
+  return `${base}/vehicles/${encodeURIComponent(vehicleId)}/photo-files/${encodeURIComponent(photo.id + suffix)}`;
+}
 export interface VehicleInput {
   photos?: VehiclePhoto[];
   photoUrls?: string[];
@@ -63,12 +73,17 @@ export interface VehicleInput {
 }
 export interface Vehicle extends VehicleInput {
   id: string; tenantId: string; version: number; createdAt: string; updatedAt: string;
+  /** Recon pipeline (#230): server-managed, never accepted from vehicle
+   * writes. Absent on vehicles that have never entered recon. */
+  reconSteps?: ReconStep[];
+  reconStartedAt?: string | null;
+  readyAt?: string | null;
 }
 export interface VehicleView extends Vehicle { agingDays: number; reconTotal: number; photoCount: number; photoUrls: string[] }
 export interface OutboxEvent {
   actorType?: 'agent';
   id: string; tenantId: string; actorId: string; aggregateId: string; aggregateVersion: number;
-  type: 'website-settings.created' | 'website-settings.updated' | 'assistant-billing.updated' | 'assistant-plan.updated' | 'assistant-waitlist.updated' | 'assistant-waitlist.removed' | 'mcp-grant.authorized' | 'mcp-grant.recorded' | 'mcp-grant.revoked' | 'idea.submitted' | 'idea.status_changed' | 'terms-acceptance.created' | 'parts-reservation.created' | 'parts-reservation.updated' | 'privacy-request.created' | 'privacy-request.updated' | 'signature.created' | 'parts-po.created' | 'parts-po.updated' | 'parts-return.created' | 'pricing-matrix.created' | 'pricing-matrix.updated' | 'technician.created' | 'technician.updated' | 'labor-rate.created' | 'labor-rate.updated' | 'invite.created' | 'invite.updated' | 'invite.accepted' | 'part.created' | 'part.updated' | 'parts-sale.created' | 'service-appointment.created' | 'service-appointment.updated' | 'repair-order.created' | 'repair-order.updated' | 'compliance.created' | 'compliance.updated' | 'compliance-check.created' | 'saved-report.created' | 'saved-report.updated' | 'deal-share.created' | 'deal-share.updated' | 'share-response.created' | 'user.added' | 'user.role_changed' | 'user.deactivated' | 'user.reactivated' | 'accounting-lock.created' | 'accounting-lock.updated' | 'bank-reconciliation.created' | 'bank-reconciliation.updated' | 'credit-application.created' | 'credit-application.updated' | 'payoff-quote.created' | 'gl-account.created' | 'gl-account.updated' | 'journal-entry.created' | 'fi-product.created' | 'fi-product.updated' | 'retention.created' | 'retention.updated' | 'document.disposed' | 'mfa.setup' | 'mfa.enabled' | 'mfa.disabled' | 'mfa.reset' | 'mfa.recovery_regenerated' | 'mfa.verified' | 'webhook.created' | 'webhook.updated' | 'feed.configured' | 'feed.generated' | 'migration.imported' | 'vehicle.imported' | 'document.created' | 'document.updated' | 'deal.created' | 'deal.updated' | 'settings.created' | 'settings.updated' | 'vehicle.created' | 'vehicle.updated' | 'vehicle.deleted' | 'tenant.created' | 'customer.created' | 'customer.updated' | 'lead.created' | 'lead.updated' | 'intake.created' | 'intake.updated';
+  type: 'website-settings.created' | 'website-settings.updated' | 'assistant-billing.updated' | 'assistant-plan.updated' | 'assistant-waitlist.updated' | 'assistant-waitlist.removed' | 'mcp-grant.authorized' | 'mcp-grant.recorded' | 'mcp-grant.revoked' | 'idea.submitted' | 'idea.status_changed' | 'terms-acceptance.created' | 'parts-reservation.created' | 'parts-reservation.updated' | 'privacy-request.created' | 'privacy-request.updated' | 'signature.created' | 'parts-po.created' | 'parts-po.updated' | 'parts-return.created' | 'pricing-matrix.created' | 'pricing-matrix.updated' | 'technician.created' | 'technician.updated' | 'labor-rate.created' | 'labor-rate.updated' | 'invite.created' | 'invite.updated' | 'invite.accepted' | 'part.created' | 'part.updated' | 'parts-sale.created' | 'service-appointment.created' | 'service-appointment.updated' | 'repair-order.created' | 'repair-order.updated' | 'compliance.created' | 'compliance.updated' | 'compliance-check.created' | 'saved-report.created' | 'saved-report.updated' | 'deal-share.created' | 'deal-share.updated' | 'share-response.created' | 'user.added' | 'user.role_changed' | 'user.deactivated' | 'user.reactivated' | 'accounting-lock.created' | 'accounting-lock.updated' | 'bank-reconciliation.created' | 'bank-reconciliation.updated' | 'credit-application.created' | 'credit-application.updated' | 'payoff-quote.created' | 'gl-account.created' | 'gl-account.updated' | 'journal-entry.created' | 'fi-product.created' | 'fi-product.updated' | 'retention.created' | 'retention.updated' | 'document.disposed' | 'mfa.setup' | 'mfa.enabled' | 'mfa.disabled' | 'mfa.reset' | 'mfa.recovery_regenerated' | 'mfa.verified' | 'webhook.created' | 'webhook.updated' | 'feed.configured' | 'feed.generated' | 'migration.imported' | 'vehicle.imported' | 'document.created' | 'document.updated' | 'deal.created' | 'deal.updated' | 'settings.created' | 'settings.updated' | 'recon-template.created' | 'recon-template.updated' | 'vehicle.created' | 'vehicle.updated' | 'vehicle.deleted' | 'tenant.created' | 'customer.created' | 'customer.updated' | 'lead.created' | 'lead.updated' | 'intake.created' | 'intake.updated';
   causeId?: string;
   action?: string;
   disposal?: {documentId: string; name: string; type: DealDocument['type']; dealId: string; disposedBy: string; disposedAt: string};
@@ -97,8 +112,8 @@ export interface IntakeCredential extends CrmRecord { kind: 'intake'; hash: stri
 export * from './fi.js';
 import type { FiProduct } from './fi.js';
 export interface Invite extends CrmRecord { kind: 'invite'; name: string; email: string; role: Role; tokenHash: string; expiresAt: string; status: 'pending' | 'revoked' | 'accepted'; closedTokenHash?: string; acceptedAt?: string; acceptedUserId?: string; acceptedName?: string }
-export interface WebsiteSettings extends CrmRecord { kind: 'website-settings'; storeName: string; logoUrl: string; phone: string; address: string; hours: string; about: string; primaryColor: string; storePhotoUrl: string }
-export type CrmEntity = WebsiteSettings | TermsAcceptance | PartsReservation | PrivacyRequest | SignatureRecord | PartsPurchaseOrder | PartsReturn | PricingMatrix | Technician | LaborRate | Invite | Part | PartsSale | ServiceAppointment | RepairOrder | ComplianceRecord | ComplianceCheck | SavedReport | DealShare | ShareResponse | AccountingLock | BankReconciliation | CreditApplication | PayoffQuote | GlAccount | JournalEntry | FiProduct | Customer | Lead | IntakeCredential | Deal | WorkspaceSettings | DealDocument | DocumentRetention;
+export interface WebsiteSettings extends CrmRecord { kind: 'website-settings'; storeName: string; logoUrl: string; phone: string; address: string; hours: string; about: string; primaryColor: string; storePhotoUrl: string; chatEnabled: boolean }
+export type CrmEntity = ReconTemplate | WebsiteSettings | TermsAcceptance | PartsReservation | PrivacyRequest | SignatureRecord | PartsPurchaseOrder | PartsReturn | PricingMatrix | Technician | LaborRate | Invite | Part | PartsSale | ServiceAppointment | RepairOrder | ComplianceRecord | ComplianceCheck | SavedReport | DealShare | ShareResponse | AccountingLock | BankReconciliation | CreditApplication | PayoffQuote | GlAccount | JournalEntry | FiProduct | Customer | Lead | IntakeCredential | Deal | WorkspaceSettings | DealDocument | DocumentRetention;
 export interface LeadView extends Lead { customer: Customer; overdue: boolean }
 export function isOverdue(task: FollowUp, now: Date): boolean { return !task.done && !task.dismissed && Date.parse(task.dueAt) < now.getTime(); }
 export * from './reports.js';
@@ -118,10 +133,22 @@ export * from './ownership.js';
 export * from './reports-p3.js';
 
 export const inventorySizes = ['1-25', '26-50', '51-100', '101-200', '201+'] as const;
+/** Optional signup attribution (#208): stable values stored on records, labels shown in forms and review screens. */
+export const hearAboutOptions = [
+  {value: 'referred', label: 'Referred by another dealer'},
+  {value: 'ai-assistant', label: 'An AI assistant (ChatGPT, Gemini, or similar)'},
+  {value: 'search', label: 'Search (Google, Bing, …)'},
+  {value: 'community', label: 'Community or trade press'},
+  {value: 'invited', label: 'Invited directly'},
+  {value: 'other', label: 'Other'}
+] as const;
+export type HearAboutValue = typeof hearAboutOptions[number]['value'];
+export const hearAboutLabel = (value: string): string => hearAboutOptions.find(option => option.value === value)?.label ?? value;
 export interface AccessRequest {
   id: string; tenantId: string; email: string;
   contactName: string; dealershipName: string;
   phone: string; inventorySize: string; currentDms: string; message: string;
+  hearAbout: string; hearAboutPrompt: string;
   status: 'pending' | 'handled'; handledAt: string | null;
   version: number; createdAt: string; updatedAt: string;
 }

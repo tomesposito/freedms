@@ -10,6 +10,46 @@ export interface EquityMiningEntry {
   tradeAllowance: number; tradePayoff: number; saleNetEquityCents: number; tradeRecorded: boolean;
   estimatedPayoffCents: number | null; payoffBasis: string; termMonths: number | null;
   remainingPayments: number | null; mileageBand: null; reasons: string[];
+  termEndingSoon: boolean; consent: {status: 'unknown' | 'granted' | 'revoked'};
+  repeatBuyer: boolean; servicedRecently: boolean; goneQuiet: boolean;
+  service: {lastVisitAt: string | null; visitsSinceSale: number; recentVisitAt: string | null; recentVisitSameVehicle: boolean | null};
+}
+export interface DeclinedWorkEntry {
+  repairOrderId: string; recommendationId: string;
+  customer: {id: string; name: string}; customerId: string; leadId: string | null;
+  vehicleDescription: string; description: string; status: 'pending' | 'declined';
+  estimatedPriceCents: number; repairOrderDate: string; daysSince: number;
+  consent: {status: 'unknown' | 'granted' | 'revoked'};
+}
+export interface EquityServiceVisit { at: string; vehicleId: string | null }
+/**
+ * Service signals for one sold deal, computed only from the store's own
+ * repair orders and appointments. A visit is an RO's creation time or an
+ * appointment's scheduled start; no-show and future appointments are not
+ * visits (the caller filters them out).
+ */
+export function equityServiceSignals(input: {
+  saleDate: string; monthsOwned: number; vehicleAgeYears: number | null; vehicleId: string;
+  visits: EquityServiceVisit[]; soldDealCount: number; anyTradeRecorded: boolean; now: Date;
+}) {
+  const nowMs = input.now.getTime(), saleMs = Date.parse(input.saleDate);
+  const past = input.visits.filter(v => Date.parse(v.at) <= nowMs).sort((a, b) => a.at.localeCompare(b.at));
+  const sinceSale = past.filter(v => Date.parse(v.at) >= saleMs);
+  const recentStart = nowMs - 90 * 86400000;
+  const recent = past.filter(v => Date.parse(v.at) >= recentStart);
+  const recentVisitAt = recent.length ? recent[recent.length - 1].at : null;
+  const recentVisitSameVehicle = recent.length ? recent.some(v => v.vehicleId !== null && v.vehicleId === input.vehicleId) : null;
+  const servicedRecently = recent.length > 0 && ((input.vehicleAgeYears !== null && input.vehicleAgeYears >= 6) || input.monthsOwned >= 36);
+  const goneQuiet = input.monthsOwned >= 18 && sinceSale.length === 0;
+  const reasons: string[] = [];
+  if (servicedRecently) reasons.push(recentVisitSameVehicle
+    ? `Serviced here in the last 90 days: the visit on ${recentVisitAt!.slice(0, 10)} was for this car, and the car bought here is ${input.vehicleAgeYears ?? 'of unknown age'} years old and owned ${input.monthsOwned} months (thresholds: 6 years old or 36 months owned).`
+    : `Serviced here in the last 90 days: a visit on ${recentVisitAt!.slice(0, 10)} is on this customer's record (not recorded as this car), and the car bought here is ${input.vehicleAgeYears ?? 'of unknown age'} years old and owned ${input.monthsOwned} months (thresholds: 6 years old or 36 months owned).`);
+  if (goneQuiet) reasons.push(`No service visit in our records since the sale on ${input.saleDate.slice(0, 10)} — this is based on missing visits in our records only; they may be servicing elsewhere.`);
+  return {
+    service: {lastVisitAt: past.length ? past[past.length - 1].at : null, visitsSinceSale: sinceSale.length, recentVisitAt, recentVisitSameVehicle},
+    servicedRecently, goneQuiet, repeatBuyer: input.soldDealCount >= 2 || input.anyTradeRecorded, reasons,
+  };
 }
 /** UTC month arithmetic clamps the day to the destination month's final day. */
 export function addOwnershipMonths(value: string, months: number): string {
@@ -54,6 +94,9 @@ export function ownershipSignals(deal: Deal, vehicle: Vehicle | undefined, now: 
   const reasons: string[] = [];
   if (monthsOwned >= 35) reasons.push(`Owned ${monthsOwned} whole months since ${sold}: ownership trade window starts at 35 months.`);
   if (termMonths !== null && monthsOwned >= termMonths) reasons.push(`${deal.type === 'lease' ? 'Lease' : 'Finance'} term of ${termMonths} months has ended after ${monthsOwned} months; ${remainingPayments} scheduled payments remain.`);
+  // Proximity: 1-6 scheduled payments left. Disjoint from the ended rule above (remaining = 0 there).
+  const termEndingSoon = remainingPayments !== null && remainingPayments >= 1 && remainingPayments <= 6;
+  if (termEndingSoon) reasons.push(`${remainingPayments} scheduled payments left on a ${termMonths}-month ${deal.type === 'lease' ? 'lease' : 'finance'} term from ${sold}: term ending soon (6 or fewer payments left).`);
   if (vehicleAgeYears !== null && vehicleAgeYears >= 8 && monthsOwned >= 24) reasons.push(`Vehicle is ${vehicleAgeYears} years old and owned ${monthsOwned} months (thresholds: 8 years and 24 months).`);
-  return {saleDate: sold, monthsOwned, vehicleAgeYears, termMonths, remainingPayments, estimatedPayoffCents, payoffBasis, reasons};
+  return {saleDate: sold, monthsOwned, vehicleAgeYears, termMonths, remainingPayments, estimatedPayoffCents, payoffBasis, reasons, termEndingSoon};
 }

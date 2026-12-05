@@ -57,9 +57,11 @@ test('marketing image references match immutable packaged assets and pilot links
       assert.equal(config.capture_pageleave, false);
       assert.equal(config.autocapture, false);
       assert.equal(config.person_profiles, 'never');
-      // Anonymous pageview counting (#175): memory-only persistence means the
-      // SDK distinct_id lives only for this page load and is never written to
-      // localStorage or a cookie, so visits cannot be linked across loads.
+      // No-persistent-identifier pageview counting (#175): memory-only
+      // persistence means the SDK does not store its distinct_id across
+      // page loads — it is never written to localStorage or a cookie. That
+      // is the whole guarantee: the analytics endpoint still sees the
+      // request IP, as any web server does.
       assert.equal(config.persistence, 'memory', `${url.pathname}: persistence must be memory-only`);
       assert.ok(!/persistence:\s*'(localStorage|cookie)/.test(snippet), `${url.pathname}: snippet must not opt into durable persistence`);
       assert.equal(config.disable_session_recording, true);
@@ -69,7 +71,7 @@ test('marketing image references match immutable packaged assets and pilot links
         distinct_id: 'anonymous-id',
         $process_person_profile: false,
         $current_url: 'https://freedms.co/',
-        $referrer: 'https://example.com/',
+        $referrer: 'https://example.com',
       };
       const event = config.before_send({event: '$pageview', properties: {
         ...properties,
@@ -78,6 +80,35 @@ test('marketing image references match immutable packaged assets and pilot links
         $browser: 'unneeded metadata',
       }});
       assert.deepEqual({...event.properties}, properties);
+      // #222: a referrer path can carry an identifier (a tokenized or
+      // per-user path), so only its origin may reach PostHog.
+      const tokenized = config.before_send({event: '$pageview', properties: {
+        ...properties,
+        $referrer: 'https://example.com/invite/secret-token?x=1#y',
+      }});
+      assert.equal(tokenized.properties.$referrer, 'https://example.com');
+      assert.ok(!JSON.stringify(tokenized.properties).includes('secret-token'));
+      // A non-URL referrer (PostHog's $direct marker) forwards nothing.
+      const direct = config.before_send({event: '$pageview', properties: {
+        ...properties,
+        $referrer: '$direct',
+      }});
+      assert.equal(direct.properties.$referrer, undefined);
+      // Userinfo is not part of an origin: a referrer carrying it (or any
+      // malformed host) forwards nothing rather than a partial match.
+      for (const bad of ['https://alice@example.com/invite', 'https://bad host/path']) {
+        const event = config.before_send({event: '$pageview', properties: {
+          ...properties,
+          $referrer: bad,
+        }});
+        assert.equal(event.properties.$referrer, undefined, bad);
+      }
+      // A port is part of an origin and survives.
+      const ported = config.before_send({event: '$pageview', properties: {
+        ...properties,
+        $referrer: 'http://localhost:8080/some/path',
+      }});
+      assert.equal(ported.properties.$referrer, 'http://localhost:8080');
     }
     assert.ok(html.includes('https://app.freedms.co/'));
     assert.ok(html.includes('invite-only'));
@@ -167,7 +198,8 @@ function accessHarness(fetchRequest, challenge = false) {
   const panel = () => ({hidden: true, scrollIntoView() { this.scrolled = true; }, focus() { this.focused = true; }});
   const error = panel(), success = panel();
   let resets = 0;
-  const form = {hidden: false, querySelector: selector => selector === '.cf-turnstile' ? (challenge ? {} : null) : button, addEventListener: (name, handler) => { submit = handler; }};
+  const hearAbout = {addEventListener: () => {}};
+  const form = {hidden: false, querySelector: selector => selector === '.cf-turnstile' ? (challenge ? {} : null) : selector === '[name="hearAbout"]' ? hearAbout : button, addEventListener: (name, handler) => { submit = handler; }};
   const fields = Object.fromEntries(['contactName', 'dealershipName', 'email', 'phone', 'inventorySize', 'currentDms', 'message', 'website'].map(key => [key, `value-${key}`]));
   runInNewContext(accessScript, {
     document: {getElementById: id => ({'access-form': form, 'access-error': error, 'access-success': success})[id]},

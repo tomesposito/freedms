@@ -34,7 +34,7 @@ async function setup() {
     const r = await request(path, query, tenant, method, body); assert.ok(r.statusCode < 300, r.body); return JSON.parse(r.body).data;
   };
   const {customer} = await json('/customers', 'POST', {name: 'Buyer, "Pat"', phone: '', email: '', address: '', notes: '', consent: {status: 'unknown', timestamp: null, source: ''}});
-  const vehicle = async (stockNumber: string, days = 0, cost = 700000, recon = 50000) => json('/vehicles', 'POST', {mileage: null, stockNumber, vin: '1HGCM82633A004352', year: 2019, make: 'Honda, "Special"', model: 'Accord', trim: 'EX', status: 'available', listPrice: 1000000, cost, reconCosts: [{description: 'Repair', amount: recon}], dateStocked: new Date(clock.getTime() - days * 86400000).toISOString().slice(0, 10), location: '', notes: ''});
+  const vehicle = async (stockNumber: string, days = 0, cost = 700000, recon = 50000, status: Vehicle['status'] = 'available') => json('/vehicles', 'POST', {mileage: null, stockNumber, vin: '1HGCM82633A004352', year: 2019, make: 'Honda, "Special"', model: 'Accord', trim: 'EX', status, listPrice: 1000000, cost, reconCosts: [{description: 'Repair', amount: recon}], dateStocked: new Date(clock.getTime() - days * 86400000).toISOString().slice(0, 10), location: '', notes: ''});
   const sell = async (date: string, index: number) => {
     clock = new Date(`${date}T23:59:59Z`);
     const v = await vehicle(`S${index}`);
@@ -45,7 +45,8 @@ async function setup() {
     return json<DealView>(`/deals/${d.id}`, 'PUT', {version: d.version, status: 'sold'});
   };
   const reset = () => { clock = new Date('2026-10-20T12:00:00Z'); };
-  return {request, json, vehicle, sell, reset, repositories, handler, customer};
+  const setClock = (date: string) => { clock = new Date(`${date}T23:59:59Z`); };
+  return {request, json, vehicle, sell, reset, setClock, repositories, handler, customer};
 }
 
 test('inventory report reconciles every aging boundary, costs, ordering and CSV from JSON', async () => {
@@ -522,4 +523,135 @@ test('sales trend rejects excessive literal ranges but aggregates open ranges by
   const daily = await salesReport(t.repositories.forTenant('A'), {from: null, to: null});
   assert.equal(daily.trendGranularity, 'day');
   assert.deepEqual(daily.trend, [{date: '2026-10-19', count: 1}, {date: '2026-10-20', count: 1}]);
+});
+
+test('lot analytics reconciles Reports, applies sample gates and isolates tenants', async () => {
+  const s = await setup();
+  await s.vehicle('aged', 100);
+  const read = () => s.json('/reports/analytics');
+  for (const [i,date] of ['2026-01-01','2026-07-23','2026-09-21','2026-10-01','2026-10-20'].entries()) {
+    await s.sell(date,i); s.reset();
+    const a = await read(), n=i+1;
+    assert.equal(a.segments.value.rows.length,n>=3?1:0);
+    if(n>=3) assert.equal(a.segments.value.rows[0].medianDays,n>=5?0:null);
+    assert.equal(a.aging.value.rows[0].suggestedPrice,n>=5?800003:null);
+    assert.equal(a.sales.value.medianDays,n>=5?0:null);
+    assert.equal(a.turn.value.rate,null);
+  }
+  const a = await read();
+  for (const [key,from] of [['last30','2026-09-21'],['last90','2026-07-23']]) {
+    const {totals} = await s.json('/reports/sales','GET',undefined,{from,to:'2026-10-20'});
+    assert.deepEqual(a.sales.value[key],{dealsSold:totals.dealsSold,totalFrontGross:totals.totalFrontGross});
+  }
+  assert.deepEqual(a.inventory.value.buckets,(await s.json('/reports/inventory')).buckets);
+  for(let i=5;i<10;i++) await s.sell('2026-10-20',i);
+  s.reset();
+  assert.ok((await read()).turn.value.rate>0);
+  const empty = await s.json('/reports/analytics','GET',undefined,{},'B');
+  assert.deepEqual(empty.aging.value.rows,[]);
+  assert.equal(empty.sales.value.count,0);
+  assert.equal((await s.request('/reports/analytics',{},'A','POST')).statusCode,405);
+});
+
+test('lot analytics pricing dedupes aging, gates families at 5 sales and sets stocking guidance', async () => {
+  const s = await setup();
+  let seq = 0;
+  const mkVehicle = (stockNumber: string, make: string, model: string, listPrice: number, dateStocked: string) =>
+    s.json('/vehicles', 'POST', {mileage: null, stockNumber, vin: '1HGCM82633A004352', year: 2020, make, model, trim: 'EX', status: 'available', listPrice, cost: 700000, reconCosts: [], dateStocked, location: '', notes: ''});
+  const mkSale = async (make: string, model: string, price: number, sold: string, daysToSell: number) => {
+    s.setClock(sold);
+    const stocked = new Date(Date.parse(sold) - daysToSell * 86400000).toISOString().slice(0, 10);
+    const v = await mkVehicle(`SALE-${++seq}`, make, model, price, stocked);
+    let d: DealView = await s.json('/deals', 'POST', {vehicleId: v.id, customerId: s.customer.id, type: 'finance'});
+    const pid = `p${seq}`;
+    d = await s.json(`/deals/${d.id}`, 'PUT', {version: d.version, status: 'approved', docFee: 0,
+      pencils: [...d.pencils, {...d.pencils[0], id: pid, price, name: 'Working'}], workingPencilId: pid,
+      trade: {year: '2010', make: 'Trade', model: 'Car', vin: '', allowance: 0, actualCashValue: 0, payoff: 0}});
+    await s.json(`/deals/${d.id}`, 'PUT', {version: d.version, status: 'sold'});
+    s.reset();
+  };
+  // Ford F-150 family: median 3200000, highest 3400000, median 50 days; 2 of 5 sold in 90 days.
+  for (const [price, sold, days] of [[3000000, '2026-03-02', 30], [3100000, '2026-04-10', 40], [3200000, '2026-05-20', 50], [3300000, '2026-09-01', 60], [3400000, '2026-10-01', 70]] as const)
+    await mkSale('Ford', 'F-150', price, sold, days);
+  // Honda CR-V family: median = highest 2400000, median 10 days; all 5 sold in 90 days.
+  for (const sold of ['2026-08-01', '2026-08-15', '2026-09-01', '2026-09-15', '2026-10-01']) await mkSale('Honda', 'CR-V', 2400000, sold, 10);
+  // Nissan Rogue family stops at 4 sales: never decidable, never a guidance proposal.
+  for (const sold of ['2026-09-01', '2026-09-05', '2026-09-10', '2026-09-15']) await mkSale('Nissan', 'Rogue', 1500000, sold, 20);
+  // Toyota / Jeep / Subaru: 5 sales, 3 in 90 days, flat prices and 20 days to sell.
+  for (const [make, model] of [['Toyota', 'Camry'], ['Jeep', 'Grand Cherokee'], ['Subaru', 'Outback']] as const)
+    for (const sold of ['2026-03-01', '2026-04-01', '2026-08-10', '2026-09-10', '2026-10-10']) await mkSale(make, model, 2000000, sold, 20);
+  // Ram: 5 sales, none in 90 days.
+  for (const sold of ['2026-03-01', '2026-03-05', '2026-03-10', '2026-03-15', '2026-03-20']) await mkSale('Ram', '1500', 2000000, sold, 20);
+  const reprice = await mkVehicle('P-REPRICE', 'Ford', 'F-150', 3500000, '2026-09-12');
+  const dedup = await mkVehicle('P-DEDUP', 'Ford', 'F-150', 3500000, '2026-07-21');
+  await mkVehicle('P-MID', 'Ford', 'F-150', 3300000, '2026-10-10');
+  const hold = await mkVehicle('P-HOLD', 'Honda', 'CR-V', 2300000, '2026-08-31');
+  await mkVehicle('P-THIN', 'Nissan', 'Rogue', 9999900, '2026-10-15');
+  for (let i = 0; i < 3; i++) await mkVehicle(`T-${i}`, 'Toyota', 'Camry', 2000000, '2026-10-15');
+  await mkVehicle('J-0', 'Jeep', 'Grand Cherokee', 2000000, '2026-10-15');
+  for (let i = 0; i < 4; i++) await mkVehicle(`U-${i}`, 'Subaru', 'Outback', 2000000, '2026-10-15');
+  await mkVehicle('R-0', 'Ram', '1500', 2000000, '2026-10-15');
+  const a = await s.json('/reports/analytics');
+  const pricing = a.pricing.value;
+  assert.equal(pricing.decidableFamilies, 6);
+  assert.equal(pricing.total, 2);
+  assert.equal(pricing.coveredAbove, 1);
+  const byId: Map<string, any> = new Map(pricing.rows.map((r: any) => [r.id, r]));
+  assert.equal(byId.get(reprice.id)?.kind, 'reprice');
+  assert.equal(byId.get(reprice.id)?.suggestedPrice, 3200000);
+  assert.equal(byId.get(reprice.id)?.familyHighestPrice, 3400000);
+  assert.equal(byId.get(reprice.id)?.familyMedianPrice, 3200000);
+  assert.equal(byId.get(hold.id)?.kind, 'hold');
+  assert.equal(byId.get(hold.id)?.suggestedPrice, null);
+  assert.ok(!byId.has(dedup.id), 'aged vehicle must not repeat in pricing');
+  assert.ok(a.aging.value.rows.some((r: any) => r.id === dedup.id), 'aged vehicle stays in the aging list');
+  assert.ok(pricing.rows.every((r: any) => r.familySales >= 5), 'no proposal from a family under 5 sales');
+  const makes: Map<string, any> = new Map(a.segments.value.rows.map((r: any) => [r.make, r]));
+  assert.equal(makes.get('Ford')?.daysSupply, 135);
+  assert.equal(makes.get('Ford')?.guidance, 'dont-stock-more');
+  assert.equal(makes.get('Honda')?.daysSupply, 18);
+  assert.equal(makes.get('Honda')?.guidance, 'stock-more');
+  assert.equal(makes.get('Nissan')?.daysSupply, 23);
+  assert.equal(makes.get('Nissan')?.guidance, null, 'guidance needs 5 sales even when supply is under 30');
+  assert.equal(makes.get('Toyota')?.guidance, 'about-right');
+  assert.equal(makes.get('Jeep')?.daysSupply, 30);
+  assert.equal(makes.get('Jeep')?.guidance, 'about-right', 'exactly 30 days of supply is about right');
+  assert.equal(makes.get('Subaru')?.daysSupply, 120);
+  assert.equal(makes.get('Subaru')?.guidance, 'about-right', 'exactly 120 days of supply is about right');
+  assert.equal(makes.get('Ram')?.daysSupply, null);
+  assert.equal(makes.get('Ram')?.guidance, 'no-sales');
+  const empty = await s.json('/reports/analytics', 'GET', undefined, {}, 'B');
+  assert.deepEqual(empty.pricing.value, {rows: [], total: 0, coveredAbove: 0, decidableFamilies: 0});
+});
+
+test('lot analytics pricing stays thin until a family reaches 5 sales', async () => {
+  const s = await setup();
+  await s.vehicle('only', 10);
+  for (let i = 0; i < 4; i++) { await s.sell('2026-10-20', i); s.reset(); }
+  let pricing = (await s.json('/reports/analytics')).pricing.value;
+  assert.equal(pricing.decidableFamilies, 0);
+  assert.deepEqual(pricing.rows, []);
+  await s.sell('2026-10-20', 4); s.reset();
+  pricing = (await s.json('/reports/analytics')).pricing.value;
+  assert.equal(pricing.decidableFamilies, 1);
+});
+
+test('analytics bounds the combined queue, counts recon from 30 days in recon and keeps same-day sales out of turn', async () => {
+  const s = await setup();
+  // Seeded directly so the car carries a recon start 30 days back (#232:
+  // the recon queue gate runs on the recon clock, not dateStocked).
+  const reconVehicle: Vehicle = {id: 'veh-recon-30', tenantId: 'A', version: 1, createdAt: '2026-09-20T12:00:00Z', updatedAt: '2026-09-20T12:00:00Z', mileage: null, stockNumber: 'recon', vin: '1HGCM82633A004352', year: 2019, make: 'Honda, "Special"', model: 'Accord', trim: 'EX', status: 'in recon', listPrice: 1000000, cost: 700000, reconCosts: [{description: 'Repair', amount: 50000}], dateStocked: '2026-09-20', location: '', notes: '', reconStartedAt: '2026-09-20', readyAt: null, reconSteps: []};
+  await s.repositories.forTenant('A').create(reconVehicle, {id: 'evt-recon-30', tenantId: 'A', actorId: 'userA', aggregateId: 'veh-recon-30', aggregateVersion: 1, type: 'vehicle.created', occurredAt: '2026-09-20T12:00:00Z', deliveryStatus: 'pending'});
+  const read = () => s.json('/reports/analytics');
+  assert.equal((await read()).aging.value.rows[0].kind,'recon');
+  await s.vehicle('younger',60);
+  for(let i=0;i<51;i++) await s.vehicle('old-'+i,61+i);
+  const queue=(await read()).aging.value;
+  assert.equal(queue.total,52);
+  assert.equal(queue.rows.length,50);
+  assert.equal(queue.rows[0].days,111);
+  for(let i=0;i<10;i++) await s.sell('2026-10-20',i);
+  const a=await read();
+  assert.equal(a.turn.value.rate,null);
+  assert.equal(a.sales.value.grossPerDay,Math.round(a.sales.value.last30.totalFrontGross/10));
 });

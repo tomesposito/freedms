@@ -1,7 +1,10 @@
-import { clearVehiclePhotoParts, preparePhotoApproval, projectedPhotoUrls, readVehiclePhotoUpload, removeVehiclePhotos, requireVehiclePhotoStore, selectVehiclePhotos, stageVehiclePhotoPart, VEHICLE_PHOTO_BODY_LIMIT, vehiclePhotoBase, vehiclePhotoPartKeys } from './vehicle-photos.js';
-import { createDealerSiteHandler, websiteSettings } from './dealer-site.js';
-import { createPublicInventoryHandler } from './public-inventory.js';
+import { clearVehiclePhotoParts, preparePhotoApproval, projectedPhotoUrls, publicBaseUrl, readVehiclePhotoUpload, removeVehiclePhotos, requireVehiclePhotoStore, selectVehiclePhotos, serveVehiclePhoto, stageVehiclePhotoPart, VEHICLE_PHOTO_BODY_LIMIT, vehiclePhotoBase, vehiclePhotoPartKeys } from './vehicle-photos.js';
+import { createDealerSiteHandler, websiteSettings, type RateLimitBuckets as DealerRateLimitBuckets } from './dealer-site.js';
+import { createPublicInventoryHandler, type RateLimitBuckets as PublicRateLimitBuckets } from './public-inventory.js';
+export interface SharedRateLimitBuckets { dealerSite?: DealerRateLimitBuckets; publicInventory?: PublicRateLimitBuckets }
 import { searchRecords } from './repository.js';
+import { enterRecon, reconTemplate, reconTemplateSteps, reconVehicle } from './recon.js';
+import { reconBoard } from './recon-board.js';
 import { assistantSkillsEndpoint } from './assistant-skills.js';
 import { billingAction, billingReturnUrl, stripeWebhook } from './assistant-stripe.js';
 import { UnconfiguredStripeBilling, type StripeBilling } from './stripe.js';
@@ -68,10 +71,11 @@ export function parseBody(body?: string, limit = 64 * 1024): Record<string, unkn
   if (!body || Buffer.byteLength(body) > limit) throw invalid(`A JSON body of at most ${limit} bytes is required.`);
   try { return object(JSON.parse(body)); } catch (error) { if (error instanceof ApiError) throw error; throw invalid('Invalid JSON body.'); }
 }
-export function createHandler(repositories: RepositoryFactory, decoder: VinDecoder, now = () => new Date(), documents?: DocumentStore, provider: QuickEntryProvider = new UnconfiguredProvider(), vendor: AnalyticsVendor = analyticsFromEnv({}), webhookSender: WebhookSender | undefined = undefined, options: {oauth?: McpOAuth; stripe?: StripeBilling; appBaseUrl?: string; assistantSeedLocalPlan?: boolean; assistantProvider?: AssistantProvider; photoPrepImageEditor?: PhotoPrepImageEditor; assistantEntitlement?: AssistantEntitlement; registration?: RegistrationConfig; pilotOperator?: PilotOperator; hosted?: boolean; mcp?: McpConfig; mail?: AccessRequestMail; turnstile?: TurnstileVerifier} = {}) {
+export function createHandler(repositories: RepositoryFactory, decoder: VinDecoder, now = () => new Date(), documents?: DocumentStore, provider: QuickEntryProvider = new UnconfiguredProvider(), vendor: AnalyticsVendor = analyticsFromEnv({}), webhookSender: WebhookSender | undefined = undefined, options: {oauth?: McpOAuth; stripe?: StripeBilling; appBaseUrl?: string; assistantSeedLocalPlan?: boolean; assistantProvider?: AssistantProvider; photoPrepImageEditor?: PhotoPrepImageEditor; assistantEntitlement?: AssistantEntitlement; registration?: RegistrationConfig; pilotOperator?: PilotOperator; hosted?: boolean; mcp?: McpConfig; mail?: AccessRequestMail; turnstile?: TurnstileVerifier; rateLimitBuckets?: SharedRateLimitBuckets} = {}) {
   const photoBase = vehiclePhotoBase(options.appBaseUrl);
-  const publicInventory = createPublicInventoryHandler(documents, photoBase);
-  const dealerSite = createDealerSiteHandler(photoBase);
+  const publicBase = publicBaseUrl(options.appBaseUrl);
+  const publicInventory = createPublicInventoryHandler(documents, photoBase, publicBase, options.rateLimitBuckets?.publicInventory);
+  const dealerSite = createDealerSiteHandler(photoBase, {provider: options.assistantProvider ?? new UnconfiguredAssistantProvider(), seedLocalPlan: options.assistantSeedLocalPlan === true && !options.hosted}, options.rateLimitBuckets?.dealerSite);
   const sender = options.hosted ? guardHostedWebhookSender(webhookSender ?? hostedWebhookSender()) : webhookSender ?? fetchWebhookSender;
   const postCommit = async (repo: TenantRepository, defer = false) => {
     try {
@@ -142,6 +146,12 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
       const photoRoute = /^\/vehicles\/([^/]+)\/photos$/.exec(path);
       const execute = async (): Promise<ApiResponse> => {
         if (path === '/settings/website') return websiteSettings(request, principal, repo, now());
+        if (path === '/settings/recon-template') return reconTemplate(request, principal, repo, now());
+        if (path === '/recon/board') {
+          if (method !== 'GET') throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
+          onlyKeys(request.query ?? {}, []);
+          return response(200, {data: await reconBoard(repo, now())});
+        }
         if (!sandboxAllowed && path.startsWith('/assistant/') &&
             !(path === '/assistant/admin' && method === 'GET') &&
             !(path === '/assistant/admin/waitlist' && ['POST', 'DELETE'].includes(method))) throw sandboxDenied();
@@ -223,7 +233,7 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
         if (/^\/quick-entry(\/|$)/.test(path)) return await quickEntry(request, principal, repository, now(), provider);
         if (/^\/fi-products(\/|$)/.test(path)) return await fiProducts(request, principal, repository, now(), request.agent);
         if (path === '/credit-applications') return await listCreditApplications(request, principal, repo);
-        if (/^\/feeds(\/|$)/.test(path)) return await feeds(request, principal, repo, now(), photoBase);
+        if (/^\/feeds(\/|$)/.test(path)) return await feeds(request, principal, repo, now(), photoBase, publicBase);
         if (/^\/reports\/(technicians|departments|forecasts)([/.]|$)/.test(path)) return await reportsP3(request, repository, now());
         if (/^\/reports\/(turn|fi|custom|saved)([/.]|$)/.test(path)) return await reportsP2(request, principal, repo, now());
         if (/^\/reports(\/|$)/.test(path)) return await reports(request, repository, now(), record);
@@ -287,6 +297,26 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
           await clearVehiclePhotoParts(store, keys);
           return response(201, {data: view(vehicle, date, photoBase)});
         }
+        // Staff photo reads (#213): authenticated and tenant-scoped, so a
+        // vehicle's uploaded photos stay visible to its own dealership's
+        // staff in any status, while the public route keeps its
+        // available-only gate. Read-only; requireWrite does not apply.
+        const staffPhotoRoute = /^\/vehicles\/([^/]+)\/photo-files\/([\w-]{1,128})$/.exec(path);
+        if (staffPhotoRoute) {
+          if (method !== 'GET') throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
+          return serveVehiclePhoto(repository, staffPhotoRoute[2], documents?.forTenant(principal.tenantId),
+            {staff: true, vehicleId: requireId(staffPhotoRoute[1])});
+        }
+        // Recon pipeline (#230): start stamps reconStartedAt and copies the
+        // tenant template; step moves are versioned, audited writes.
+        const reconStartRoute = /^\/vehicles\/([^/]+)\/recon\/start$/.exec(path);
+        const reconStepRoute = /^\/vehicles\/([^/]+)\/recon\/steps\/([^/]+)$/.exec(path);
+        if (reconStartRoute || reconStepRoute) {
+          if (method !== 'POST') throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
+          requireWrite(principal, method);
+          const updated = await reconVehicle(request, principal, repo, date, requireId((reconStartRoute ?? reconStepRoute)![1]), reconStepRoute ? requireId(reconStepRoute[2]) : undefined);
+          return response(200, {data: view(updated, date, photoBase)});
+        }
         if (path !== '/vehicles' && !/^\/vehicles\/[^/]+$/.test(path)) throw new ApiError(404, 'NOT_FOUND', 'Endpoint not found.');
         const id = path === '/vehicles' ? undefined : requireId(path.split('/')[2]);
         if (method === 'GET') {
@@ -305,6 +335,8 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
           const {photos, ...fields} = body;
           const input = vehicleInput(fields, date);
           const vehicle: Vehicle = {...input, id: randomUUID(), tenantId: principal.tenantId, version: 1, createdAt: date.toISOString(), updatedAt: date.toISOString()};
+          if (input.status === 'in recon') Object.assign(vehicle, enterRecon(vehicle, await reconTemplateSteps(repository), date.toISOString().slice(0, 10)));
+          if (vehicle.reconCosts.some(item => item.stepId && !(vehicle.reconSteps ?? []).some(s => s.id === item.stepId))) throw invalid('A recon cost line must link to a step on this vehicle.');
           if (photos !== undefined) { vehicle.photos = selectVehiclePhotos(photos); vehicle.photoUrls = projectedPhotoUrls(vehicle, photoBase); }
           await repository.create(vehicle, event('vehicle.created', vehicle.id, 1));
           return response(201, {data: view(vehicle, date, photoBase)});
@@ -323,7 +355,7 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
         if (prepared) {
           onlyKeys(body, ['version', 'photoPrep']);
           const {id: _id, tenantId: _tenant, version: _existingVersion, createdAt: _created, updatedAt: _updated,
-            photos: _photos, photoUrls: _urls, ...current} = existing;
+            photos: _photos, photoUrls: _urls, reconSteps: _steps, reconStartedAt: _started, readyAt: _ready, ...current} = existing;
           Object.assign(fields, current, prepared.fields);
         }
         const vehicle: Vehicle = {...vehicleInput(fields, date), ...(fields.photoUrls === undefined && existing.photoUrls ? {photoUrls: existing.photoUrls} : {}), ...(fields.listingDescription === undefined && existing.listingDescription !== undefined ? {listingDescription: existing.listingDescription} : {}), id: existing.id, tenantId: principal.tenantId, version: expected + 1, createdAt: existing.createdAt, updatedAt: date.toISOString()};
@@ -341,6 +373,27 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
             });
           }
         }
+        // Recon fields are server-managed (#230): a normal edit preserves
+        // them; only status transitions stamp them.
+        if (existing.reconSteps) vehicle.reconSteps = existing.reconSteps;
+        if (existing.reconStartedAt !== undefined) vehicle.reconStartedAt = existing.reconStartedAt;
+        if (existing.readyAt !== undefined) vehicle.readyAt = existing.readyAt;
+        const reconToday = date.toISOString().slice(0, 10);
+        if (existing.status !== 'in recon' && vehicle.status === 'in recon') {
+          if (existing.readyAt) {
+            // A car that finished recon and comes back starts a fresh run:
+            // a new template copy, a new start date, no ready date.
+            const fresh = enterRecon({...vehicle, reconSteps: undefined, reconStartedAt: null, readyAt: null}, await reconTemplateSteps(repository), reconToday);
+            vehicle.reconSteps = fresh.reconSteps; vehicle.reconStartedAt = fresh.reconStartedAt; vehicle.readyAt = null;
+          } else if (!vehicle.reconSteps?.length) Object.assign(vehicle, enterRecon(vehicle, await reconTemplateSteps(repository), reconToday));
+        }
+        // Leaving to available stamps readyAt only when the pipeline is
+        // finished (or was never started): a car pulled out mid-pipeline is
+        // not recorded as ready.
+        if (existing.status === 'in recon' && vehicle.status === 'available' && vehicle.reconStartedAt && !vehicle.readyAt
+          && (!vehicle.reconSteps?.length || vehicle.reconSteps.every(s => s.state === 'done' || s.state === 'skipped'))) vehicle.readyAt = reconToday;
+        // Cost lines may only link to this vehicle's own steps.
+        if (vehicle.reconCosts.some(item => item.stepId && !(vehicle.reconSteps ?? []).some(s => s.id === item.stepId))) throw invalid('A recon cost line must link to a step on this vehicle.');
         if (vehicle.photos) vehicle.photoUrls = projectedPhotoUrls(vehicle, photoBase);
         const store = prepared?.uploads.length ? requireVehiclePhotoStore(documents, principal.tenantId) : undefined;
         try {

@@ -1,3 +1,4 @@
+import { assembleFeedRun, splitFeedRun, type FeedDestinationSnapshot } from './feed-snapshot.js';
 import type { MigrationImport } from '@freedms/shared';
 import { assertMigrationCommit, migrationHistoryEntry } from './repository.js';
 import { WEBHOOK_DRAIN_PAGE_SIZE, webhookCandidates, type WebhookDrainScope } from './repository.js';
@@ -15,9 +16,9 @@ import type { FeedConfig, FeedRun } from '@freedms/shared';
 import type { InventoryImport, AnalyticsRecord, QuickEntryUsage } from '@freedms/shared';
 import type { Customer, CrmEntity, Invite, Membership, OutboxEvent, Tenant, User, Vehicle } from '@freedms/shared';
 import { assertBillingLink, type AssistantBillingLink, assertAssistantCommit, assertAssistantPlan, assertAssistantWaitlist, assertAssistantWaitlistRemoved, assertAssistantCycle, assertAssistantLedger, assertMcpGrant, assertIdea, assertMfa, assertWebhookEndpoint, assertFeedConfig, assertVehicleWrites, assertCrmWrites, assertEvent, assertScope, matches, commandSearchSelection, vehiclePage, leadPage, countLeads, serviceBoardKinds, serviceBoardSelection, salesReportSelection, forecastSelection, accountingBalanceSelection, type ForecastRows, type LeadPage, type RepositoryFactory, type TenantRepository } from './repository.js';
-import { conflict, requireId, requireCycleStart } from './errors.js';
+import { ApiError, conflict, requireId, requireCycleStart } from './errors.js';
 const forecastKinds = new Set<CrmEntity['kind']>(['deal', 'service-appointment', 'part', 'parts-sale', 'repair-order']);
-interface State { billingLink?: AssistantBillingLink; stripeReceipts: Set<string>; assistantPlan?: AssistantPlan; assistantWaitlist?: AssistantWaitlistEntry; assistantCycles: Map<string, AssistantCycle>; assistantLedger: Map<string, AssistantLedgerEntry>; mcpGrants: Map<string, McpGrant>; mcpRegistrations: Map<string, McpRegistration>; mcpAttempts: Map<string, {bucket: number; count: number}>; ideas: Map<string, Idea>; accessRequests: Map<string, AccessRequest>; leadPageEpoch: number; leadPageCache: Map<string, LeadPage>; accountingEpoch: number; accountingCache: Map<string, AccountBalance[]>; forecastEpoch: number; forecastCache: Map<string, ForecastRows>; serviceBoardEpoch: number; mfa: Map<string, MfaRecord>; webhookEndpoints: Map<string, WebhookEndpoint>; webhookDeliveries: Map<string, WebhookDelivery>; feedConfig?: FeedConfig; feedPointers: Map<string, {runId: string; createdAt: string; fingerprint: string}>; feedRuns: Map<string, FeedRun>; imports: Map<string, InventoryImport>; migrations: Map<string, MigrationImport>; migrationVersion: number; analytics: Map<string, AnalyticsRecord>; usage: Map<string, QuickEntryUsage>; crm: Map<string, CrmEntity>; crmByKind: Map<CrmEntity['kind'], Map<string, CrmEntity>>; partNumbers: Map<string, string>; tenant?: Tenant; users: Map<string, User>; memberships: Map<string, Membership>; vehicles: Map<string, Vehicle>; events: Map<string, OutboxEvent>; eventIds: string[]; eventOffsets: Map<string, number> }
+interface State { billingLink?: AssistantBillingLink; stripeReceipts: Set<string>; assistantPlan?: AssistantPlan; assistantWaitlist?: AssistantWaitlistEntry; assistantCycles: Map<string, AssistantCycle>; assistantLedger: Map<string, AssistantLedgerEntry>; mcpGrants: Map<string, McpGrant>; mcpRegistrations: Map<string, McpRegistration>; mcpAttempts: Map<string, {bucket: number; count: number}>; ideas: Map<string, Idea>; accessRequests: Map<string, AccessRequest>; leadPageEpoch: number; leadPageCache: Map<string, LeadPage>; accountingEpoch: number; accountingCache: Map<string, AccountBalance[]>; forecastEpoch: number; forecastCache: Map<string, ForecastRows>; serviceBoardEpoch: number; mfa: Map<string, MfaRecord>; webhookEndpoints: Map<string, WebhookEndpoint>; webhookDeliveries: Map<string, WebhookDelivery>; feedConfig?: FeedConfig; feedPointers: Map<string, {runId: string; createdAt: string; fingerprint: string}>; feedRuns: Map<string, FeedRun>; feedDestinations: Map<string, Map<FeedDestinationSnapshot['destination'], FeedDestinationSnapshot>>; imports: Map<string, InventoryImport>; migrations: Map<string, MigrationImport>; migrationVersion: number; analytics: Map<string, AnalyticsRecord>; usage: Map<string, QuickEntryUsage>; crm: Map<string, CrmEntity>; crmByKind: Map<CrmEntity['kind'], Map<string, CrmEntity>>; partNumbers: Map<string, string>; tenant?: Tenant; users: Map<string, User>; memberships: Map<string, Membership>; vehicles: Map<string, Vehicle>; events: Map<string, OutboxEvent>; eventIds: string[]; eventOffsets: Map<string, number> }
 export class MemoryRepositories implements RepositoryFactory {
   private states = new Map<string, State>();
   private webhookDrainCursors = new Map<string, string>();
@@ -52,7 +53,7 @@ export class MemoryRepositories implements RepositoryFactory {
   forTenant(tenantId: string): TenantRepository {
     requireId(tenantId);
     let state = this.states.get(tenantId);
-    if (!state) { state = {stripeReceipts: new Set(), assistantCycles: new Map(), assistantLedger: new Map(), mcpGrants: new Map(), mcpRegistrations: new Map(), mcpAttempts: new Map(), ideas: new Map(), accessRequests: new Map(), leadPageEpoch: 0, leadPageCache: new Map(), accountingEpoch: 0, accountingCache: new Map(), forecastEpoch: 0, forecastCache: new Map(), serviceBoardEpoch: 0, mfa: new Map(), webhookEndpoints: new Map(), webhookDeliveries: new Map(), feedPointers: new Map(), feedRuns: new Map(), imports: new Map(), migrations: new Map(), migrationVersion: 0, analytics: new Map(), usage: new Map(), crm: new Map(), crmByKind: new Map(), partNumbers: new Map(), users: new Map(), memberships: new Map(), vehicles: new Map(), events: new Map(), eventIds: [], eventOffsets: new Map()}; this.states.set(tenantId, state); }
+    if (!state) { state = {stripeReceipts: new Set(), assistantCycles: new Map(), assistantLedger: new Map(), mcpGrants: new Map(), mcpRegistrations: new Map(), mcpAttempts: new Map(), ideas: new Map(), accessRequests: new Map(), leadPageEpoch: 0, leadPageCache: new Map(), accountingEpoch: 0, accountingCache: new Map(), forecastEpoch: 0, forecastCache: new Map(), serviceBoardEpoch: 0, mfa: new Map(), webhookEndpoints: new Map(), webhookDeliveries: new Map(), feedPointers: new Map(), feedRuns: new Map(), feedDestinations: new Map(), imports: new Map(), migrations: new Map(), migrationVersion: 0, analytics: new Map(), usage: new Map(), crm: new Map(), crmByKind: new Map(), partNumbers: new Map(), users: new Map(), memberships: new Map(), vehicles: new Map(), events: new Map(), eventIds: [], eventOffsets: new Map()}; this.states.set(tenantId, state); }
     const s = state;
     const storeEvent = (event: OutboxEvent) => {
       if (!s.events.has(event.id)) {
@@ -73,8 +74,8 @@ export class MemoryRepositories implements RepositoryFactory {
     // Synchronous validation followed by synchronous map writes: no interleaved await or partial commits.
     return {
       webhookDispatchScope: {owner: this, tenantId},
-      acceptInvite: async (invite, user, now) => {
-        const write = acceptanceWrite(tenantId, s.crm.get(`invite#${invite.id}`) as import('@freedms/shared').Invite | undefined, invite, user, [...s.memberships.values()].map(membership => ({membership, user: s.users.get(membership.userId)!})), now, s.tenant);
+      acceptInvite: async (invite, user, now, attribution) => {
+        const write = acceptanceWrite(tenantId, s.crm.get(`invite#${invite.id}`) as import('@freedms/shared').Invite | undefined, invite, user, [...s.memberships.values()].map(membership => ({membership, user: s.users.get(membership.userId)!})), now, s.tenant, attribution);
         if (!write) return 'already-member';
         const {record, member, event, memberEvent, tenant} = write;
         check(event); check(memberEvent);
@@ -242,20 +243,45 @@ export class MemoryRepositories implements RepositoryFactory {
       saveWebhookDelivery: async record => { assertScope(tenantId, record); requireId(record.id); s.webhookDeliveries.set(record.id, structuredClone(record)); },
       feedConfig: async () => structuredClone(s.feedConfig),
       saveFeedConfig: async (record, expectedVersion, event) => { assertFeedConfig(tenantId, record, expectedVersion, event); check(event); if ((s.feedConfig?.version ?? 0) !== expectedVersion) throw conflict(); s.feedConfig = structuredClone(record); storeEvent(event); },
-      appendFeedRun: async (record, event) => { assertScope(tenantId, record); requireId(record.id); check(event); assertEvent(record.id, 1, event, 'feed.generated'); if (s.feedRuns.has(record.id)) throw conflict(); s.feedRuns.set(record.id, structuredClone(record)); storeEvent(event); for (const [destination, rows] of [['facebook', record.facebookRows], ['google', record.googleRows], ['carsforsale', record.carsforsaleRows]] as const) { if (rows === undefined) continue; const fingerprint = record.feedFingerprints?.[destination] ?? (destination === 'facebook' ? record.facebookFingerprint : undefined); if (!fingerprint) continue; const current = s.feedPointers.get(destination); if (!current || record.createdAt >= current.createdAt) s.feedPointers.set(destination, {runId: record.id, createdAt: record.createdAt, fingerprint}); } },
+      appendFeedRun: async (record, event) => {
+        assertScope(tenantId, record);
+        requireId(record.id);
+        check(event);
+        assertEvent(record.id, 1, event, 'feed.generated');
+        if (s.feedRuns.has(record.id)) throw conflict();
+        const {core, destinations} = structuredClone(splitFeedRun(record));
+        s.feedRuns.set(core.id, core);
+        s.feedDestinations.set(core.id, new Map(destinations.map(snapshot => [snapshot.destination, snapshot])));
+        storeEvent(event);
+        for (const {destination} of destinations) {
+          const fingerprint = core.feedFingerprints?.[destination] ?? (destination === 'facebook' ? core.facebookFingerprint : undefined);
+          if (!fingerprint) continue;
+          const current = s.feedPointers.get(destination);
+          if (!current || core.createdAt >= current.createdAt) s.feedPointers.set(destination, {runId: core.id, createdAt: core.createdAt, fingerprint});
+        }
+      },
       facebookFeedPointer: async () => { const pointer = s.feedPointers.get('facebook'); return pointer ? {tenantId, ...structuredClone(pointer)} : undefined; },
       destinationFeedPointer: async (destination: string) => { const pointer = s.feedPointers.get(destination); return pointer ? {tenantId, ...structuredClone(pointer)} : undefined; },
-      feedRuns: async () => structuredClone([...s.feedRuns.values()]),
-      feedRun: async id => structuredClone(s.feedRuns.get(requireId(id))),
+      feedRuns: async () => structuredClone([...s.feedRuns.values()].map(core => assembleFeedRun(core, s.feedDestinations.get(core.id)?.values()))),
+      feedRun: async id => {
+        const core = s.feedRuns.get(requireId(id));
+        return core && structuredClone(assembleFeedRun(core, s.feedDestinations.get(id)?.values()));
+      },
       appendImport: async (record, event) => { assertScope(tenantId, record); requireId(record.id); check(event); assertEvent(record.id, 1, event, 'vehicle.imported'); if (s.imports.has(record.id)) throw conflict(); s.imports.set(record.id, structuredClone(record)); storeEvent(event); },
       migrationHistory: async () => structuredClone([...s.migrations.values()].map(migrationHistoryEntry)),
       migrationReport: async id => structuredClone(s.migrations.get(requireId(id))),
       migrationVersion: async () => s.migrationVersion,
       commitMigration: async commit => {
-        const {report, event, writes, expectedVersion} = commit;
+        const {report, event, writes, expectedVersion, guards} = commit;
         assertMigrationCommit(tenantId, commit);
         check(event);
         if (s.migrationVersion !== expectedVersion || s.migrations.has(report.id)) throw conflict();
+        for (const guard of guards) {
+          const vehicle = s.vehicles.get(guard.vehicleId);
+          if (!vehicle || vehicle.version !== guard.expectedVersion || vehicle.status === 'sold') {
+            throw new ApiError(409, 'CONFLICT', 'An open deal requires an unsold vehicle.');
+          }
+        }
         for (const {record, event} of writes) {
           check(event);
           if ('kind' in record ? s.crm.has(`${record.kind}#${record.id}`) : s.vehicles.has(record.id)) throw conflict();
@@ -402,6 +428,7 @@ export class MemoryRepositories implements RepositoryFactory {
       membership: async id => structuredClone(s.memberships.get(id)),
       tenant: async () => structuredClone(s.tenant),
       list: async query => structuredClone([...s.vehicles.values()].filter(v => matches(v, query))),
+      featuredAvailable: async () => structuredClone(vehiclePage([...s.vehicles.values()].filter(v => v.status === 'available'), {limit: 3, offset: 0}).vehicles),
       listPage: async query => {
         const page = vehiclePage([...s.vehicles.values()].filter(v => matches(v, query)), query);
         return {...page, vehicles: structuredClone(page.vehicles)};
