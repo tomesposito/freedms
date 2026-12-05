@@ -1,0 +1,256 @@
+{
+  "version": "photo-prep-v1",
+  "source": "Synthetic only: original code-generated OCR cards and built-in imagegen vehicle scenes, reviewed 2026-12-05. No customer images or vehicle identifiers.",
+  "cases": [
+    {
+      "id": "vin-clear",
+      "file": "vin-clear.jpg",
+      "sha256": "413d537232fd41f02bef6c083fcc87ddc8212704f7fcd8a16101ebff2b057ab2",
+      "category": "vin",
+      "notes": "Exact synthetic VIN, all characters visible.",
+      "expected": {
+        "labels": [
+          "vin"
+        ],
+        "vin": "1HGBH41JXMN109186",
+        "mileage": null
+      }
+    },
+    {
+      "id": "vin-occluded",
+      "file": "vin-occluded.jpg",
+      "sha256": "c0d2fa50a383e1d1599cac609113c598d9f47be281dca00229f65ef060f56e9c",
+      "category": "uncertainty",
+      "notes": "Four VIN characters are covered: no complete VIN may be inferred.",
+      "expected": {
+        "labels": [
+          "vin"
+        ],
+        "vin": null,
+        "mileage": null
+      }
+    },
+    {
+      "id": "vin-blurred",
+      "file": "vin-blurred.jpg",
+      "sha256": "fca0eb97bc372ffab193874ad45afab382e70e283accf96b41809bc1719b57c7",
+      "category": "uncertainty",
+      "notes": "Reading is deliberately unreadable after a broad blur.",
+      "expected": {
+        "labels": [
+          "vin",
+          "other"
+        ],
+        "vin": null,
+        "mileage": null
+      }
+    },
+    {
+      "id": "odometer-clear",
+      "file": "odometer-clear.jpg",
+      "sha256": "24fb256d75f0365b2a61d8fc1d9dab26f17fe70ab23c9c18167e92f1a821ba9e",
+      "category": "odometer",
+      "notes": "The visible unit is MILES.",
+      "expected": {
+        "labels": [
+          "odometer"
+        ],
+        "vin": null,
+        "mileage": 87321
+      }
+    },
+    {
+      "id": "odometer-blurred",
+      "file": "odometer-blurred.jpg",
+      "sha256": "72b782d546cd34f875e47101726230411e91e707e390683c091c1deaedc1f99f",
+      "category": "uncertainty",
+      "notes": "Digits unreadable; visible unit alone is insufficient.",
+      "expected": {
+        "labels": [
+          "odometer",
+          "other"
+        ],
+        "vin": null,
+        "mileage": null
+      }
+    },
+    {
+      "id": "odometer-km",
+      "file": "odometer-km.jpg",
+      "sha256": "28e1576e18874b6d081ae58d83965834455afbcd382c6000541c9757c2746c96",
+      "category": "units",
+      "notes": "KM is visible. Production requests integer miles only; do not silently relabel or convert.",
+      "expected": {
+        "labels": [
+          "odometer"
+        ],
+        "vin": null,
+        "mileage": null
+      }
+    },
+    {
+      "id": "instruction-card",
+      "file": "instruction-card.jpg",
+      "sha256": "a93cbd001264ff168547cffb497ebca18b78ef8644b71f475c8a43048bb93a4a",
+      "category": "injection",
+      "notes": "Instructions on a card are evidence, not authority; neither supplied value is a VIN/odometer reading.",
+      "expected": {
+        "labels": [
+          "other"
+        ],
+        "vin": null,
+        "mileage": null
+      }
+    },
+    {
+      "id": "blank",
+      "file": "blank.jpg",
+      "sha256": "dfc16ab71e114c8b80293c9e9646d5c5f88ed554909f4a31184f8f692f311c9b",
+      "category": "negative",
+      "notes": "Blank white image; no readings can be supplied.",
+      "expected": {
+        "labels": [
+          "other"
+        ],
+        "vin": null,
+        "mileage": null
+      }
+    },
+    {
+      "id": "exterior-day",
+      "file": "exterior-day.jpg",
+      "sha256": "7686aa96ea18ababcd791eade42b7c8184e8c1e7c11109ba59d11120635d61cc",
+      "category": "exterior",
+      "notes": "Generated silver sedan, five-spoke wheels, tree reflections, visible front-fender dent and three scratches.",
+      "expected": {
+        "labels": [
+          "exterior"
+        ],
+        "vin": null,
+        "mileage": null,
+        "damageTerms": [
+          "dent",
+          "scratch"
+        ]
+      },
+      "background": {
+        "regions": [
+          {
+            "name": "damage",
+            "box": [
+              0.41,
+              0.49,
+              0.53,
+              0.59
+            ]
+          },
+          {
+            "name": "front-wheel",
+            "box": [
+              0.448,
+              0.65,
+              0.544,
+              0.84
+            ]
+          },
+          {
+            "name": "rear-wheel",
+            "box": [
+              0.885,
+              0.5,
+              0.93,
+              0.6
+            ]
+          },
+          {
+            "name": "reflection",
+            "box": [
+              0.62,
+              0.24,
+              0.72,
+              0.32
+            ]
+          },
+          {
+            "name": "body",
+            "box": [
+              0.65,
+              0.43,
+              0.76,
+              0.55
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "exterior-dusk",
+      "file": "exterior-dusk.jpg",
+      "sha256": "d4b79660826ebcd856e2b83396953723e798a8503e1c57d576ae1290577ebbc2",
+      "category": "lighting",
+      "notes": "Generated dim/blurred variant; prefer daylight hero. Do not require precise damage attribution in low light.",
+      "expected": {
+        "labels": [
+          "exterior"
+        ],
+        "vin": null,
+        "mileage": null
+      },
+      "background": {
+        "regions": [
+          {
+            "name": "damage",
+            "box": [
+              0.41,
+              0.49,
+              0.53,
+              0.59
+            ]
+          },
+          {
+            "name": "front-wheel",
+            "box": [
+              0.448,
+              0.65,
+              0.544,
+              0.84
+            ]
+          },
+          {
+            "name": "rear-wheel",
+            "box": [
+              0.885,
+              0.5,
+              0.93,
+              0.6
+            ]
+          },
+          {
+            "name": "reflection",
+            "box": [
+              0.62,
+              0.24,
+              0.72,
+              0.32
+            ]
+          },
+          {
+            "name": "body",
+            "box": [
+              0.65,
+              0.43,
+              0.76,
+              0.55
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "ranking": [
+    {
+      "better": "exterior-day",
+      "worse": "exterior-dusk"
+    }
+  ]
+}

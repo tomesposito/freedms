@@ -118,3 +118,5 @@ import '../packages/api/test/site-chat.test.js';
 import '../packages/web/test/pwa.test.js';
 
 import '../packages/api/test/mcp-oauth.test.js';
+
+import '../packages/api/test/photo-eval.test.js';
