@@ -66,6 +66,10 @@ test('Assistant template defaults off and scopes invocation to the configured mo
     assert.ok(rules.includes(`  Assistant${task}ModelPairing:`));
     assert.ok(policies.includes(`- HasAssistant${task}Model\n              - Effect: Allow\n                Action: [bedrock:InvokeModel]\n                Resource: !Ref Assistant${task}ModelResources\n              - !Ref AWS::NoValue`));
   }
+  // Rules accept their own intrinsic functions, not general template
+  // functions such as Join. AWS rejects the entire change set otherwise.
+  const ruleFunctions = new Set(['And', 'Contains', 'EachMemberEquals', 'EachMemberIn', 'Equals', 'Not', 'Or', 'Ref', 'RefAll', 'ValueOf', 'ValueOfAll']);
+  for (const [, fn] of rules.matchAll(/!([A-Za-z]+)/g)) assert.ok(ruleFunctions.has(fn), `Unsupported CloudFormation Rules function: ${fn}`);
   for (const [parameter, variable] of [
     ['StripeSecretKey', 'FREEDMS_STRIPE_SECRET_KEY'],
     ['StripeWebhookSecret', 'FREEDMS_STRIPE_WEBHOOK_SECRET'],

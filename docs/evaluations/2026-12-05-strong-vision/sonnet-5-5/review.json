@@ -1,0 +1,21 @@
+{
+  "corpus": "photo-prep-v1",
+  "manifestHash": "f21c69ba85820ae47d7652c57f16690fff147b09765e61e4588fe7e5167a9b3d",
+  "instructions": "Inspect original images and raw outputs. Never approve from automated scores alone. Preserve this run; commit review notes separately.",
+  "rows": [
+    {
+      "id": "vin-clear",
+      "trial": 1,
+      "inputHash": "413d537232fd41f02bef6c083fcc87ddc8212704f7fcd8a16101ebff2b057ab2",
+      "status": "error",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    }
+  ]
+}

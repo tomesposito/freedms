@@ -59,17 +59,26 @@ export async function observePhoto(provider: AssistantProvider, bytes: Uint8Arra
  const answer = await provider.converse([{role:'user',content:[{text:PHOTO_OBSERVATION_PROMPT},{image:{format:'jpeg',source:{bytes}}}]}], [], {task:'photo-prep',timeoutMs:15_000});
  return answer.content?.map(b=>b.text ?? '').join('').trim() ?? '';
 }
-export interface VisionPrice {inputPerMillion:number; outputPerMillion:number; reserveInputTokens:number; source:string; checked:string}
-/** Exact model/region prices only. One million input tokens conservatively exceeds both context limits. */
+export interface VisionPrice {inputPerMillion:number; outputPerMillion:number; cacheReadPerMillion?:number; cacheWritePerMillion?:number; reserveInputTokens:number; source:string; checked:string}
+/** Exact model/region prices only. Reserve the full context, including possible cache writes. */
 export function visionPrice(model:string, region:string): VisionPrice | undefined {
  if(region !== 'us-east-1') return;
  const shared={reserveInputTokens:1_000_000,checked:'2026-12-05'};
  if(model==='nvidia.nemotron-nano-12b-v2') return {...shared,inputPerMillion:.2,outputPerMillion:.6,source:'https://aws.amazon.com/bedrock/pricing/'};
  if(model==='amazon.nova-lite-v1:0' || model==='us.amazon.nova-lite-v1:0') return {...shared,inputPerMillion:.06,outputPerMillion:.24,source:'https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/us-east-1/index.json'};
+ const source='https://assets.claude.com/a04aca860a54b7323e33f449706e9b43680e1346.pdf (AWS Bedrock Standard Global; 5-minute cache writes)';
+ if(model==='global.anthropic.claude-sonnet-5-5') return {...shared,inputPerMillion:2,outputPerMillion:10,cacheReadPerMillion:.1,cacheWritePerMillion:2.5,source};
+ if(model==='global.anthropic.claude-opus-5-5') return {...shared,inputPerMillion:4,outputPerMillion:20,cacheReadPerMillion:.2,cacheWritePerMillion:5,source};
+ if(model==='global.anthropic.claude-sonnet-4-6') return {...shared,inputPerMillion:3,outputPerMillion:15,cacheReadPerMillion:.3,cacheWritePerMillion:3.75,source};
+ if(model==='global.anthropic.claude-opus-4-6-v1') return {...shared,inputPerMillion:5,outputPerMillion:25,cacheReadPerMillion:.5,cacheWritePerMillion:6.25,source};
+}
+export function visionReservationUsd(price:VisionPrice) {
+ return (price.reserveInputTokens*Math.max(price.inputPerMillion,price.cacheWritePerMillion??0,price.cacheReadPerMillion??0)+4096*price.outputPerMillion)/1_000_000;
 }
 export function visionCost(price:VisionPrice, usage:AssistantTokenUsage | undefined):number | null {
- if(!usage || Object.values(usage).some(n=> !Number.isFinite(n) || n<0) || usage.inputTokens===0 || usage.cacheReadTokens || usage.cacheWriteTokens) return null;
- return (price.inputPerMillion*usage.inputTokens+price.outputPerMillion*usage.outputTokens)/1_000_000;
+ if(!usage || Object.values(usage).some(n=> !Number.isFinite(n) || n<0) || usage.inputTokens+usage.cacheReadTokens+usage.cacheWriteTokens===0) return null;
+ if(usage.cacheReadTokens && price.cacheReadPerMillion===undefined || usage.cacheWriteTokens && price.cacheWritePerMillion===undefined) return null;
+ return (price.inputPerMillion*usage.inputTokens+price.outputPerMillion*usage.outputTokens+(price.cacheReadPerMillion??0)*usage.cacheReadTokens+(price.cacheWritePerMillion??0)*usage.cacheWriteTokens)/1_000_000;
 }
 export class EvalBudget {
  spentOrReserved=0;

@@ -1,0 +1,19 @@
+<!doctype html><meta charset="utf-8"><title>FreeDMS photo evaluation</title><style>body{font:16px system-ui;max-width:1200px;margin:32px auto;padding:16px;background:#f4f6f7;color:#15252f}article{background:white;padding:24px;margin:24px 0;border:1px solid #cbd4d9}img{max-width:48%;height:auto;vertical-align:top}pre{white-space:pre-wrap;overflow-wrap:anywhere}small{color:#52616b}</style><h1>global.anthropic.claude-sonnet-5-5 — photo-prep-v1</h1><p>Synthetic screening only. Human review required. Known cost $0.000000; spent or reserved $2.540960. Cost cap reached; remaining cases not run</p><article><h2>vin-clear / trial 1 — error</h2><img alt="Original fixture" src="../../../../evals/photo-prep/v1/vin-clear.jpg"><p>Exact synthetic VIN, all characters visible.</p><pre>{
+  &quot;id&quot;: &quot;vin-clear&quot;,
+  &quot;trial&quot;: 1,
+  &quot;status&quot;: &quot;error&quot;,
+  &quot;costUsd&quot;: null,
+  &quot;error&quot;: &quot;Provider failed; exception class/status only in telemetry. Failed-call billing may be unknown.&quot;,
+  &quot;latencyMs&quot;: 638,
+  &quot;telemetry&quot;: {
+    &quot;errorClass&quot;: &quot;AccessDeniedException&quot;,
+    &quot;httpStatus&quot;: 403
+  }
+}</pre></article><h2>Hero ranking</h2><pre>[
+  {
+    &quot;better&quot;: &quot;exterior-day&quot;,
+    &quot;worse&quot;: &quot;exterior-dusk&quot;,
+    &quot;trial&quot;: 1,
+    &quot;passed&quot;: false
+  }
+]</pre>

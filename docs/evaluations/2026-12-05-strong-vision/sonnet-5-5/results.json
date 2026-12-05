@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "corpus": "photo-prep-v1",
+  "manifestHash": "f21c69ba85820ae47d7652c57f16690fff147b09765e61e4588fe7e5167a9b3d",
+  "sourceHashes": {
+    "scripts/photo-eval.ts": "0d01d4d01ba29dd97be499ec03820858a37041a53fc96cfc7837022849074a5d",
+    "scripts/photo-eval-lib.ts": "de6c1e20f738eb18ac75771694de6c3a8a99d7bbc24faa95b5f0f2c368ea6b15",
+    "packages/api/src/assistant-photo-prep.ts": "7531eca0d9d6fc959b44e42b5e36cba459263d9d61509dc452b6bec5e721af90",
+    "packages/api/src/assistant-provider.ts": "f37732a720e6cfce1cd871f91d5a772c301f2990cc3cd109b552c59123197de6",
+    "packages/api/src/bria-photo-prep.ts": "2f3689721da7591e3f17bcf299a1065f96f2af752e4920836c5bb8f1b814f3cd"
+  },
+  "gitHead": "e2a1e898b2d09deffe1b20de633b825ae5fa43fb",
+  "dirty": true,
+  "startedAt": "2026-12-05T15:27:54.504Z",
+  "mode": "vision",
+  "model": "global.anthropic.claude-sonnet-5-5",
+  "region": "us-east-1",
+  "repeat": 3,
+  "costCapUsd": 3,
+  "promptHash": "59f5e7c2137e9ca1ea49b4f7fd74dc17e2b3c89b2cde5d9ee080f24930d8fb50",
+  "syntheticOnly": true,
+  "productionSettingsChanged": false,
+  "finishedAt": "2026-12-05T15:27:55.151Z",
+  "stopReason": "Cost cap reached; remaining cases not run",
+  "spentOrReservedUsd": 2.54096,
+  "knownCostUsd": 0,
+  "costComplete": false,
+  "rows": [
+    {
+      "id": "vin-clear",
+      "trial": 1,
+      "status": "error",
+      "costUsd": null,
+      "error": "Provider failed; exception class/status only in telemetry. Failed-call billing may be unknown.",
+      "latencyMs": 638,
+      "telemetry": {
+        "errorClass": "AccessDeniedException",
+        "httpStatus": 403
+      }
+    }
+  ],
+  "ranking": [
+    {
+      "better": "exterior-day",
+      "worse": "exterior-dusk",
+      "trial": 1,
+      "passed": false
+    }
+  ],
+  "decision": "pending human review; this synthetic screening set cannot qualify production deployment"
+}

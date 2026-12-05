@@ -137,6 +137,16 @@ chosen model before updating the stack. The operator must apply these changes
 through the existing release baseline/migration procedure, not by editing the
 Lambda environment directly.
 
+For the limited photo-prep pilot, use `global.anthropic.claude-opus-4-6-v1`
+as the photo override and retain Nemotron for chat. Resolve the profile and model
+ARNs from Bedrock rather than copying an account-specific ARN. The photo pilot
+charges 3 credits per successful observation and requires dealer approval before
+inventory changes; AI damage suggestions are withheld. Leave `BriaApiKey` empty
+until background-preservation testing passes. See the
+[stronger vision evaluation](evaluations/2026-12-05-strong-vision/README.md).
+Verify a full photo pass with the actual Lambda role before release, including
+failed-photo billing, tenant isolation, review/apply and stale-version rejection.
+
 Ergo requires an 8192-token output cap for its mandatory reasoning. The provider
 uses that cap only for the exact US/global Ergo 1.0 profiles; the 15-second call
 and 40-second model/tool work limits remain unchanged. Evaluate with
