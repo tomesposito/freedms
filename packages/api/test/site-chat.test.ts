@@ -4,7 +4,10 @@ import type { VehicleInput } from '@freedms/shared';
 import { MemoryRepositories } from '../src/memory.js';
 import { createHandler } from '../src/handler.js';
 import { gatewayHandler } from '../src/gateway.js';
-import { AssistantBilling } from '../src/assistant-billing.js';
+import { AssistantBilling, zeroUsage } from '../src/assistant-billing.js';
+import { runSiteChat, siteChatMeterFor, SITE_CHAT_TURN_BUDGET_MS } from '../src/site-chat.js';
+import { ASSISTANT_SETTLEMENT_RESERVE_MS } from '../src/assistant.js';
+import { ApiError } from '../src/errors.js';
 import type { AssistantMessage, AssistantProvider } from '../src/assistant-provider.js';
 
 const start = new Date('2026-11-16T12:00:00Z');
@@ -44,7 +47,8 @@ class FakeProvider implements AssistantProvider {
 async function setup(provider: AssistantProvider = new FakeProvider()) {
   const repositories = new MemoryRepositories(); const now = start;
   for (const id of ['A', 'B']) await repositories.forTenant(id).provision({id, name: `Dealer ${id}`, address: `${id} Street`, phone: '555-123-4567', createdAt: start.toISOString()}, {id: 'admin', name: 'Owner'}, {tenantId: id, userId: 'admin', role: 'admin', active: true}, {id: 'provision', tenantId: id, actorId: 'admin', aggregateId: id, aggregateVersion: 1, type: 'tenant.created', occurredAt: start.toISOString(), deliveryStatus: 'pending'});
-  const handler = createHandler(repositories, {decode: async () => {throw new Error('Offline only');}}, () => now, undefined, undefined, undefined, undefined, {assistantProvider: provider, assistantSeedLocalPlan: true});
+  const newHandler = () => createHandler(repositories, {decode: async () => {throw new Error('Offline only');}}, () => now, undefined, undefined, undefined, undefined, {assistantProvider: provider, assistantSeedLocalPlan: true});
+  const handler = newHandler();
   const admin = (path: string, method = 'GET', body?: unknown, tenant = 'A') => handler({path, method, claims: {sub: 'admin', 'custom:tenant_id': tenant, iss: '', aud: '', exp: 0, token_use: 'id'}, body: JSON.stringify(body)});
   const add = async (changes: Partial<VehicleInput> = {}, tenant = 'A') => {const r = await admin('/vehicles', 'POST', {...input, ...changes}, tenant); assert.equal(r.statusCode, 201, r.body); return JSON.parse(r.body).data;};
   const enableChat = async (tenant = 'A') => {
@@ -55,7 +59,7 @@ async function setup(provider: AssistantProvider = new FakeProvider()) {
   const get = (suffix = '/', tenant = 'A') => handler({path: `/public/${tenant}/site${suffix}`, method: 'GET'});
   const chat = (body: unknown, tenant = 'A', ip = 'shopper') => handler({path: `/public/${tenant}/site/chat`, method: 'POST', body: JSON.stringify(body), sourceIp: ip});
   const pool = async (tenant = 'A') => new AssistantBilling(repositories.forTenant(tenant), () => now, true).pool({tenantId: tenant, userId: 'admin', role: 'admin'});
-  return {repositories, handler, admin, add, enableChat, get, chat, pool, provider};
+  return {repositories, handler, newHandler, admin, add, enableChat, get, chat, pool, provider};
 }
 
 test('toggle off by default: no chat markup, no chat endpoint, settings validate the toggle', async () => {
@@ -72,7 +76,7 @@ test('toggle off by default: no chat markup, no chat endpoint, settings validate
 });
 
 test('grounded turn: answer traces to the retrieved record, one credit, source line names the stock', async () => {
-  const {add, get, chat, enableChat, pool, provider} = await setup();
+  const {repositories, add, get, chat, enableChat, pool, provider} = await setup();
   const v = await add(); await enableChat();
   const home = await get('/');
   assert.ok(home.body.includes('id="chat-launcher"')); assert.ok(home.body.includes('Ask about a car'));
@@ -86,6 +90,17 @@ test('grounded turn: answer traces to the retrieved record, one credit, source l
   assert.equal(data.source, 'From the live listing for stock A1.');
   assert.equal(data.vehicleId, v.id, 'the discussed vehicle rides along for the callback lead');
   assert.equal((await pool()).usedCredits, 1);
+  const rows = await repositories.forTenant('A').assistantLedger((await pool()).cycleStart);
+  const answers = rows.filter(row => row.action === 'website-chat-answer');
+  assert.equal(answers.length, 1);
+  assert.equal(answers[0].credits, 1);
+  const usageRows = rows.filter(row => row.action === 'provider-usage');
+  assert.equal(usageRows.length, 1);
+  for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const) {
+    assert.equal(answers[0][key], 0);
+    assert.equal(usageRows[0][key], provider.lastUsage![key] * 2);
+    assert.equal(rows.reduce((total, row) => total + row[key], 0), provider.lastUsage![key] * 2);
+  }
   // The tool surface saw only the public allowlist — never cost, recon, location, or notes.
   const seen = (provider as FakeProvider).seenToolResults.join('\n');
   assert.ok(seen.includes('"stockNumber":"A1"'));
@@ -111,7 +126,13 @@ test('store info answers come from website settings; failed turns are free', asy
   const failing = await setup(new FakeProvider('fail'));
   await failing.add(); await failing.enableChat();
   assert.equal((await failing.chat({message: 'Is the F-150 available?'})).statusCode, 502);
-  assert.equal((await failing.pool()).usedCredits, 0);
+  const failedPool = await failing.pool();
+  assert.equal(failedPool.usedCredits, 0);
+  const rows = await failing.repositories.forTenant('A').assistantLedger(failedPool.cycleStart);
+  assert.deepEqual(rows.map(row => [row.action, row.actionClass, row.credits]).sort(), [
+    ['website-chat-answer', 'answer', 1],
+    ['website-chat-answer-refund', 'refund', -1],
+  ].sort());
 
   const {add, chat, enableChat, pool} = await setup();
   await add(); await enableChat();
@@ -152,8 +173,8 @@ test('an ungrounded answer is never shipped: the server substitutes the honest f
   assert.equal((await pool()).usedCredits, 1, 'the fallback is an answered turn, charged once');
 });
 
-test('gateway routes both chat endpoints publicly, and the tenant-wide chat cap holds across visitors', async () => {
-  const {repositories, handler, add, chat, enableChat} = await setup(new FakeProvider('direct'));
+test('gateway routes both chat endpoints publicly, and the tenant-wide chat cap holds across visitors and environments', async () => {
+  const {repositories, handler, newHandler, add, chat, enableChat} = await setup(new FakeProvider('direct'));
   await add(); await enableChat();
   // Four active members pool 300 credits, so the rate cap — not the pool —
   // is what stops the 201st turn.
@@ -161,7 +182,12 @@ test('gateway routes both chat endpoints publicly, and the tenant-wide chat cap 
   const gateway = gatewayHandler(handler, 'issuer', 'audience');
   const viaGateway = await gateway({rawPath: '/public/A/site/chat', body: JSON.stringify({message: 'Hello'}), requestContext: {http: {method: 'POST', sourceIp: 'gateway'}}});
   assert.equal(viaGateway.statusCode, 200, viaGateway.body);
-  for (let i = 0; i < 199; i++) assert.equal((await chat({message: 'Hello'}, 'A', `visitor-${i}`)).statusCode, 200);
+  const otherHandler = newHandler();
+  const otherChat = (ip: string) => otherHandler({path: '/public/A/site/chat', method: 'POST', body: JSON.stringify({message: 'Hello'}), sourceIp: ip});
+  for (let i = 0; i < 199; i++) {
+    const ip = `visitor-${i}`;
+    assert.equal((await (i % 2 ? chat({message: 'Hello'}, 'A', ip) : otherChat(ip))).statusCode, 200);
+  }
   assert.equal((await chat({message: 'Hello'}, 'A', 'one-more-visitor')).statusCode, 429);
 });
 
@@ -181,4 +207,35 @@ test('unconfigured provider hides the chat even with the toggle on; chat turns a
   for (let i = 0; i < 20; i++) assert.equal((await chat({message: 'Hello'})).statusCode, 200);
   assert.equal((await chat({message: 'Hello'})).statusCode, 429);
   assert.equal((await chat({message: 'Hello'}, 'A', 'someone-else')).statusCode, 200);
+});
+
+test('site chat shrinks provider timeouts as the work deadline approaches and refunds on expiry', async () => {
+  let clock = 0;
+  const timeouts: number[] = [];
+  const workBudget = SITE_CHAT_TURN_BUDGET_MS - ASSISTANT_SETTLEMENT_RESERVE_MS;
+  const provider: AssistantProvider = {
+    configured: true,
+    lastUsage: {...zeroUsage, inputTokens: 1},
+    async converse(_messages, _tools, options) {
+      const remaining = workBudget - clock;
+      assert.ok(options?.timeoutMs && options.timeoutMs <= remaining);
+      timeouts.push(options.timeoutMs);
+      clock += timeouts.length === 1 ? 15_000 : timeouts.length === 2 ? 16_000 : 10_000;
+      return {role: 'assistant', content: [{toolUse: {toolUseId: `call-${timeouts.length}`, name: 'store_info', input: {}}}]};
+    },
+  };
+  const {repositories, pool} = await setup(provider);
+  const repo = repositories.forTenant('A');
+  const meter = await siteChatMeterFor(repo, start, {provider, seedLocalPlan: true}, 'A');
+  assert.ok(meter);
+  await assert.rejects(runSiteChat({
+    repo, provider, meter, tenantId: 'A', info: {storeName: 'Dealer A', phone: '', address: '', hours: '', about: ''},
+    photoBase: '', history: [], message: 'Hours?', now: () => clock,
+  }), (error: unknown) => error instanceof ApiError && error.status === 502);
+  assert.deepEqual(timeouts, [15_000, 15_000, 9_000]);
+  const result = await pool();
+  assert.equal(result.usedCredits, 0);
+  const rows = await repo.assistantLedger(result.cycleStart);
+  assert.equal(rows.filter(row => row.actionClass === 'refund').length, 1);
+  assert.equal(rows.reduce((total, row) => total + row.inputTokens, 0), 3);
 });

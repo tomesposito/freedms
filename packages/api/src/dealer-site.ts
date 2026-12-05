@@ -68,7 +68,8 @@ export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps,
     if (page === 'chat') {
       // #207: per visitor AND per tenant — one shopper is capped, and the
       // dealer's credit pool cannot be drained by spreading across addresses.
-      hit(`${tenantId}:${ip}:chat`, 20); hit(`${tenantId}:all:chat`, 200);
+      hit(`${tenantId}:${ip}:chat`, 20);
+      if (!await repo.consumeSiteChatAttempt(Math.floor(time / 60000), 200)) throw new ApiError(429, 'RATE_LIMITED', 'Too many requests. Try again later.');
     } else if (page === 'chat/lead') hit(`${tenantId}:${ip}:lead`, 10);
     else hit(`${tenantId}:${ip}:${method}`, method === 'POST' ? 10 : 120);
     const query = {...request.query ?? {}}; onlyKeys(query, page === 'inventory' ? ['q', 'make', 'under', 'sort', 'store'] : vehicleId ? ['store'] : []);

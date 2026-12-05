@@ -37,6 +37,8 @@ type Actor = Pick<Principal, 'tenantId' | 'userId' | 'role'>;
 export interface AssistantMeter {
   stop(price: {credits: number}): string | undefined;
   beforeWrite(price: {credits: number}): Promise<string | undefined>;
+  reserve?(action: string, price: {actionClass: 'answer'; credits: number}): Promise<string | undefined>;
+  releaseReservation?(): Promise<void>;
   charge(action: string, price: Pick<AssistantLedgerEntry, 'actionClass' | 'credits'>, usage?: AssistantTokenUsage, photoBackgroundUsage?: PhotoBackgroundUsage): Promise<string | undefined>;
   recordUsage?(usage: AssistantTokenUsage, photoBackgroundUsage?: PhotoBackgroundUsage): Promise<void>;
   finish(): Promise<number>;
@@ -146,6 +148,36 @@ export class AssistantBilling implements AssistantEntitlement {
       ? 'The assistant hit the credit cap for this message. Please send another message to continue.'
       : pool.balanceCredits + (pool.overageEnabled ? pool.overageCapCredits : 0) < price.credits
         ? pool.overageEnabled ? 'The assistant reached the monthly overage cap. Raise the cap or wait for the next cycle to continue.' : 'The assistant credit pool is exhausted. Add credits or wait for the next cycle to continue.' : undefined;
+    let reservation: AssistantLedgerEntry | undefined;
+    let reserving = false;
+    const entryFor = (action: string, price: Pick<AssistantLedgerEntry, 'actionClass' | 'credits'>,
+      usage = zeroUsage, photoBackgroundUsage?: PhotoBackgroundUsage): AssistantLedgerEntry => ({
+      id: randomUUID(), tenantId: actor.tenantId, actorId: actor.userId, action, ...price, ...usage,
+      ...(photoBackgroundUsage ? {photoBackgroundUsage} : {}), cycleStart: pool.cycleStart, createdAt: this.now().toISOString(),
+    });
+    const commit = async (entry: AssistantLedgerEntry): Promise<boolean> => {
+      try {
+        for (let attempt = 0; attempt < 5; attempt++) {
+          // Retry only the ledger with the same id, against the entry's original cycle.
+          const plan = await this.plan(actor);
+          const cycle = await this.repository.assistantCycle(entry.cycleStart);
+          if (!plan || !cycle) throw new Error('Billing state unavailable');
+          try {
+            await this.repository.commitAssistantLedger([entry], cycle, plan.version);
+          } catch (error) {
+            // A lost acknowledgement may mean the entry is already durable.
+            if (!(await this.repository.assistantLedger(entry.cycleStart)).some(row => row.id === entry.id)) {
+              if (!(error instanceof ApiError) || error.code !== 'CONFLICT' || attempt === 4) throw error;
+              continue;
+            }
+          }
+          total += entry.credits; pool.balanceCredits -= entry.credits;
+          return true;
+        }
+      } catch { return false; }
+      return false;
+    };
+    const withheld = 'The assistant could not settle the answer charge. The answer has been withheld.';
     const meter: AssistantMeter = {
       // Reads use the last balance, reduced after each settlement. Writes refresh the fence.
       stop,
@@ -157,34 +189,30 @@ export class AssistantBilling implements AssistantEntitlement {
         }
         return stop(price);
       },
-      charge: async (action, price, usage = zeroUsage, photoBackgroundUsage) => {
-        const entry: AssistantLedgerEntry = {id: randomUUID(), tenantId: actor.tenantId, actorId: actor.userId, action, ...price, ...usage,
-          ...(photoBackgroundUsage ? {photoBackgroundUsage} : {}), cycleStart: pool.cycleStart, createdAt: this.now().toISOString()};
+      charge: async (action, price, usage, photoBackgroundUsage) => {
+        if (await commit(entryFor(action, price, usage, photoBackgroundUsage))) return;
+        return action === 'answer'
+          ? withheld
+          : `The action ${action} DID execute successfully, but its credit settlement could not be confirmed. No further actions ran. Review the completed action before retrying.`;
+      },
+      reserve: async (action, price) => {
+        if (reserving || reservation) return withheld;
+        reserving = true;
         try {
-          for (let attempt = 0; attempt < 5; attempt++) {
-            // Retry only the ledger with the SAME id; never replay a business action.
-            // Read the original cycle even if the billing period rolls over during execution.
-            const plan = await this.plan(actor);
-            const cycle = await this.repository.assistantCycle(entry.cycleStart);
-            if (!plan || !cycle) throw new Error('Billing state unavailable');
-            try {
-              await this.repository.commitAssistantLedger([entry], cycle, plan.version);
-              total += price.credits; pool.balanceCredits -= price.credits;
-              return;
-            } catch (error) {
-              // A lost acknowledgement may mean the debit is already durable.
-              if ((await this.repository.assistantLedger(entry.cycleStart)).some(row => row.id === entry.id)) {
-                total += price.credits; pool.balanceCredits -= price.credits;
-                return;
-              }
-              if (!(error instanceof ApiError) || error.code !== 'CONFLICT' || attempt === 4) throw error;
-            }
-          }
-        } catch {
-          return action === 'answer'
-            ? 'The assistant could not settle the answer charge. The answer has been withheld.'
-            : `The action ${action} DID execute successfully, but its credit settlement could not be confirmed. No further actions ran. Review the completed action before retrying.`;
-        }
+          const blocked = await meter.beforeWrite(price);
+          if (blocked) return blocked;
+          const entry = entryFor(action, price);
+          if (!await commit(entry)) return withheld;
+          reservation = entry;
+        } finally { reserving = false; }
+      },
+      releaseReservation: async () => {
+        const entry = reservation;
+        if (!entry) return;
+        reservation = undefined;
+        try {
+          await commit({...entryFor('website-chat-answer-refund', {actionClass: 'refund', credits: -entry.credits}), cycleStart: entry.cycleStart});
+        } catch { /* An unconfirmed refund must not replace the shopper's response. */ }
       },
       recordUsage: async (usage, photoBackgroundUsage) => {
         if (photoBackgroundUsage || Object.values(usage).some(tokens => tokens !== 0))
@@ -264,12 +292,14 @@ export class AssistantBilling implements AssistantEntitlement {
       if (actor.role !== 'admin' && row.actorId !== actor.userId) continue;
       const sum = byUser.get(row.actorId) ?? {userId: row.actorId, name: names.get(row.actorId) ?? row.actorId, lastUsedAt: null, actions: 0, credits: 0, skills: {}, ...zeroUsage};
       if (!sum.lastUsedAt || row.createdAt > sum.lastUsedAt) sum.lastUsedAt = row.createdAt;
-      if (row.actionClass !== 'usage') sum.actions++;
+      const countsAsAction = row.actionClass !== 'usage' && row.actionClass !== 'refund';
+      if (countsAsAction) sum.actions++;
       sum.credits += row.credits;
       if (row.actionClass !== 'usage' && row.action.startsWith('skill:')) {
         const skill = row.action.split(':')[1];
         const usage = sum.skills[skill] ?? {actions: 0, credits: 0};
-        usage.actions++; usage.credits += row.credits; sum.skills[skill] = usage;
+        if (countsAsAction) usage.actions++;
+        usage.credits += row.credits; sum.skills[skill] = usage;
       }
       for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const) sum[key] += row[key];
       byUser.set(row.actorId, sum);

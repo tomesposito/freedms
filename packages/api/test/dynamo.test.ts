@@ -524,3 +524,41 @@ test('available index bounds hosted reads as sold history grows and stays in syn
   assert.equal((await repo.listPage({status: 'available', limit: 1, offset: 3})).total, 51);
   assert.ok(transactions.at(-1)?.input.TransactItems?.some(i => i.Put?.Item?.SK === 'EVENT#delete'));
 });
+
+test('Dynamo site chat rate counter retries contention and isolates tenants and windows', async () => {
+  const stored = new Map<string, {bucket: number; count: number}>();
+  let collide = true;
+  const client = {send: async (command: GetCommand | TransactWriteCommand) => {
+    if (command instanceof GetCommand) {
+      assert.equal(command.input.ConsistentRead, true);
+      const data = stored.get(`${command.input.Key?.PK}/${command.input.Key?.SK}`);
+      return data ? {Item: {data}} : {};
+    }
+    assert.equal(command.input.TransactItems?.length, 1);
+    const put = command.input.TransactItems![0].Put!;
+    const {PK, SK, data} = put.Item!;
+    assert.equal(SK, `SITECHATRATE#${data.bucket}`);
+    const key = `${PK}/${SK}`;
+    const old = stored.get(key);
+    assert.equal(put.ConditionExpression, old ? '#d.#b = :b AND #d.#c = :c' : 'attribute_not_exists(PK)');
+    assert.deepEqual(put.ExpressionAttributeValues, old ? {':b': old.bucket, ':c': old.count} : undefined);
+    if (collide) {
+      collide = false;
+      stored.set(key, {bucket: data.bucket, count: 1});
+      throw Object.assign(Error(), {name: 'TransactionCanceledException', CancellationReasons: [{Code: 'ConditionalCheckFailed'}]});
+    }
+    stored.set(key, data);
+    return {};
+  }} as unknown as DynamoDBDocumentClient;
+  const repositories = new DynamoRepositories('table', client);
+  const repo = repositories.forTenant('A');
+  assert.equal(await repo.consumeSiteChatAttempt(1, 2), true);
+  assert.equal(await repo.consumeSiteChatAttempt(1, 2), false);
+  assert.equal(await repo.consumeSiteChatAttempt(2, 2), true);
+  assert.equal(await repositories.forTenant('B').consumeSiteChatAttempt(1, 2), true);
+  assert.deepEqual([...stored], [
+    ['TENANT#A/SITECHATRATE#1', {bucket: 1, count: 2}],
+    ['TENANT#A/SITECHATRATE#2', {bucket: 2, count: 1}],
+    ['TENANT#B/SITECHATRATE#1', {bucket: 1, count: 1}],
+  ]);
+});

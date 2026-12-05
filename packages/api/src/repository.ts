@@ -47,6 +47,7 @@ export interface TenantRepository {
   saveMcpRegistration(record: McpRegistration): Promise<void>;
   deleteMcpRegistration(clientId: string): Promise<void>;
   consumeMcpRegistrationAttempt(source: string, bucket: number, limit: number): Promise<boolean>;
+  consumeSiteChatAttempt(bucket: number, limit: number): Promise<boolean>;
   mcpGrants(): Promise<McpGrant[]>;
   mcpGrant(id: string): Promise<McpGrant | undefined>;
   saveMcpGrant(record: McpGrant, expectedVersion: number, event?: OutboxEvent): Promise<void>;
@@ -507,7 +508,10 @@ export function assertAssistantCycle(tenantId: string, record: AssistantCycle, e
 export function assertAssistantLedger(tenantId: string, record: AssistantLedgerEntry) {
   assertScope(tenantId, record);
   const prices = {read: 1, write: 2, photo: 3, answer: 1, usage: 0};
-  if (prices[record.actionClass] !== record.credits || !record.action || !record.actorId ||
+  const validCredits = record.actionClass === 'refund'
+    ? Number.isSafeInteger(record.credits) && record.credits < 0
+    : prices[record.actionClass] === record.credits;
+  if (!validCredits || !record.action || !record.actorId ||
       !Number.isFinite(Date.parse(record.cycleStart)) || !Number.isFinite(Date.parse(record.createdAt)) ||
       [record.inputTokens, record.outputTokens, record.cacheReadTokens, record.cacheWriteTokens].some(n => !Number.isSafeInteger(n) || n < 0)) throw new Error('Invalid assistant ledger');
 }

@@ -1,4 +1,5 @@
 import type { Vehicle } from '@freedms/shared';
+import { ASSISTANT_SETTLEMENT_RESERVE_MS, expired, withinAssistantBudget } from './assistant.js';
 import { ANSWER_PRICE, AssistantBilling, zeroUsage, type AssistantMeter } from './assistant-billing.js';
 import type { AssistantMessage, AssistantProvider, AssistantToolSpec } from './assistant-provider.js';
 import { assistantFailure } from './assistant-provider.js';
@@ -61,36 +62,65 @@ export interface SiteChatResult { reply: string; source?: string; vehicleId?: st
  * evidence behind it, so an ungrounded answer is never shipped or billed
  * as a grounded one. */
 export const SITE_CHAT_FALLBACK = 'I don\'t have that in the store\'s live records, so I can\'t answer it from here. I can take your name and a number, and the store will help you.';
+export const SITE_CHAT_TURN_BUDGET_MS = 45_000;
 export async function runSiteChat(args: {
   repo: TenantRepository; provider: AssistantProvider; meter: AssistantMeter; tenantId: string;
   info: SiteInfo; photoBase: string; history: {role: 'user' | 'assistant'; text: string}[]; message: string; vehicleId?: string;
+  now?: () => number;
 }): Promise<SiteChatResult> {
   const {repo, provider, meter, info, photoBase} = args;
-  let contextVehicle: PublicVehicleRecord | undefined;
-  if (args.vehicleId) {
-    const found = await repo.get(args.vehicleId);
-    if (found && isPubliclyVisibleVehicle(found)) contextVehicle = publicVehicleRecord(found, photoBase);
-  }
-  const messages: AssistantMessage[] = args.history.map(turn => ({role: turn.role, content: [{text: turn.text}]}));
-  const lead = contextVehicle
-    ? `Website chat. The shopper is viewing this vehicle on the store's website: ${JSON.stringify(contextVehicle)}`
-    : 'Website chat.';
-  messages.push({role: 'user', content: [{text: lead}, {text: args.message}]});
-  let usage = zeroUsage;
-  let lastRecords: PublicVehicleRecord[] | undefined;
-  let usedStoreInfo = false;
+  const now = args.now ?? (() => performance.now());
+  const deadline = now() + SITE_CHAT_TURN_BUDGET_MS;
+  const totalRemaining = () => deadline - now();
+  const remainingWork = () => totalRemaining() - ASSISTANT_SETTLEMENT_RESERVE_MS;
+  const usage = {...zeroUsage};
+  let delivered = false;
+  let reservation: Promise<string | undefined> | undefined;
   try {
+    let contextVehicle: PublicVehicleRecord | undefined;
+    if (args.vehicleId) {
+      const found = await withinAssistantBudget(() => repo.get(args.vehicleId!), remainingWork());
+      if (found === expired) throw assistantFailure();
+      if (found && isPubliclyVisibleVehicle(found)) contextVehicle = publicVehicleRecord(found, photoBase);
+    }
+    const messages: AssistantMessage[] = args.history.map(turn => ({role: turn.role, content: [{text: turn.text}]}));
+    const lead = contextVehicle
+      ? `Website chat. The shopper is viewing this vehicle on the store's website: ${JSON.stringify(contextVehicle)}`
+      : 'Website chat.';
+    messages.push({role: 'user', content: [{text: lead}, {text: args.message}]});
+    let lastRecords: PublicVehicleRecord[] | undefined;
+    let usedStoreInfo = false;
+
+    if (!meter.reserve || !meter.releaseReservation) throw new ApiError(503, 'CHAT_UNAVAILABLE', 'The chat is unavailable right now.');
+    const stop = await withinAssistantBudget(() => {
+      reservation = meter.reserve!('website-chat-answer', ANSWER_PRICE);
+      return reservation;
+    }, remainingWork());
+    if (stop === expired) throw assistantFailure();
+    if (stop !== undefined) throw new ApiError(503, 'CHAT_UNAVAILABLE', 'The chat is unavailable right now.');
+
     for (let round = 0; round <= 4; round++) {
-      let answer: AssistantMessage;
+      const timeoutMs = Math.min(15_000, Math.floor(remainingWork()));
+      if (timeoutMs <= 0) throw assistantFailure();
+      let answer: AssistantMessage | typeof expired;
+      let roundUsage: typeof zeroUsage | undefined;
       try {
-        answer = await provider.converse(messages, siteChatToolSpecs, {system: SITE_CHAT_SYSTEM, timeoutMs: 15_000});
+        answer = await withinAssistantBudget(() => provider.converse(messages, siteChatToolSpecs, {
+          system: SITE_CHAT_SYSTEM, timeoutMs, onUsage: tokens => { roundUsage = tokens; },
+        }), remainingWork());
       } catch (error) {
         // A provider failure is a failed turn: free for the dealer, and the
         // shopper sees the plain could-not-answer line from the page script.
-        if (error instanceof ApiError) throw error;
+        if (remainingWork() > 0 && error instanceof ApiError) throw error;
         throw assistantFailure();
       }
-      usage = provider.lastUsage ? {...provider.lastUsage} : zeroUsage;
+      if (answer === expired) throw assistantFailure();
+      roundUsage ??= provider.lastUsage;
+      if (roundUsage) {
+        for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const)
+          usage[key] += roundUsage[key];
+      }
+      if (remainingWork() <= 0) throw assistantFailure();
       const calls = answer.content?.flatMap(block => block.toolUse ? [block.toolUse] : []) ?? [];
       if (!calls.length) {
         let reply = answer.content?.map(block => block.text ?? '').join('\n').trim() ?? '';
@@ -101,14 +131,6 @@ export async function runSiteChat(args: {
         // search with nothing else behind it, becomes the honest fallback.
         const grounded = (lastRecords !== undefined && lastRecords.length > 0) || usedStoreInfo || !!contextVehicle;
         if (!grounded) reply = SITE_CHAT_FALLBACK;
-        // Q1 (approved 2026-11-28): one credit per answered shopper turn,
-        // however many read lookups grounded it; failed turns are free
-        // because the charge only settles here, on a finished answer.
-        const stop = await meter.beforeWrite(ANSWER_PRICE);
-        if (stop) throw new ApiError(503, 'CHAT_UNAVAILABLE', 'The chat is unavailable right now.');
-        const settlement = await meter.charge('website-chat-answer', ANSWER_PRICE, usage);
-        if (settlement) return {reply: 'Sorry — I could not finish that answer. Please call the store or use the contact form, and they will help you.'};
-        usage = zeroUsage; // The settled entry already carries this turn's tokens.
         const source = lastRecords?.length === 1 ? `From the live listing for stock ${lastRecords[0].stockNumber}.`
           : lastRecords?.length ? 'From the store\'s live inventory.'
           : usedStoreInfo ? 'From the store\'s website settings.'
@@ -118,30 +140,45 @@ export async function runSiteChat(args: {
         // callback lead, so the lead names the discussed car, not just
         // whichever page the shopper happened to start on.
         const vehicleId = lastRecords?.length === 1 ? lastRecords[0].id : contextVehicle?.id;
+        delivered = true;
         return {reply, ...(source ? {source} : {}), ...(vehicleId ? {vehicleId} : {})};
       }
       if (round === 4) throw assistantFailure();
-      if (calls.length > 4 || calls.some(call => !call.toolUseId || !call.name)) throw assistantFailure();
+      if (calls.length > 4 || new Set(calls.map(call => call.toolUseId)).size !== calls.length)
+        throw assistantFailure();
       messages.push(answer);
       const results: NonNullable<AssistantMessage['content']> = [];
       for (const call of calls) {
-        let payload: unknown; let isError = false;
+        if (!call.toolUseId) throw assistantFailure();
+        let payload: unknown;
         if (call.name === 'search_inventory') {
           const query = typeof (call.input as {query?: unknown})?.query === 'string' ? (call.input as {query: string}).query.slice(0, 200) : '';
-          lastRecords = await searchPublicInventory(repo, query, photoBase);
+          const records = await withinAssistantBudget(() => searchPublicInventory(repo, query, photoBase), remainingWork());
+          if (records === expired) throw assistantFailure();
+          lastRecords = records;
           payload = {vehicles: lastRecords};
         } else if (call.name === 'store_info') {
           usedStoreInfo = true;
           payload = info;
-        } else { payload = {error: 'Tool unavailable.'}; isError = true; }
-        results.push({toolResult: {toolUseId: call.toolUseId!, status: isError ? 'error' : 'success', content: [{text: JSON.stringify(payload)}]}});
+        } else throw assistantFailure();
+        results.push({toolResult: {toolUseId: call.toolUseId, status: 'success', content: [{text: JSON.stringify(payload)}]}});
       }
       messages.push({role: 'user', content: results});
     }
     throw assistantFailure();
   } finally {
+    if (!delivered && meter.releaseReservation) {
+      // An in-flight debit can become durable after its work budget expires.
+      // Queue the refund behind it and bound how long the response waits.
+      const release = async () => {
+        try { await reservation; } catch { /* Check for a reservation even if admission failed. */ }
+        await meter.releaseReservation!();
+      };
+      const pending = release().catch(() => {});
+      await withinAssistantBudget(() => pending, totalRemaining());
+    }
     if (meter.recordUsage && Object.values(usage).some(tokens => tokens !== 0)) {
-      try { await meter.recordUsage(usage); } catch { /* Telemetry never blocks a shopper answer. */ }
+      try { await withinAssistantBudget(() => meter.recordUsage!(usage), totalRemaining()); } catch { /* Telemetry never blocks a shopper answer. */ }
     }
     void meter.finish().catch(() => {});
   }

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import type { AssistantPlan, AuthClaims, OutboxEvent } from '@freedms/shared';
-import { AssistantBilling, assistantCycleDates, proratedAssistantCredits, priceForTool, PHOTO_PRICE, zeroUsage } from '../src/assistant-billing.js';
+import { ANSWER_PRICE, AssistantBilling, assistantCycleDates, proratedAssistantCredits, priceForTool, PHOTO_PRICE, zeroUsage } from '../src/assistant-billing.js';
 import { MemoryRepositories } from '../src/memory.js';
 import { createHandler } from '../src/handler.js';
 import { runAssistant } from '../src/assistant.js';
@@ -86,6 +86,48 @@ test('assistant waiting list joins, changes, leaves, grants nothing, and stays t
   await s.plan();
   await assert.rejects(() => s.billing.joinWaitlist(s.actor, {tier: 'assistant'}), /already has an AI assistant plan/);
 });
+test('site chat reserves immediately, refunds once, and settles delivery for one credit', async () => {
+  const {billing, actor, plan, balance, repo} = await setup();
+  await plan(); await balance(1);
+  const shopper = {tenantId: actor.tenantId, userId: 'website-chat', role: 'staff' as const};
+  const first = await billing.siteChatMeter(shopper);
+  const second = await billing.siteChatMeter(shopper);
+  assert.ok(first?.reserve && first.releaseReservation && second?.reserve);
+  assert.equal(await first.reserve('website-chat-answer', ANSWER_PRICE), undefined);
+  assert.equal((await billing.pool(actor)).usedCredits, 1);
+  assert.equal(await first.finish(), 1);
+  assert.equal(typeof await second.reserve('website-chat-answer', ANSWER_PRICE), 'string');
+
+  await first.releaseReservation();
+  await first.releaseReservation();
+  assert.equal((await billing.pool(actor)).usedCredits, 0);
+  assert.equal(await first.finish(), 0);
+  const rows = await repo.assistantLedger('2026-01-01');
+  assert.equal(rows.length, 2);
+  assert.equal(rows.filter(row => row.actionClass === 'refund').length, 1);
+  const usage = (await billing.usage(actor)).byUser.find(row => row.userId === shopper.userId);
+  assert.equal(usage?.actions, 1);
+  assert.equal(usage?.credits, 0);
+
+  assert.equal(await second.reserve('website-chat-answer', ANSWER_PRICE), undefined);
+  assert.equal(await second.finish(), 1);
+  assert.equal((await billing.pool(actor)).usedCredits, 1);
+});
+
+test('concurrent site chat meters admit exactly one turn for the last credit', async () => {
+  const {billing, actor, plan, balance} = await setup();
+  await plan(); await balance(1);
+  const shopper = {tenantId: actor.tenantId, userId: 'website-chat', role: 'staff' as const};
+  const meters = await Promise.all([billing.siteChatMeter(shopper), billing.siteChatMeter(shopper)]);
+  const results = await Promise.all(meters.map(meter => {
+    assert.ok(meter?.reserve);
+    return meter.reserve('website-chat-answer', ANSWER_PRICE);
+  }));
+  assert.equal(results.filter(result => result === undefined).length, 1);
+  assert.equal(results.filter(result => typeof result === 'string').length, 1);
+  assert.equal((await billing.pool(actor)).usedCredits, 1);
+});
+
 test('assistant billing prices derive from registry methods and reserve photo pricing', () => {
   for (const tool of tools) assert.deepEqual(priceForTool(tool.name), {actionClass: tool.method === 'GET' ? 'read' : 'write', credits: tool.method === 'GET' ? 1 : 2});
   assert.equal(priceForTool('unknown'), undefined); assert.deepEqual(PHOTO_PRICE, {actionClass: 'photo', credits: 3});

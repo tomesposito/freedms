@@ -33,5 +33,5 @@ export interface PhotoBackgroundUsage {
 export interface AssistantLedgerEntry extends AssistantTokenUsage {
   photoBackgroundUsage?: PhotoBackgroundUsage;
   id: string; tenantId: string; actorId: string; action: string;
-  actionClass: 'read' | 'write' | 'photo' | 'answer' | 'usage'; credits: number; cycleStart: string; createdAt: string;
+  actionClass: 'read' | 'write' | 'photo' | 'answer' | 'usage' | 'refund'; credits: number; cycleStart: string; createdAt: string;
 }
