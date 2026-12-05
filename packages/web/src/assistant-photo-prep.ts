@@ -158,7 +158,7 @@ export function scopeHtml(scope: PhotoPrepScope, balance: number, cap: number, o
   const estimate = count * price;
   const tooMuch = estimate > cap || estimate > balance + overage;
   return `<div class="assistant-user">Prep photos for ${e(scope.vehicle.stockNumber)}</div>
-    <p>Choose photos to review for cover order, light and color, VIN, mileage, damage, and a listing description.</p>
+    <p>Choose photos to review for cover order, light and color, VIN, mileage, and a listing description. Check each suggestion before approving it. This pilot does not inspect vehicle damage.</p>
     <fieldset class="prep-scope" ${busy ? 'disabled' : ''}><legend>Photo prep scope</legend>
     <label><input type="radio" name="prep-scope" value="whole" ${scope.mode === 'whole' ? 'checked' : ''}> Whole vehicle</label>
     <label><input type="radio" name="prep-scope" value="selected" ${scope.mode === 'selected' ? 'checked' : ''}> Selected photos</label>

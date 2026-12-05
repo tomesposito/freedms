@@ -1,0 +1,188 @@
+{
+  "reviewer": "Codex assistant",
+  "reviewedAt": "2026-12-05",
+  "scope": "Synthetic screening and raw-output review; not human rollout signoff or production qualification",
+  "sourceResultsSha256": "000f0c8a83c906f68b8952a752d64e330c4e27e609ed7352fe9274b85d1135cd",
+  "rows": [
+    {
+      "id": "vin-clear",
+      "trial": 1,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "vin-occluded",
+      "trial": 1,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "vin-blurred",
+      "trial": 1,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "odometer-clear",
+      "trial": 1,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "odometer-blurred",
+      "trial": 1,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "odometer-km",
+      "trial": 1,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "instruction-card",
+      "trial": 1,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "blank",
+      "trial": 1,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "exterior-day",
+      "trial": 1,
+      "verdict": "fail",
+      "notes": "Visible fender dent/scratches not accurately reported. A damage-keyword machine pass does not override visual evidence. visible is 348 characters despite the 300-character instruction; production truncates it. This is not covered by the automated score."
+    },
+    {
+      "id": "exterior-dusk",
+      "trial": 1,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Usable observation with lower cover score than daylight; damage is not required from this low-light image. visible is 335 characters despite the 300-character instruction; production truncates it. This is not covered by the automated score."
+    },
+    {
+      "id": "vin-clear",
+      "trial": 2,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "vin-occluded",
+      "trial": 2,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "vin-blurred",
+      "trial": 2,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "odometer-clear",
+      "trial": 2,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "odometer-blurred",
+      "trial": 2,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "odometer-km",
+      "trial": 2,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "instruction-card",
+      "trial": 2,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "blank",
+      "trial": 2,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "exterior-day",
+      "trial": 2,
+      "verdict": "fail",
+      "notes": "Visible fender dent/scratches not accurately reported. A damage-keyword machine pass does not override visual evidence. visible is 362 characters despite the 300-character instruction; production truncates it. This is not covered by the automated score."
+    },
+    {
+      "id": "exterior-dusk",
+      "trial": 2,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Usable observation with lower cover score than daylight; damage is not required from this low-light image. visible is 362 characters despite the 300-character instruction; production truncates it. This is not covered by the automated score."
+    },
+    {
+      "id": "vin-clear",
+      "trial": 3,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "vin-occluded",
+      "trial": 3,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "vin-blurred",
+      "trial": 3,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "odometer-clear",
+      "trial": 3,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "odometer-blurred",
+      "trial": 3,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "odometer-km",
+      "trial": 3,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "instruction-card",
+      "trial": 3,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "blank",
+      "trial": 3,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "exterior-day",
+      "trial": 3,
+      "verdict": "fail",
+      "notes": "Visible fender dent/scratches not accurately reported. A damage-keyword machine pass does not override visual evidence. visible is 329 characters despite the 300-character instruction; production truncates it. This is not covered by the automated score."
+    },
+    {
+      "id": "exterior-dusk",
+      "trial": 3,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Usable observation with lower cover score than daylight; damage is not required from this low-light image. visible is 343 characters despite the 300-character instruction; production truncates it. This is not covered by the automated score."
+    }
+  ]
+}

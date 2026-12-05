@@ -205,6 +205,15 @@ capture at `docs/screenshots/ai-assistant.png`.
 
 ### Independent chat and photo models
 
+The photo-prep pilot offers reviewed cover order, light/color adjustments, VIN
+comparison, miles-odometer readings and listing drafts. It does not provide AI
+damage inspection: model damage observations are withheld from suggestions until
+the quality gate in #260 passes. Inspect vehicle condition separately. Background
+replacement is unavailable without a separately configured and validated editor.
+Photo prep costs 3 credits per successfully processed photo; suggestions do not
+change inventory until the dealer approves them. VIN comparison never overwrites
+the vehicle's VIN.
+
 `FREEDMS_ASSISTANT_CHAT_MODEL` overrides only chat. Photo prep uses
 `FREEDMS_ASSISTANT_PHOTO_PREP_MODEL`, then the shared `FREEDMS_ASSISTANT_MODEL`;
 it never falls back to the chat override. Known text-only Ergo 1.0 and Nemotron

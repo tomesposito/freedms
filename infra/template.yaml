@@ -170,20 +170,20 @@ Rules:
       - Assert: !Or
           - !And
               - !Equals [!Ref AssistantChatModelId, '']
-              - !Equals [!Join ['', !Ref AssistantChatModelResources], '']
+              - !EachMemberEquals [!Ref AssistantChatModelResources, '']
           - !And
               - !Not [!Equals [!Ref AssistantChatModelId, '']]
-              - !Not [!Equals [!Join ['', !Ref AssistantChatModelResources], '']]
+              - !Not [!Contains [!Ref AssistantChatModelResources, '']]
         AssertDescription: AssistantChatModelId and exact invocation resources must be provided together
   AssistantPhotoPrepModelPairing:
     Assertions:
       - Assert: !Or
           - !And
               - !Equals [!Ref AssistantPhotoPrepModelId, '']
-              - !Equals [!Join ['', !Ref AssistantPhotoPrepModelResources], '']
+              - !EachMemberEquals [!Ref AssistantPhotoPrepModelResources, '']
           - !And
               - !Not [!Equals [!Ref AssistantPhotoPrepModelId, '']]
-              - !Not [!Equals [!Join ['', !Ref AssistantPhotoPrepModelResources], '']]
+              - !Not [!Contains [!Ref AssistantPhotoPrepModelResources, '']]
         AssertDescription: AssistantPhotoPrepModelId and exact invocation resources must be provided together
 Resources:
   Table:

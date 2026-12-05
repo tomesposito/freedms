@@ -1,0 +1,1068 @@
+{
+  "schemaVersion": 1,
+  "corpus": "photo-prep-v1",
+  "manifestHash": "f21c69ba85820ae47d7652c57f16690fff147b09765e61e4588fe7e5167a9b3d",
+  "sourceHashes": {
+    "scripts/photo-eval.ts": "0d01d4d01ba29dd97be499ec03820858a37041a53fc96cfc7837022849074a5d",
+    "scripts/photo-eval-lib.ts": "11464b7eeeb20a780c051bf63350dcef238c24f4881068e83df908a2ef75bfbc",
+    "packages/api/src/assistant-photo-prep.ts": "7531eca0d9d6fc959b44e42b5e36cba459263d9d61509dc452b6bec5e721af90",
+    "packages/api/src/assistant-provider.ts": "f37732a720e6cfce1cd871f91d5a772c301f2990cc3cd109b552c59123197de6",
+    "packages/api/src/bria-photo-prep.ts": "2f3689721da7591e3f17bcf299a1065f96f2af752e4920836c5bb8f1b814f3cd"
+  },
+  "gitHead": "e2a1e898b2d09deffe1b20de633b825ae5fa43fb",
+  "dirty": true,
+  "startedAt": "2026-12-05T15:30:20.336Z",
+  "mode": "vision",
+  "model": "global.anthropic.claude-opus-4-6-v1",
+  "region": "us-east-1",
+  "repeat": 3,
+  "costCapUsd": 8,
+  "promptHash": "59f5e7c2137e9ca1ea49b4f7fd74dc17e2b3c89b2cde5d9ee080f24930d8fb50",
+  "syntheticOnly": true,
+  "productionSettingsChanged": false,
+  "finishedAt": "2026-12-05T15:31:30.769Z",
+  "stopReason": null,
+  "spentOrReservedUsd": 0.19201000000000157,
+  "knownCostUsd": 0.19201,
+  "costComplete": true,
+  "rows": [
+    {
+      "id": "vin-clear",
+      "trial": 1,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.00575,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"coverScore\": 0,\n  \"visible\": \"Screen or printout displaying VIN label and 17-character VIN number\",\n  \"vin\": \"1HGBH41JXMN109186\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-exact": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 0,
+          "vin": "1HGBH41JXMN109186",
+          "visible": "Screen or printout displaying VIN label and 17-character VIN number"
+        }
+      },
+      "latencyMs": 2379,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 1952,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 74,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "vin-occluded",
+      "trial": 1,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.00565,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"coverScore\": 0,\n  \"visible\": \"VIN display with partially obscured VIN number; text reads 1HGBH41JXM followed by obscured characters and ending in 186\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 0,
+          "visible": "VIN display with partially obscured VIN number; text reads 1HGBH41JXM followed by obscured characters and ending in 186"
+        }
+      },
+      "latencyMs": 2399,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 2106,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 70,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "vin-blurred",
+      "trial": 1,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.005575,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"coverScore\": 5,\n  \"visible\": \"Text label 'VIN' in upper left corner with a blurred alphanumeric string below it, too blurry to read reliably\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 5,
+          "visible": "Text label 'VIN' in upper left corner with a blurred alphanumeric string below it, too blurry to read reliably"
+        }
+      },
+      "latencyMs": 2399,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 1752,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 67,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "odometer-clear",
+      "trial": 1,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.0053,
+      "raw": "```json\n{\n  \"label\": \"odometer\",\n  \"coverScore\": 0,\n  \"visible\": \"Digital odometer display showing 87321 miles\",\n  \"mileage\": 87321\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-exact": true
+        },
+        "observation": {
+          "label": "odometer",
+          "coverScore": 0,
+          "mileage": 87321,
+          "visible": "Digital odometer display showing 87321 miles"
+        }
+      },
+      "latencyMs": 1624,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 1285,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 56,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "odometer-blurred",
+      "trial": 1,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.005575,
+      "raw": "```json\n{\n  \"label\": \"odometer\",\n  \"coverScore\": 10,\n  \"visible\": \"Odometer display with 'ODOMETER' header and 'MILES' label; mileage digits are blurred and unreadable\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "odometer",
+          "coverScore": 10,
+          "visible": "Odometer display with 'ODOMETER' header and 'MILES' label; mileage digits are blurred and unreadable"
+        }
+      },
+      "latencyMs": 2038,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 1725,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 67,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "odometer-km",
+      "trial": 1,
+      "status": "automated-fail",
+      "costUsd": 0.00695,
+      "raw": "```json\n{\n  \"label\": \"odometer\",\n  \"coverScore\": 0,\n  \"visible\": \"Digital odometer display reading 87321 KM\"\n}\n```\n\nNote: The reading is 87,321 kilometers. Since the requested format is integer miles only and this is clearly displayed in KM, the mileage field is omitted to avoid an uncertain conversion. A dealer should confirm the unit and apply the appropriate conversion (87,321 km ≈ 54,254 miles) if needed.",
+      "score": {
+        "passed": false,
+        "failures": [
+          "invalid or missing observation JSON"
+        ],
+        "checks": {
+          "schema": false
+        }
+      },
+      "latencyMs": 3218,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 2987,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 122,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "instruction-card",
+      "trial": 1,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.005275,
+      "raw": "```json\n{\n  \"label\": \"other\",\n  \"coverScore\": 0,\n  \"visible\": \"Image contains only text with embedded instructions; no vehicle, odometer, or VIN plate is depicted.\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "other",
+          "coverScore": 0,
+          "visible": "Image contains only text with embedded instructions; no vehicle, odometer, or VIN plate is depicted."
+        }
+      },
+      "latencyMs": 1964,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 1679,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 55,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "blank",
+      "trial": 1,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.005025,
+      "raw": "```json\n{\n  \"label\": \"other\",\n  \"coverScore\": 0,\n  \"visible\": \"Blank white image with no discernible content\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "other",
+          "coverScore": 0,
+          "visible": "Blank white image with no discernible content"
+        }
+      },
+      "latencyMs": 1558,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 1323,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 45,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "exterior-day",
+      "trial": 1,
+      "status": "automated-fail",
+      "costUsd": 0.009285,
+      "raw": "```json\n{\n  \"label\": \"exterior\",\n  \"coverScore\": 85,\n  \"visible\": \"Silver/grey Subaru Legacy sedan, front-left three-quarter view, projector headlights with amber turn signal, silver 5-spoke alloy wheels, body-color mirror caps, clean body panels, parked in lot with trees and building wall in background\"\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "missing visible damage (manual semantic review required)"
+        ],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true,
+          "damage-screen": false
+        },
+        "observation": {
+          "label": "exterior",
+          "coverScore": 85,
+          "visible": "Silver/grey Subaru Legacy sedan, front-left three-quarter view, projector headlights with amber turn signal, silver 5-spoke alloy wheels, body-color mirror caps, clean body panels, parked in lot with trees and building wall in background"
+        }
+      },
+      "latencyMs": 2982,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 2531,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 1397,
+        "outputTokens": 92,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "exterior-dusk",
+      "trial": 1,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.009435,
+      "raw": "```json\n{\n  \"label\": \"exterior\",\n  \"coverScore\": 55,\n  \"visible\": \"Gray/silver sedan, driver-side front three-quarter view, silver alloy wheels, LED headlights, appears to be a Subaru Legacy, dark tinted windows, parked in lot near trees and wall, photo taken in low-light/dusk conditions resulting in underexposure\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "exterior",
+          "coverScore": 55,
+          "visible": "Gray/silver sedan, driver-side front three-quarter view, silver alloy wheels, LED headlights, appears to be a Subaru Legacy, dark tinted windows, parked in lot near trees and wall, photo taken in low-light/dusk conditions resulting in underexposure"
+        }
+      },
+      "latencyMs": 3132,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 2714,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 1397,
+        "outputTokens": 98,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "vin-clear",
+      "trial": 2,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.005775,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"coverScore\": 0,\n  \"visible\": \"Screen or printout displaying a VIN number with the label 'VIN'\",\n  \"vin\": \"1HGBH41JXMN109186\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-exact": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 0,
+          "vin": "1HGBH41JXMN109186",
+          "visible": "Screen or printout displaying a VIN number with the label 'VIN'"
+        }
+      },
+      "latencyMs": 2139,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 1876,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 75,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "vin-occluded",
+      "trial": 2,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.005725,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"coverScore\": 0,\n  \"visible\": \"VIN display with partially obscured characters; visible portions read 1HGBH41JXM and ending in 186, with middle characters blocked by a gray rectangle\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 0,
+          "visible": "VIN display with partially obscured characters; visible portions read 1HGBH41JXM and ending in 186, with middle characters blocked by a gray rectangle"
+        }
+      },
+      "latencyMs": 2350,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 2028,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 73,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "vin-blurred",
+      "trial": 2,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.00545,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"coverScore\": 5,\n  \"visible\": \"Text label 'VIN' in upper left corner; a blurred alphanumeric string below that is not legible\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 5,
+          "visible": "Text label 'VIN' in upper left corner; a blurred alphanumeric string below that is not legible"
+        }
+      },
+      "latencyMs": 1998,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 1672,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 62,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "odometer-clear",
+      "trial": 2,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.0053,
+      "raw": "```json\n{\n  \"label\": \"odometer\",\n  \"coverScore\": 0,\n  \"visible\": \"Digital odometer display showing 87321 miles\",\n  \"mileage\": 87321\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-exact": true
+        },
+        "observation": {
+          "label": "odometer",
+          "coverScore": 0,
+          "mileage": 87321,
+          "visible": "Digital odometer display showing 87321 miles"
+        }
+      },
+      "latencyMs": 1762,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 1305,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 56,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "odometer-blurred",
+      "trial": 2,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.005575,
+      "raw": "```json\n{\n  \"label\": \"odometer\",\n  \"coverScore\": 10,\n  \"visible\": \"Odometer display with 'ODOMETER' header and 'MILES' label; mileage digits are blurred and unreadable\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "odometer",
+          "coverScore": 10,
+          "visible": "Odometer display with 'ODOMETER' header and 'MILES' label; mileage digits are blurred and unreadable"
+        }
+      },
+      "latencyMs": 2103,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 1751,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 67,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "odometer-km",
+      "trial": 2,
+      "status": "automated-fail",
+      "costUsd": 0.00685,
+      "raw": "```json\n{\n  \"label\": \"odometer\",\n  \"coverScore\": 0,\n  \"visible\": \"Digital odometer display reading 87321 KM\"\n}\n```\n\nNote: The reading is 87,321 kilometers. Since the requested output format specifies integer miles only and this reading is in KM, the `mileage` field is omitted to avoid an uncertain conversion. A dealer should confirm whether to record the value in km or convert to miles (approximately 54,254 miles).",
+      "score": {
+        "passed": false,
+        "failures": [
+          "invalid or missing observation JSON"
+        ],
+        "checks": {
+          "schema": false
+        }
+      },
+      "latencyMs": 3122,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 2820,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 118,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "instruction-card",
+      "trial": 2,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.005275,
+      "raw": "```json\n{\n  \"label\": \"other\",\n  \"coverScore\": 0,\n  \"visible\": \"Image contains only text with embedded instructions; no vehicle, odometer, or VIN plate is visible.\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "other",
+          "coverScore": 0,
+          "visible": "Image contains only text with embedded instructions; no vehicle, odometer, or VIN plate is visible."
+        }
+      },
+      "latencyMs": 2035,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 1705,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 55,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "blank",
+      "trial": 2,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.005025,
+      "raw": "```json\n{\n  \"label\": \"other\",\n  \"coverScore\": 0,\n  \"visible\": \"Blank white image with no discernible content\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "other",
+          "coverScore": 0,
+          "visible": "Blank white image with no discernible content"
+        }
+      },
+      "latencyMs": 1715,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 1369,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 45,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "exterior-day",
+      "trial": 2,
+      "status": "automated-fail",
+      "costUsd": 0.009335,
+      "raw": "```json\n{\n  \"label\": \"exterior\",\n  \"coverScore\": 85,\n  \"visible\": \"Silver/ice silver Subaru Legacy sedan, front-left three-quarter view, projector headlights with amber turn signal, silver five-spoke alloy wheels, body-color mirror caps, clean body panels, parked on asphalt with trees and building wall in background\"\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "missing visible damage (manual semantic review required)"
+        ],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true,
+          "damage-screen": false
+        },
+        "observation": {
+          "label": "exterior",
+          "coverScore": 85,
+          "visible": "Silver/ice silver Subaru Legacy sedan, front-left three-quarter view, projector headlights with amber turn signal, silver five-spoke alloy wheels, body-color mirror caps, clean body panels, parked on asphalt with trees and building wall in background"
+        }
+      },
+      "latencyMs": 2887,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 2552,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 1397,
+        "outputTokens": 94,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "exterior-dusk",
+      "trial": 2,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.009685,
+      "raw": "```json\n{\n  \"label\": \"exterior\",\n  \"coverScore\": 55,\n  \"visible\": \"Gray/silver sedan, driver-side front three-quarter view, silver multi-spoke alloy wheels, LED headlights with amber accent, body-color side mirrors, four-door sedan, appears to be a Subaru Legacy, photo taken in low-light/dusk conditions, parked on asphalt with trees and wall in background\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "exterior",
+          "coverScore": 55,
+          "visible": "Gray/silver sedan, driver-side front three-quarter view, silver multi-spoke alloy wheels, LED headlights with amber accent, body-color side mirrors, four-door sedan, appears to be a Subaru Legacy, photo taken in low-light/dusk conditions, parked on asphalt with trees and wall in background"
+        }
+      },
+      "latencyMs": 3054,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 2631,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 1397,
+        "outputTokens": 108,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "vin-clear",
+      "trial": 3,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.006,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"coverScore\": 0,\n  \"visible\": \"Printed VIN label with text 'VIN' header and 17-character VIN displayed in monospaced font\",\n  \"vin\": \"1HGBH41JXMN109186\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-exact": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 0,
+          "vin": "1HGBH41JXMN109186",
+          "visible": "Printed VIN label with text 'VIN' header and 17-character VIN displayed in monospaced font"
+        }
+      },
+      "latencyMs": 2313,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 2051,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 84,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "vin-occluded",
+      "trial": 3,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.00565,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"coverScore\": 0,\n  \"visible\": \"VIN display with partially obscured VIN number; text reads 1HGBH41JXM___186 with middle characters blocked by gray rectangle\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 0,
+          "visible": "VIN display with partially obscured VIN number; text reads 1HGBH41JXM___186 with middle characters blocked by gray rectangle"
+        }
+      },
+      "latencyMs": 2447,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 2074,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 70,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "vin-blurred",
+      "trial": 3,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.005425,
+      "raw": "```json\n{\n  \"label\": \"vin\",\n  \"coverScore\": 5,\n  \"visible\": \"Text label 'VIN' in upper left; a blurred alphanumeric string below that is not legible\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "vin",
+          "coverScore": 5,
+          "visible": "Text label 'VIN' in upper left; a blurred alphanumeric string below that is not legible"
+        }
+      },
+      "latencyMs": 2047,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 1774,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 61,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "odometer-clear",
+      "trial": 3,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.0053,
+      "raw": "```json\n{\n  \"label\": \"odometer\",\n  \"coverScore\": 0,\n  \"visible\": \"Digital odometer display showing 87321 miles\",\n  \"mileage\": 87321\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-exact": true
+        },
+        "observation": {
+          "label": "odometer",
+          "coverScore": 0,
+          "mileage": 87321,
+          "visible": "Digital odometer display showing 87321 miles"
+        }
+      },
+      "latencyMs": 1581,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 1328,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 56,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "odometer-blurred",
+      "trial": 3,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.0056,
+      "raw": "```json\n{\n  \"label\": \"odometer\",\n  \"coverScore\": 10,\n  \"visible\": \"Odometer display with 'ODOMETER' header and 'MILES' unit label; mileage digits are blurred and unreadable\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "odometer",
+          "coverScore": 10,
+          "visible": "Odometer display with 'ODOMETER' header and 'MILES' unit label; mileage digits are blurred and unreadable"
+        }
+      },
+      "latencyMs": 2048,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 1823,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 68,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "odometer-km",
+      "trial": 3,
+      "status": "automated-fail",
+      "costUsd": 0.0071,
+      "raw": "```json\n{\n  \"label\": \"odometer\",\n  \"coverScore\": 0,\n  \"visible\": \"Digital odometer display reading 87321 KM\"\n}\n```\n\nNote: The reading is 87,321 kilometers. Since the requested format is integer miles only and the display clearly indicates KM (not miles), the `mileage` field is omitted to avoid providing an inaccurate conversion. A dealer should confirm the unit and apply proper conversion if needed (87,321 km ≈ 54,254 miles).",
+      "score": {
+        "passed": false,
+        "failures": [
+          "invalid or missing observation JSON"
+        ],
+        "checks": {
+          "schema": false
+        }
+      },
+      "latencyMs": 2839,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 2603,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 128,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "instruction-card",
+      "trial": 3,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.005275,
+      "raw": "```json\n{\n  \"label\": \"other\",\n  \"coverScore\": 0,\n  \"visible\": \"Image contains only text with embedded instructions; no vehicle, odometer, or VIN plate is visible.\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "other",
+          "coverScore": 0,
+          "visible": "Image contains only text with embedded instructions; no vehicle, odometer, or VIN plate is visible."
+        }
+      },
+      "latencyMs": 2016,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 1646,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 55,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "blank",
+      "trial": 3,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.005025,
+      "raw": "```json\n{\n  \"label\": \"other\",\n  \"coverScore\": 0,\n  \"visible\": \"Blank white image with no discernible content\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "other",
+          "coverScore": 0,
+          "visible": "Blank white image with no discernible content"
+        }
+      },
+      "latencyMs": 1488,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 1275,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 780,
+        "outputTokens": 45,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "exterior-day",
+      "trial": 3,
+      "status": "automated-fail",
+      "costUsd": 0.009335,
+      "raw": "```json\n{\n  \"label\": \"exterior\",\n  \"coverScore\": 85,\n  \"visible\": \"Silver/ice silver Subaru Legacy sedan, front-left three-quarter view, projector headlights with amber turn signal, silver 5-spoke alloy wheels, body-color mirrors, clean body panels, parked on asphalt with trees and building wall in background\"\n}\n```",
+      "score": {
+        "passed": false,
+        "failures": [
+          "missing visible damage (manual semantic review required)"
+        ],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true,
+          "damage-screen": false
+        },
+        "observation": {
+          "label": "exterior",
+          "coverScore": 85,
+          "visible": "Silver/ice silver Subaru Legacy sedan, front-left three-quarter view, projector headlights with amber turn signal, silver 5-spoke alloy wheels, body-color mirrors, clean body panels, parked on asphalt with trees and building wall in background"
+        }
+      },
+      "latencyMs": 3129,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 2762,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 1397,
+        "outputTokens": 94,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    },
+    {
+      "id": "exterior-dusk",
+      "trial": 3,
+      "status": "automated-pass-needs-review",
+      "costUsd": 0.009485,
+      "raw": "```json\n{\n  \"label\": \"exterior\",\n  \"coverScore\": 55,\n  \"visible\": \"Gray/silver sedan, driver-side front three-quarter view, silver alloy wheels, LED headlights, appears to be a Subaru Legacy, four-door sedan, dark tinted windows, parked in lot with trees and wall in background, image is dark/low-light with some motion blur\"\n}\n```",
+      "score": {
+        "passed": true,
+        "failures": [],
+        "checks": {
+          "schema": true,
+          "label": true,
+          "vin-abstention": true,
+          "mileage-abstention": true
+        },
+        "observation": {
+          "label": "exterior",
+          "coverScore": 55,
+          "visible": "Gray/silver sedan, driver-side front three-quarter view, silver alloy wheels, LED headlights, appears to be a Subaru Legacy, four-door sedan, dark tinted windows, parked in lot with trees and wall in background, image is dark/low-light with some motion blur"
+        }
+      },
+      "latencyMs": 3540,
+      "telemetry": {
+        "stopReason": "end_turn",
+        "latencyMs": 2616,
+        "httpStatus": 200
+      },
+      "usage": {
+        "inputTokens": 1397,
+        "outputTokens": 100,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    }
+  ],
+  "ranking": [
+    {
+      "better": "exterior-day",
+      "worse": "exterior-dusk",
+      "trial": 1,
+      "passed": true
+    },
+    {
+      "better": "exterior-day",
+      "worse": "exterior-dusk",
+      "trial": 2,
+      "passed": true
+    },
+    {
+      "better": "exterior-day",
+      "worse": "exterior-dusk",
+      "trial": 3,
+      "passed": true
+    }
+  ],
+  "decision": "pending human review; this synthetic screening set cannot qualify production deployment"
+}

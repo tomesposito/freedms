@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import jpeg from 'jpeg-js';
-import { EvalBudget, loadPhoto, loadPhotoManifest, observePhoto, PRESERVATION_CHECKS, preservationVerdict, scorePhoto, scoreRanking, screenPreservation, visionCost, visionPrice } from '../../../scripts/photo-eval-lib.js';
+import { EvalBudget, loadPhoto, loadPhotoManifest, observePhoto, PRESERVATION_CHECKS, preservationVerdict, scorePhoto, scoreRanking, screenPreservation, visionCost, visionPrice, visionReservationUsd } from '../../../scripts/photo-eval-lib.js';
 import { PHOTO_OBSERVATION_PROMPT, parsePhotoObservation } from '../src/assistant-photo-prep.js';
 const corpus=fileURLToPath(new URL('../../../evals/photo-prep/v1/',import.meta.url));
 const manifest=await loadPhotoManifest(`${corpus}/manifest.json`);
@@ -69,6 +69,16 @@ test('preservation screens detect vehicle changes but never grant a semantic pas
  assert(changed.regions.every(r=>r.flag));
  const other=await loadPhoto(corpus,spec('blank'));
  assert.equal(screenPreservation(before,other,regions).sameDimensions,false);
+});
+test('Claude vision prices include cache usage and reserve the more expensive cache-write rate',()=>{
+ const sonnet=visionPrice('global.anthropic.claude-sonnet-5-5','us-east-1')!;
+ assert.equal(visionCost(sonnet,{inputTokens:1000,outputTokens:100,cacheReadTokens:2000,cacheWriteTokens:1000}),.0057);
+ assert.equal(visionCost(sonnet,{inputTokens:0,outputTokens:100,cacheReadTokens:2000,cacheWriteTokens:0}),.0012);
+ assert.equal(visionReservationUsd(sonnet),2.54096);
+ const opus=visionPrice('global.anthropic.claude-opus-5-5','us-east-1')!;
+ assert.equal(visionCost(opus,{inputTokens:1000,outputTokens:100,cacheReadTokens:2000,cacheWriteTokens:1000}),.0114);
+ assert.equal(visionReservationUsd(opus),5.08192);
+ assert.equal(visionPrice('us.anthropic.claude-sonnet-5-5','us-east-1'),undefined);
 });
 test('background review cannot pass with missing checks or any changed vehicle feature',()=>{
  assert.equal(preservationVerdict({}), 'pending');

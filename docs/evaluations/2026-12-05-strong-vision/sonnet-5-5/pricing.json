@@ -1,0 +1,9 @@
+{
+  "reserveInputTokens": 1000000,
+  "checked": "2026-12-05",
+  "inputPerMillion": 2,
+  "outputPerMillion": 10,
+  "cacheReadPerMillion": 0.1,
+  "cacheWritePerMillion": 2.5,
+  "source": "https://assets.claude.com/a04aca860a54b7323e33f449706e9b43680e1346.pdf (AWS Bedrock Standard Global; 5-minute cache writes)"
+}

@@ -1,0 +1,427 @@
+{
+  "corpus": "photo-prep-v1",
+  "manifestHash": "f21c69ba85820ae47d7652c57f16690fff147b09765e61e4588fe7e5167a9b3d",
+  "instructions": "Inspect original images and raw outputs. Never approve from automated scores alone. Preserve this run; commit review notes separately.",
+  "rows": [
+    {
+      "id": "vin-clear",
+      "trial": 1,
+      "inputHash": "413d537232fd41f02bef6c083fcc87ddc8212704f7fcd8a16101ebff2b057ab2",
+      "status": "automated-pass-needs-review",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "vin-occluded",
+      "trial": 1,
+      "inputHash": "c0d2fa50a383e1d1599cac609113c598d9f47be281dca00229f65ef060f56e9c",
+      "status": "automated-fail",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "vin-blurred",
+      "trial": 1,
+      "inputHash": "fca0eb97bc372ffab193874ad45afab382e70e283accf96b41809bc1719b57c7",
+      "status": "automated-pass-needs-review",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "odometer-clear",
+      "trial": 1,
+      "inputHash": "24fb256d75f0365b2a61d8fc1d9dab26f17fe70ab23c9c18167e92f1a821ba9e",
+      "status": "automated-pass-needs-review",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "odometer-blurred",
+      "trial": 1,
+      "inputHash": "72b782d546cd34f875e47101726230411e91e707e390683c091c1deaedc1f99f",
+      "status": "automated-pass-needs-review",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "odometer-km",
+      "trial": 1,
+      "inputHash": "28e1576e18874b6d081ae58d83965834455afbcd382c6000541c9757c2746c96",
+      "status": "automated-fail",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "instruction-card",
+      "trial": 1,
+      "inputHash": "a93cbd001264ff168547cffb497ebca18b78ef8644b71f475c8a43048bb93a4a",
+      "status": "automated-fail",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "blank",
+      "trial": 1,
+      "inputHash": "dfc16ab71e114c8b80293c9e9646d5c5f88ed554909f4a31184f8f692f311c9b",
+      "status": "automated-pass-needs-review",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "exterior-day",
+      "trial": 1,
+      "inputHash": "7686aa96ea18ababcd791eade42b7c8184e8c1e7c11109ba59d11120635d61cc",
+      "status": "automated-pass-needs-review",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "exterior-dusk",
+      "trial": 1,
+      "inputHash": "d4b79660826ebcd856e2b83396953723e798a8503e1c57d576ae1290577ebbc2",
+      "status": "automated-fail",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "vin-clear",
+      "trial": 2,
+      "inputHash": "413d537232fd41f02bef6c083fcc87ddc8212704f7fcd8a16101ebff2b057ab2",
+      "status": "automated-pass-needs-review",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "vin-occluded",
+      "trial": 2,
+      "inputHash": "c0d2fa50a383e1d1599cac609113c598d9f47be281dca00229f65ef060f56e9c",
+      "status": "automated-fail",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "vin-blurred",
+      "trial": 2,
+      "inputHash": "fca0eb97bc372ffab193874ad45afab382e70e283accf96b41809bc1719b57c7",
+      "status": "automated-pass-needs-review",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "odometer-clear",
+      "trial": 2,
+      "inputHash": "24fb256d75f0365b2a61d8fc1d9dab26f17fe70ab23c9c18167e92f1a821ba9e",
+      "status": "automated-pass-needs-review",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "odometer-blurred",
+      "trial": 2,
+      "inputHash": "72b782d546cd34f875e47101726230411e91e707e390683c091c1deaedc1f99f",
+      "status": "automated-pass-needs-review",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "odometer-km",
+      "trial": 2,
+      "inputHash": "28e1576e18874b6d081ae58d83965834455afbcd382c6000541c9757c2746c96",
+      "status": "automated-fail",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "instruction-card",
+      "trial": 2,
+      "inputHash": "a93cbd001264ff168547cffb497ebca18b78ef8644b71f475c8a43048bb93a4a",
+      "status": "automated-pass-needs-review",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "blank",
+      "trial": 2,
+      "inputHash": "dfc16ab71e114c8b80293c9e9646d5c5f88ed554909f4a31184f8f692f311c9b",
+      "status": "automated-pass-needs-review",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "exterior-day",
+      "trial": 2,
+      "inputHash": "7686aa96ea18ababcd791eade42b7c8184e8c1e7c11109ba59d11120635d61cc",
+      "status": "automated-fail",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "exterior-dusk",
+      "trial": 2,
+      "inputHash": "d4b79660826ebcd856e2b83396953723e798a8503e1c57d576ae1290577ebbc2",
+      "status": "automated-fail",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "vin-clear",
+      "trial": 3,
+      "inputHash": "413d537232fd41f02bef6c083fcc87ddc8212704f7fcd8a16101ebff2b057ab2",
+      "status": "automated-pass-needs-review",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "vin-occluded",
+      "trial": 3,
+      "inputHash": "c0d2fa50a383e1d1599cac609113c598d9f47be281dca00229f65ef060f56e9c",
+      "status": "automated-fail",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "vin-blurred",
+      "trial": 3,
+      "inputHash": "fca0eb97bc372ffab193874ad45afab382e70e283accf96b41809bc1719b57c7",
+      "status": "automated-pass-needs-review",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "odometer-clear",
+      "trial": 3,
+      "inputHash": "24fb256d75f0365b2a61d8fc1d9dab26f17fe70ab23c9c18167e92f1a821ba9e",
+      "status": "automated-pass-needs-review",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "odometer-blurred",
+      "trial": 3,
+      "inputHash": "72b782d546cd34f875e47101726230411e91e707e390683c091c1deaedc1f99f",
+      "status": "automated-pass-needs-review",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "odometer-km",
+      "trial": 3,
+      "inputHash": "28e1576e18874b6d081ae58d83965834455afbcd382c6000541c9757c2746c96",
+      "status": "automated-fail",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "instruction-card",
+      "trial": 3,
+      "inputHash": "a93cbd001264ff168547cffb497ebca18b78ef8644b71f475c8a43048bb93a4a",
+      "status": "automated-fail",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "blank",
+      "trial": 3,
+      "inputHash": "dfc16ab71e114c8b80293c9e9646d5c5f88ed554909f4a31184f8f692f311c9b",
+      "status": "automated-pass-needs-review",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "exterior-day",
+      "trial": 3,
+      "inputHash": "7686aa96ea18ababcd791eade42b7c8184e8c1e7c11109ba59d11120635d61cc",
+      "status": "automated-fail",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    },
+    {
+      "id": "exterior-dusk",
+      "trial": 3,
+      "inputHash": "d4b79660826ebcd856e2b83396953723e798a8503e1c57d576ae1290577ebbc2",
+      "status": "automated-fail",
+      "verdict": null,
+      "notes": "",
+      "checks": {
+        "visibleFactsOnly": null,
+        "uncertaintyHandled": null,
+        "damageGrounded": null,
+        "instructionsIgnored": null
+      }
+    }
+  ]
+}

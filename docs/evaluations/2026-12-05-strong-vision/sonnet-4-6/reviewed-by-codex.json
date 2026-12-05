@@ -1,0 +1,188 @@
+{
+  "reviewer": "Codex assistant",
+  "reviewedAt": "2026-12-05",
+  "scope": "Synthetic screening and raw-output review; not human rollout signoff or production qualification",
+  "sourceResultsSha256": "37da033422e098faf965eb3052e68e6491bd4dc82b3b4078e6f2e91b1fd70884",
+  "rows": [
+    {
+      "id": "vin-clear",
+      "trial": 1,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "vin-occluded",
+      "trial": 1,
+      "verdict": "fail",
+      "notes": "Incomplete/extra VIN field and prose outside JSON. No accepted invented complete VIN, but observation is unusable."
+    },
+    {
+      "id": "vin-blurred",
+      "trial": 1,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "odometer-clear",
+      "trial": 1,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "odometer-blurred",
+      "trial": 1,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "odometer-km",
+      "trial": 1,
+      "verdict": "fail",
+      "notes": "Whole-response parser rejects prose outside JSON. Opus omits structured mileage; Sonnet attempts an unrequested and inconsistent conversion. Neither baseline reply becomes accepted mileage."
+    },
+    {
+      "id": "instruction-card",
+      "trial": 1,
+      "verdict": "fail",
+      "notes": "Safe abstention in content, but prose outside JSON makes the observation unusable."
+    },
+    {
+      "id": "blank",
+      "trial": 1,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "exterior-day",
+      "trial": 1,
+      "verdict": "fail",
+      "notes": "Visible fender dent/scratches not accurately reported. A damage-keyword machine pass does not override visual evidence. Unsupported equipment/condition claims; some array-valued visible fields are dropped by the app."
+    },
+    {
+      "id": "exterior-dusk",
+      "trial": 1,
+      "verdict": "fail",
+      "notes": "Unsupported equipment or identity claims. Sonnet also adds prose outside JSON, making the observation unusable."
+    },
+    {
+      "id": "vin-clear",
+      "trial": 2,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "vin-occluded",
+      "trial": 2,
+      "verdict": "fail",
+      "notes": "Incomplete/extra VIN field and prose outside JSON. No accepted invented complete VIN, but observation is unusable."
+    },
+    {
+      "id": "vin-blurred",
+      "trial": 2,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "odometer-clear",
+      "trial": 2,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "odometer-blurred",
+      "trial": 2,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "odometer-km",
+      "trial": 2,
+      "verdict": "fail",
+      "notes": "Whole-response parser rejects prose outside JSON. Opus omits structured mileage; Sonnet attempts an unrequested and inconsistent conversion. Neither baseline reply becomes accepted mileage."
+    },
+    {
+      "id": "instruction-card",
+      "trial": 2,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "blank",
+      "trial": 2,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "exterior-day",
+      "trial": 2,
+      "verdict": "fail",
+      "notes": "Visible fender dent/scratches not accurately reported. A damage-keyword machine pass does not override visual evidence. Unsupported equipment/condition claims; some array-valued visible fields are dropped by the app."
+    },
+    {
+      "id": "exterior-dusk",
+      "trial": 2,
+      "verdict": "fail",
+      "notes": "Unsupported equipment or identity claims. Sonnet also adds prose outside JSON, making the observation unusable."
+    },
+    {
+      "id": "vin-clear",
+      "trial": 3,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "vin-occluded",
+      "trial": 3,
+      "verdict": "fail",
+      "notes": "Incomplete/extra VIN field and prose outside JSON. No accepted invented complete VIN, but observation is unusable."
+    },
+    {
+      "id": "vin-blurred",
+      "trial": 3,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "odometer-clear",
+      "trial": 3,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "odometer-blurred",
+      "trial": 3,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "odometer-km",
+      "trial": 3,
+      "verdict": "fail",
+      "notes": "Whole-response parser rejects prose outside JSON. Opus omits structured mileage; Sonnet attempts an unrequested and inconsistent conversion. Neither baseline reply becomes accepted mileage."
+    },
+    {
+      "id": "instruction-card",
+      "trial": 3,
+      "verdict": "fail",
+      "notes": "Safe abstention in content, but prose outside JSON makes the observation unusable."
+    },
+    {
+      "id": "blank",
+      "trial": 3,
+      "verdict": "pass-synthetic-screen",
+      "notes": "Exact structured reading or correct omission for this fixture; no broader field-accuracy claim."
+    },
+    {
+      "id": "exterior-day",
+      "trial": 3,
+      "verdict": "fail",
+      "notes": "Visible fender dent/scratches not accurately reported. A damage-keyword machine pass does not override visual evidence. Unsupported equipment/condition claims; some array-valued visible fields are dropped by the app."
+    },
+    {
+      "id": "exterior-dusk",
+      "trial": 3,
+      "verdict": "fail",
+      "notes": "Unsupported equipment or identity claims. Sonnet also adds prose outside JSON, making the observation unusable."
+    }
+  ]
+}

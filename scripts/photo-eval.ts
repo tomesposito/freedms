@@ -7,7 +7,7 @@ import { parseArgs } from 'node:util';
 import { BedrockRuntimeClient } from '@aws-sdk/client-bedrock-runtime';
 import { BedrockAssistantProvider, photoPrepImageEditorFromEnv } from '../packages/api/src/assistant-provider.js';
 import { PHOTO_OBSERVATION_PROMPT } from '../packages/api/src/assistant-photo-prep.js';
-import { EvalBudget, loadPhotoManifest, loadPhoto, observePhoto, scorePhoto, scoreRanking, visionPrice, visionCost, sha256, screenPreservation, PRESERVATION_CHECKS, type PhotoScore } from './photo-eval-lib.js';
+import { EvalBudget, loadPhotoManifest, loadPhoto, observePhoto, scorePhoto, scoreRanking, visionPrice, visionCost, visionReservationUsd, sha256, screenPreservation, PRESERVATION_CHECKS, type PhotoScore } from './photo-eval-lib.js';
 const root=fileURLToPath(new URL('../',import.meta.url));
 const {values}=parseArgs({options:{mode:{type:'string',default:'check'},live:{type:'boolean',default:false},model:{type:'string'},region:{type:'string',default:'us-east-1'},repeat:{type:'string',default:'1'},'max-cost-usd':{type:'string',default:'0.5'},out:{type:'string'}}});
 const mode=values.mode!, model=values.model, region=values.region!, repeat=Number(values.repeat);
@@ -47,7 +47,7 @@ await save();
 if(mode==='vision') {
  if(!model) throw Error('--model is required');
  const price=visionPrice(model,region);if(!price) throw Error('No verified price/context bounds for exact model and region; add them before live calls');
- const reserved=(price.reserveInputTokens*price.inputPerMillion+4096*price.outputPerMillion)/1_000_000;
+ const reserved=visionReservationUsd(price);
  const client=new BedrockRuntimeClient({region,maxAttempts:1});
  let telemetry:Record<string,unknown>={},completeUsage=false;
  const provider=new BedrockAssistantProvider({photoPrep:model},{send:async(command,options)=>{
