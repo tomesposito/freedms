@@ -807,15 +807,18 @@ this fallback. Never delete the token table to implement rollback or revocation.
 
 ### OAuth discovery cache (#204)
 
-The exact public `/.well-known/oauth-authorization-server` behavior uses a
-zero-minimum/default TTL policy, capped at 300 seconds. Only successful static
-metadata opts into shared caching; no viewer headers, cookies, or query strings
+The exact public `/.well-known/oauth-authorization-server` behavior uses AWS
+managed `CachingOptimized`, supported on the CloudFront Free plan. Successful
+static metadata specifies a 300-second shared-cache lifetime; no viewer headers, cookies, or query strings
 are forwarded on this behavior. Private API routes retain caching disabled and
-`no-store`. Origin 500/502/503/504 responses have zero error-cache TTL. This
+`no-store`. Origin 500/502/503/504 responses have zero error-cache TTL. The
+managed policy has a one-second minimum TTL, so do not attach it to private
+responses or treat it as a guarantee of zero error retention. Custom cache
+policies are rejected by the Free plan. This
 reduces repeat discovery traffic against the pilot's two reserved Lambda slots
 without raising concurrency; a cold cache can still reach the origin.
 
-Apply the cache policy and distribution changes under the operator migration
+Apply the distribution changes under the operator migration
 lock, then deploy the API header change. Verify repeated discovery requests
 produce a CloudFront hit, metadata is unchanged, and private API responses are
 still `no-store`. Configuration changes can take up to five minutes to reach

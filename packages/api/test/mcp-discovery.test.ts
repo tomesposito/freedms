@@ -101,13 +101,9 @@ test('MCP deployment config keeps OAuth discovery separate from the access-token
   assert.match(template, /Path: \/.well-known\/oauth-authorization-server\n\s+Method: GET\n\s+Auth: \{Authorizer: NONE\}/);
   const behavior = template.split('PathPattern: /.well-known/oauth-authorization-server\n')[1].split('          - PathPattern:')[0];
   assert.match(behavior, /TargetOriginId: api/); assert.match(behavior, /AllowedMethods: \[GET, HEAD\]/);
-  assert.match(behavior, /CachePolicyId: !Ref OAuthDiscoveryCachePolicy/);
+  assert.match(behavior, /CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6/);
   assert.doesNotMatch(behavior, /OriginRequestPolicyId:/);
-  const cache = template.split('  OAuthDiscoveryCachePolicy:\n')[1].split('  Distribution:')[0];
-  assert.match(cache, /MinTTL: 0\n\s+DefaultTTL: 0\n\s+MaxTTL: 300/);
-  assert.match(cache, /HeadersConfig: \{HeaderBehavior: none\}/);
-  assert.match(cache, /CookiesConfig: \{CookieBehavior: none\}/);
-  assert.match(cache, /QueryStringsConfig: \{QueryStringBehavior: none\}/);
+  assert.doesNotMatch(template, /Type: AWS::CloudFront::CachePolicy/);
   const privateBehavior = template.split('PathPattern: /api/*\n')[1].split('          - PathPattern:')[0];
   assert.match(privateBehavior, /CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad/);
   for (const code of [500, 502, 503, 504]) assert.match(template, new RegExp(`ErrorCode: ${code}\\n\\s+ErrorCachingMinTTL: 0`));
