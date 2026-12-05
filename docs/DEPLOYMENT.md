@@ -47,6 +47,11 @@ you want to send to unverified recipients; filing that request is an operator st
 Only new requests trigger email; repeat submissions update the stored record.
 Mail failures leave the saved request intact for the operator readout.
 
+The root domain's DMARC record starts at `p=none`, with aggregate reports sent to
+`support@<RootDomain>`. This collects evidence without requesting quarantine or
+rejection. Confirm the support mailbox receives reports and review sender
+alignment before a separately approved enforcement change.
+
 ## Pilot request inbox
 
 Set `PilotOperatorSubject` to the operator's immutable Cognito subject and
@@ -406,6 +411,22 @@ The only public-directory exceptions are `favicon.ico`, `favicon.svg`, and
 `apple-touch-icon.png`. These exact keys exist on both hosts and are mutable,
 served with `no-store` through the caching-disabled default behavior. Arbitrary
 root images remain rejected by the packager, controller, and deployment policy.
+
+### PWA operator migration
+
+Before promoting the first PWA release, update the pinned private controller and
+release-role policy together. The manifest, service worker, offline page and
+three named app icons are mutable frontend documents: they require the same
+conditional writes, snapshots, drift checks and rollback as the indexes. Serve
+them with the declared MIME types and `Cache-Control: no-store`; only hashed
+assets use immutable caching. The role grants access to the six exact paths.
+
+Under the durable migration lock, snapshot the current baseline and both stack
+templates, stage the six verified files from the attested release, and add their
+hashes to `marketingDocumentsSha256`. Preserve existing hashes and application
+code. Record the new pinned controller and infrastructure digest only after the
+IAM change set, public file checks and Free subscription verification succeed.
+The first PWA-aware deployment then includes these files in normal recovery.
 
 ### Root icon operator migration
 
@@ -783,3 +804,19 @@ procedure. Keep this release or a compatible successor running to honor existing
 opaque connections. If rolling back to older code, those clients must reconnect
 through Cognito. Keep the classic branding assets and registration bridge for
 this fallback. Never delete the token table to implement rollback or revocation.
+
+### OAuth discovery cache (#204)
+
+The exact public `/.well-known/oauth-authorization-server` behavior uses a
+zero-minimum/default TTL policy, capped at 300 seconds. Only successful static
+metadata opts into shared caching; no viewer headers, cookies, or query strings
+are forwarded on this behavior. Private API routes retain caching disabled and
+`no-store`. Origin 500/502/503/504 responses have zero error-cache TTL. This
+reduces repeat discovery traffic against the pilot's two reserved Lambda slots
+without raising concurrency; a cold cache can still reach the origin.
+
+Apply the cache policy and distribution changes under the operator migration
+lock, then deploy the API header change. Verify repeated discovery requests
+produce a CloudFront hit, metadata is unchanged, and private API responses are
+still `no-store`. Configuration changes can take up to five minutes to reach
+discovery clients; invalidate this exact path for an urgent OAuth change.

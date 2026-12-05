@@ -108,6 +108,25 @@ class PackageTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaisesRegex(RuntimeError, 'Unsafe frontend path'):
                 c.frontend_files(b'', [{'path': name, 'size': 1, 'sha256': c.digest(b'x')} for name in ['index.html', path]])
 
+    def test_pwa_smoke_requires_content_type_and_revalidation(self):
+        files = {path: b'pwa bytes' for path in c.PWA_DOCUMENTS}
+        def response(url, timeout):
+            if '/api/' in url:
+                raise c.urllib.error.HTTPError(url, 401 if url.endswith('/session') else 404, '', {}, None)
+            path = url.removeprefix(CONFIG['webUrl'] + '/')
+            result = io.BytesIO(files[path]); result.status = 200; result.geturl = lambda: url
+            result.headers = Message(); result.headers['Content-Type'] = c.PWA_DOCUMENTS[path]
+            result.headers['Cache-Control'] = 'no-store'
+            return result
+        with patch('controller.urllib.request.urlopen', side_effect=response):
+            c.smoke(CONFIG, files)
+        for header, value, error in [('Content-Type', 'text/plain', 'content type'),
+                                     ('Cache-Control', 'public,max-age=31536000,immutable', 'cache policy')]:
+            def bad_response(url, timeout):
+                result = response(url, timeout); result.headers.replace_header(header, value); return result
+            with self.subTest(header=header), patch('controller.urllib.request.urlopen', side_effect=bad_response), self.assertRaisesRegex(RuntimeError, error):
+                c.smoke(CONFIG, files)
+
     def test_pwa_shell_and_icons_match_packager_allowlist(self):
         contract = marketing_contract()
         self.assertEqual(set(c.PWA_FILES), set(contract['pwaFiles']))
@@ -257,6 +276,17 @@ class FakeAws:
 
 
 class PromotionTests(unittest.TestCase):
+    def test_pwa_updates_are_snapshotted_mutable_documents(self):
+        aws = FakeAws()
+        with patch.object(aws, 'put', wraps=aws.put) as put, patch.object(aws, 'asset', wraps=aws.asset) as asset:
+            record = self.run_release(aws)
+        for path, mime in c.PWA_DOCUMENTS.items():
+            self.assertEqual(aws.get('history/test-run/frontend/' + path)[0], b'old ' + path.encode())
+            self.assertEqual(record['marketingDocumentsSha256'][path], c.digest(b'marketing content'))
+            self.assertTrue(any(call.args == (path, b'marketing content') and call.kwargs.get('content_type') == mime
+                                and call.kwargs.get('etag') for call in put.call_args_list))
+            self.assertFalse(any(call.args[0] == path for call in asset.call_args_list))
+
     def run_release(self, aws, smoke_error=False):
         with tempfile.TemporaryDirectory() as d:
             manifest, digest, code, files = package(d)

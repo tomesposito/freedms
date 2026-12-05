@@ -21,10 +21,14 @@ MARKETING_DOCUMENTS = {f'marketing/{name}': content_type for name, content_type 
 MARKETING_DOCUMENTS.update({f'marketing/{name}.html': 'text/html' for name in ['bhph', 'compare', 'paperwork', 'recon', 'states', 'switching']})
 ROOT_ICONS = {prefix + name: content_type for prefix in ['', 'marketing/'] for name, content_type in [
     ('favicon.ico', 'image/x-icon'), ('favicon.svg', 'image/svg+xml'), ('apple-touch-icon.png', 'image/png')]}
-FRONTEND_DOCUMENTS = {**MARKETING_DOCUMENTS, **ROOT_ICONS}
 # PWA shell files (#206) served from the app root only; mirrors ops/releases/marketing.mjs.
 PWA_FILES = {'manifest.webmanifest', 'offline.html', 'sw.js'}
 PWA_ICON_PATTERN = r'icons/[A-Za-z0-9_-]+\.png'
+PWA_DOCUMENTS = {'manifest.webmanifest': 'application/manifest+json', 'offline.html': 'text/html',
+                 'sw.js': 'application/javascript', **{f'icons/{name}.png': 'image/png'
+                 for name in ['icon-192', 'icon-512', 'maskable-512']}}
+# These names are stable across releases: snapshot, conditionally replace, and roll them back.
+FRONTEND_DOCUMENTS = {**MARKETING_DOCUMENTS, **ROOT_ICONS, **PWA_DOCUMENTS}
 # The legacy marketingDocumentsSha256 state key also covers mutable root icons.
 # Retaining the key keeps existing baselines readable during the operator migration.
 
@@ -212,6 +216,9 @@ def smoke(config, files):
             with urllib.request.urlopen(site + '/' + suffix, timeout=20) as response:
                 if path in ROOT_ICONS:
                     require(response.headers.get_content_type() == ROOT_ICONS[path], 'Live icon content type mismatch')
+                if path in PWA_DOCUMENTS:
+                    require(response.headers.get_content_type() == PWA_DOCUMENTS[path], 'Live PWA content type mismatch')
+                    require(response.headers.get('Cache-Control') == 'no-store', 'Live PWA cache policy mismatch')
                 require(response.status == 200 and response.geturl() == site + '/' + suffix and digest(response.read()) == digest(expected), 'Live frontend mismatch')
     for path, status in [('/api/session', 401), ('/api/share/invalid-release-smoke', 404)]:
         try:
