@@ -15,6 +15,15 @@ export class LocalAssistantProvider implements AssistantProvider {
     if (last[0]?.text?.startsWith('Photo prep observations.') && last.some(block => block.image)) {
       return {role: 'assistant', content: [{text: JSON.stringify({label: 'exterior', coverScore: 80, visible: 'Exterior shown'})}]};
     }
+    // #239 website copy drafting: build grounded copy from the fact set only.
+    if (last[0]?.text?.startsWith('Write a home page hero.') || last[0]?.text?.startsWith('Write an About page body')) {
+      const facts = JSON.parse(last[0].text.split('Fact set (the only facts you may use): ').at(-1)!);
+      const where = facts.city ? ` in ${facts.city}` : '';
+      if (last[0].text.startsWith('Write a home page hero.')) {
+        return {role: 'assistant', content: [{text: `Used cars${where}, priced plainly.\n${facts.storeName} has ${facts.vehicleCount} vehicle${facts.vehicleCount === 1 ? '' : 's'} on the lot today${facts.makes.length ? `: ${facts.makes.join(', ')}` : ''}. Every car on this page is at the price shown.`}]};
+      }
+      return {role: 'assistant', content: [{text: `${facts.aboutNote || `${facts.storeName} sells used cars${where}.`}\n\nWe stock ${facts.vehicleCount} vehicle${facts.vehicleCount === 1 ? '' : 's'} today${facts.makes.length ? `, including ${facts.makes.join(' and ')}` : ''}. Browse the live inventory or contact us to plan a visit.`}]};
+    }
     if (last[0]?.text?.startsWith('Photo prep description.')) {
       const {year, make, model, trim} = JSON.parse(last[0].text.split('Data: ').at(-1)!);
       return {role: 'assistant', content: [{text: [year, make, model, trim].filter(Boolean).join(' ')}]};

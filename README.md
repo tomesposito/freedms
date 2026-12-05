@@ -75,6 +75,16 @@ not a live model response.
 
 ![Demo Motors website sales chat](docs/screenshots/dealer-site-chat.png)
 
+Website copy (Website settings → Website copy): the assistant drafts the
+home hero and About page from the store's own facts and live inventory —
+one credit per draft, failed drafts free. A grounding check flags any
+claim the facts do not support; flags warn, they never block. Nothing
+goes live until the dealer approves, and stores that never draft see the
+built-in text exactly as before. The capture below is the same local
+test-double tour as the chat capture.
+
+![Demo Motors website copy review](docs/screenshots/website-copy.png)
+
 **Lot overview**
 
 Current inventory and lead snapshots alongside trailing 30-day sales, using the

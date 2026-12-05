@@ -135,7 +135,12 @@ export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps,
       content = `<section class="sec"><h1>Inventory — ${vehicles.length} vehicles</h1>${search}<div class="filters" style="margin-top:16px">${chip('All', {q: undefined, make: undefined, under: undefined, sort: undefined}, !Object.keys(query).length)}${chip('Under $20k', {under: query.under ? undefined : '20000'}, !!query.under)}${[...new Set(available.map(v => v.make))].sort().map(m => chip(m, {make: make === m ? undefined : m}, make === m)).join('')}${chip('Sort: Price low → high', {sort: query.sort ? undefined : 'price'}, !!query.sort)}</div>${cards(vehicles)}</section>`;
     } else if (page === 'about') {
       pageTitle = `About — ${s.storeName}`;
-      content = `<section class="sec"><h1>About ${e(s.storeName)}</h1><p class="info" style="margin:16px 0">${e(s.about || `Welcome to ${s.storeName}. Browse our current inventory and contact us to learn more or plan a visit.`)}</p>${s.storePhotoUrl ? photo(s.storePhotoUrl, s.storeName, true) : ''}<div class="ft">${info}</div></section>`;
+      // #239: approved About copy lives in its own slot; it never overwrites
+      // the settings `about` note the dealer typed.
+      const aboutSlot = await repo.crmGet('site-copy-slot', 'about');
+      const aboutText = aboutSlot?.liveText || s.about || `Welcome to ${s.storeName}. Browse our current inventory and contact us to learn more or plan a visit.`;
+      const aboutParas = aboutSlot?.liveText ? aboutText.split(/\n{2,}|\n/).filter(Boolean).map(p => `<p class="info" style="margin:16px 0">${e(p)}</p>`).join('') : `<p class="info" style="margin:16px 0">${e(aboutText)}</p>`;
+      content = `<section class="sec"><h1>About ${e(s.storeName)}</h1>${aboutParas}${s.storePhotoUrl ? photo(s.storePhotoUrl, s.storeName, true) : ''}<div class="ft">${info}</div></section>`;
     } else if (page === 'contact') {
       pageTitle = `Contact — ${s.storeName}`;
       content = `<section class="detail"><div><h1>Contact ${e(s.storeName)}</h1><div class="ft">${info}</div></div><div>${leadForm(action, s.storeName, success, error, values)}</div></section>`;
@@ -145,7 +150,14 @@ export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps,
       const featured = publiclyVisibleVehicles(await repo.featuredAvailable())
         .sort((a, b) => a.stockNumber.localeCompare(b.stockNumber) || a.id.localeCompare(b.id));
       schemaVehicles = featured;
-      content = `<section class="hero"><h1>Used cars, priced plainly.</h1><p>Every car on this page is on our lot today, at the price shown. Browse live inventory at ${e(s.storeName)}.</p>${search}</section><section class="sec"><h2>Featured vehicles</h2>${cards(featured)}</section><div class="strip"><div><b>Real prices</b>Prices update when we change them in the store.</div><div><b>Know your vehicle</b>Ask us about condition, inspection, and vehicle history.</div><div><b>Here to help</b>Send a question from any vehicle page, or visit the store.</div></div>`;
+      // #239: an approved home-hero slot replaces the built-in hero text;
+      // with no slot the page renders exactly the literals it always has.
+      const heroSlot = await repo.crmGet('site-copy-slot', 'home-hero');
+      const heroLines = heroSlot?.liveText ? heroSlot.liveText.split(/\n+/).map(line => line.trim()).filter(Boolean) : [];
+      const hero = heroLines.length >= 2 ? `<h1>${e(heroLines[0])}</h1><p>${e(heroLines.slice(1).join(' '))}</p>`
+        : heroLines.length === 1 ? `<h1>Used cars, priced plainly.</h1><p>${e(heroLines[0])}</p>`
+        : `<h1>Used cars, priced plainly.</h1><p>Every car on this page is on our lot today, at the price shown. Browse live inventory at ${e(s.storeName)}.</p>`;
+      content = `<section class="hero">${hero}${search}</section><section class="sec"><h2>Featured vehicles</h2>${cards(featured)}</section><div class="strip"><div><b>Real prices</b>Prices update when we change them in the store.</div><div><b>Know your vehicle</b>Ask us about condition, inspection, and vehicle history.</div><div><b>Here to help</b>Send a question from any vehicle page, or visit the store.</div></div>`;
     }
     // #207: the chat renders only when the toggle is on AND the chat is
     // actually available (provider configured, plan active, pool has a
