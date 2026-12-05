@@ -117,6 +117,34 @@ fails template validation, so a half-configured assistant cannot deploy. The tem
 adds only `bedrock:InvokeModel`, scoped to the profile and that model in the three
 US routing regions; it grants nothing broader.
 
+Chat and photo prep can be configured independently. `AssistantChatModelId`
+and `AssistantPhotoPrepModelId` populate `FREEDMS_ASSISTANT_CHAT_MODEL` and
+`FREEDMS_ASSISTANT_PHOTO_PREP_MODEL`. Empty overrides inherit the shared model;
+photo prep never inherits a chat-only override. Known text-only models (Ergo 1.0
+and Nemotron 3 Super) are unavailable for photo prep, including via the shared
+setting. A photo-only configuration does not advertise chat availability.
+
+For each override, supply the matching `AssistantChatModelResources` or
+`AssistantPhotoPrepModelResources` comma-separated list of **exact** invocation
+ARNs. For a regional model, use its `modelDetails.modelArn` from
+`aws bedrock get-foundation-model`. For a cross-region profile, use both its
+`inferenceProfileArn` and every `models[].modelArn` returned by
+`aws bedrock get-inference-profile --region us-east-1`. These lists allow the
+actual destinations (including Ergo's regionless global ARN) without wildcard
+model access. Overrides and resources must be supplied together; no default
+model or IAM grant is added by an empty override. Verify the ARNs belong to the
+chosen model before updating the stack. The operator must apply these changes
+through the existing release baseline/migration procedure, not by editing the
+Lambda environment directly.
+
+Ergo requires an 8192-token output cap for its mandatory reasoning. The provider
+uses that cap only for the exact US/global Ergo 1.0 profiles; the 15-second call
+and 40-second model/tool work limits remain unchanged. Evaluate with
+`scripts/assistant-eval.ts` before setting any production override. Evaluation
+uses operator credentials, synthetic in-memory records and no production writes;
+it does not prove the Lambda role has invocation access. See
+[the evaluation guide](assistant-eval-results-template.md).
+
 With no model configured, a signed-in user with an eligible active plan sees
 "The AI assistant isn't set up" in the tray after a chat request returns HTTP 503
 `ASSISTANT_UNAVAILABLE`. Nothing is simulated. After configuration, the tray can

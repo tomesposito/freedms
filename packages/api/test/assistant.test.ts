@@ -59,6 +59,13 @@ test('Assistant template defaults off and scopes invocation to the configured mo
     '',
   ].join('\n'));
   assert.ok(!bedrock[0].includes('*'), 'no wildcard actions or resources');
+  for (const [task, variable] of [['Chat', 'CHAT'], ['PhotoPrep', 'PHOTO_PREP']]) {
+    assert.ok(parameters.includes(`  Assistant${task}ModelId:\n    Type: String\n    Default: ''`));
+    assert.ok(parameters.includes(`  Assistant${task}ModelResources:\n    Type: CommaDelimitedList\n    Default: ''`));
+    assert.ok(environment.includes(`FREEDMS_ASSISTANT_${variable}_MODEL: !Ref Assistant${task}ModelId`));
+    assert.ok(rules.includes(`  Assistant${task}ModelPairing:`));
+    assert.ok(policies.includes(`- HasAssistant${task}Model\n              - Effect: Allow\n                Action: [bedrock:InvokeModel]\n                Resource: !Ref Assistant${task}ModelResources\n              - !Ref AWS::NoValue`));
+  }
   for (const [parameter, variable] of [
     ['StripeSecretKey', 'FREEDMS_STRIPE_SECRET_KEY'],
     ['StripeWebhookSecret', 'FREEDMS_STRIPE_WEBHOOK_SECRET'],
@@ -120,6 +127,31 @@ test('assistant provider selection is fail-closed and never selects the local st
   assert.ok(assistantProviderFromEnv({FREEDMS_ASSISTANT_MODEL: 'model'}) instanceof BedrockAssistantProvider);
   assert.ok(assistantProviderFromEnv({FREEDMS_ASSISTANT_STUB: '1'}) instanceof UnconfiguredAssistantProvider);
   await assert.rejects(new UnconfiguredAssistantProvider().converse(), /isn't set up/);
+});
+test('task availability fails closed before sending photo work to a missing or text-only model', async () => {
+  let sends = 0;
+  const transport = {send: async () => { sends++; throw Error('must not be called'); }};
+  for (const config of [{chat: 'chat-only'}, {chat: 'global.amazon.ergo-1.0'}, 'nvidia.nemotron-super-3-120b', {chat: 'chat', photoPrep: 'us.amazon.ergo-1.0'}]) {
+    const provider = new BedrockAssistantProvider(config, transport);
+    assert.equal(provider.configured, true);
+    assert.equal(provider.configuredForTask('photo-prep'), false);
+    await assert.rejects(provider.converse(user, [], {task: 'photo-prep'}), /isn't set up/);
+  }
+  const photos = new BedrockAssistantProvider({photoPrep: 'vision-model'}, transport);
+  assert.equal(photos.configured, false);
+  assert.equal(photos.configuredForTask('photo-prep'), true);
+  await assert.rejects(photos.converse(user, []), /isn't set up/);
+  assert.equal(sends, 0);
+});
+test('Ergo reserves its mandatory reasoning budget and preserves signed reasoning between tool rounds', async () => {
+  const reasoning: AssistantMessage = {role: 'assistant', content: [{reasoningContent: {redactedContent: new Uint8Array([1, 2])}}, ...call().content!]};
+  const provider = new BedrockAssistantProvider({chat: 'global.amazon.ergo-1.0'}, {send: async command => {
+    assert.deepEqual(command.input.inferenceConfig, {maxTokens: 8192});
+    assert.equal(command.input.system?.length, 1);
+    assert.deepEqual(command.input.messages?.[1], reasoning);
+    return {$metadata: {}, stopReason: 'end_turn', output: {message: reply()}, usage: {inputTokens: 1, outputTokens: 1, totalTokens: 2}, metrics: {latencyMs: 1}};
+  }});
+  await provider.converse([...user, reasoning, {role: 'user', content: [{toolResult: {toolUseId: 'call-1', content: [{text: '{}'}]}}]}], assistantToolSpecs);
 });
 test('Claude uses Converse, static prefix caching and a 15-second abort signal without network', async () => {
   const model = 'us.anthropic.claude-sonnet-4-6';

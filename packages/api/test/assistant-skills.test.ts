@@ -88,6 +88,21 @@ test('vehicle summary costs exactly its chip price and records skill usage by us
   const clear = await s.run('vehicle_summary', 'vehicle', fresh.id);
   assert.match(clear.data.reply, /No sale blockers found/); assert.match(clear.data.reply, /Feed: listed/);
 });
+test('photo skills use photo availability independently of chat before validation, model calls or charges', async () => {
+  const s = await setup(), v = await s.addVehicle({photoUrls: ['https://example.com/car.jpg']});
+  Object.assign(s.provider, {configuredForTask: (task?: string) => task !== 'photo-prep'});
+  const listing = await s.req(`/assistant/skills?surface=vehicle&id=${v.id}`);
+  assert.ok(!listing.data.skills.some((skill: {id: string}) => skill.id === PHOTO_PREP_SKILL));
+  const denied = await s.run(PHOTO_PREP_SKILL, 'vehicle', v.id);
+  assert.equal(denied.status, 503);
+  assert.equal(denied.error.code, 'ASSISTANT_UNAVAILABLE');
+  assert.equal(s.provider.seen.length, 0);
+  assert.equal((await s.repo.assistantLedger('2026-11-04')).length, 0);
+  s.provider.configured = false;
+  Object.assign(s.provider, {configuredForTask: (task?: string) => task === 'photo-prep'});
+  const photoOnly = await s.req(`/assistant/skills?surface=vehicle&id=${v.id}`);
+  assert.ok(photoOnly.data.skills.some((skill: {id: string}) => skill.id === PHOTO_PREP_SKILL));
+});
 test('lot review costs exactly its 1-credit chip price and restates only the analytics payload (#225)', async () => {
   const s = await setup(), v = await s.addVehicle();
   const listing = await s.req('/assistant/skills?surface=analytics');
