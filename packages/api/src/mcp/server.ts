@@ -26,7 +26,7 @@ export function createMcpHandler(repositories: RepositoryFactory, execute: (requ
     if (request.path.replace(/\/$/, '') === '/.well-known/oauth-authorization-server') {
       if (request.method !== 'GET') return response(405, {error: {code: 'METHOD_NOT_ALLOWED', message: 'Method not allowed.'}});
       if (!config.oauthDomain && !config.customOAuth) return response(503, {error: {code: 'OAUTH_UNAVAILABLE', message: 'OAuth discovery is not configured.'}});
-      return response(200, {
+      const discovery = response(200, {
         issuer: authorizationServer,
         authorization_endpoint: config.customOAuth ? `${authorizationServer}/?mcp_oauth=1` : new URL('/oauth2/authorize', config.oauthDomain!).href,
         token_endpoint: config.customOAuth ? `${config.resource}/oauth/token` : new URL('/oauth2/token', config.oauthDomain!).href,
@@ -36,6 +36,10 @@ export function createMcpHandler(repositories: RepositoryFactory, execute: (requ
         token_endpoint_auth_methods_supported: ['none'], code_challenge_methods_supported: ['S256'],
         scopes_supported: ['freedms/mcp.read', 'freedms/mcp.write'],
       });
+      // This document depends only on deployment config, never the caller.
+      // Cache only successful public discovery; private responses stay no-store.
+      discovery.headers['cache-control'] = 'public, max-age=0, s-maxage=300, must-revalidate';
+      return discovery;
     }
     let access;
     try { access = await verify(request.authorization); } catch {

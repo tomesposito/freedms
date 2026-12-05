@@ -804,3 +804,19 @@ procedure. Keep this release or a compatible successor running to honor existing
 opaque connections. If rolling back to older code, those clients must reconnect
 through Cognito. Keep the classic branding assets and registration bridge for
 this fallback. Never delete the token table to implement rollback or revocation.
+
+### OAuth discovery cache (#204)
+
+The exact public `/.well-known/oauth-authorization-server` behavior uses a
+zero-minimum/default TTL policy, capped at 300 seconds. Only successful static
+metadata opts into shared caching; no viewer headers, cookies, or query strings
+are forwarded on this behavior. Private API routes retain caching disabled and
+`no-store`. Origin 500/502/503/504 responses have zero error-cache TTL. This
+reduces repeat discovery traffic against the pilot's two reserved Lambda slots
+without raising concurrency; a cold cache can still reach the origin.
+
+Apply the cache policy and distribution changes under the operator migration
+lock, then deploy the API header change. Verify repeated discovery requests
+produce a CloudFront hit, metadata is unchanged, and private API responses are
+still `no-store`. Configuration changes can take up to five minutes to reach
+discovery clients; invalidate this exact path for an urgent OAuth change.

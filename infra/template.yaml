@@ -780,6 +780,21 @@ Resources:
           Statement:
             RateBasedStatement: {Limit: 600, AggregateKeyType: IP, EvaluationWindowSec: 300}
           VisibilityConfig: {CloudWatchMetricsEnabled: false, SampledRequestsEnabled: false, MetricName: PilotRate}
+  OAuthDiscoveryCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub '${AWS::StackName}-oauth-discovery'
+        Comment: Cache only successful public OAuth metadata for up to five minutes
+        MinTTL: 0
+        DefaultTTL: 0
+        MaxTTL: 300
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingGzip: false
+          EnableAcceptEncodingBrotli: false
+          HeadersConfig: {HeaderBehavior: none}
+          CookiesConfig: {CookieBehavior: none}
+          QueryStringsConfig: {QueryStringBehavior: none}
   Distribution:
     Type: AWS::CloudFront::Distribution
     Properties:
@@ -788,6 +803,15 @@ Resources:
         IPV6Enabled: true
         Aliases: [!Ref RootDomain, !Sub 'app.${RootDomain}']
         DefaultRootObject: index.html
+        CustomErrorResponses:
+          - ErrorCode: 500
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 502
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 503
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 504
+            ErrorCachingMinTTL: 0
         WebACLId: !GetAtt WebAcl.Arn
         Origins:
           - Id: frontend
@@ -817,8 +841,7 @@ Resources:
             ViewerProtocolPolicy: https-only
             AllowedMethods: [GET, HEAD]
             CachedMethods: [GET, HEAD]
-            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
-            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            CachePolicyId: !Ref OAuthDiscoveryCachePolicy
             ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03
             FunctionAssociations:
               - EventType: viewer-request

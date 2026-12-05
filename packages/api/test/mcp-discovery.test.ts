@@ -41,7 +41,9 @@ test('OAuth discovery from the MCP challenge reaches public Cognito registration
   assert.equal(issuer, 'https://app.example.test');
   const discovery = await s.request(`${issuer}/.well-known/oauth-authorization-server`);
   assert.equal(discovery.statusCode, 200);
-  assert.equal(discovery.headers['cache-control'], 'no-store');
+  assert.equal(discovery.headers['cache-control'], 'public, max-age=0, s-maxage=300, must-revalidate');
+  assert.equal(protectedMetadata.headers['cache-control'], 'no-store');
+  assert.equal(challenge.headers['cache-control'], 'no-store');
   const metadata = JSON.parse(discovery.body);
   assert.deepEqual(metadata, {
     issuer,
@@ -57,6 +59,7 @@ test('OAuth discovery from the MCP challenge reaches public Cognito registration
     token_endpoint_auth_method: 'none', scope: metadata.scopes_supported.join(' '),
   });
   assert.equal(registration.statusCode, 201);
+  assert.equal(registration.headers['cache-control'], 'no-store');
   assert.equal(JSON.parse(registration.body).client_id, 'registered-client');
   assert.equal(s.created[0].GenerateSecret, false);
   assert.deepEqual(s.created[0].CallbackURLs, ['http://127.0.0.1:43210/callback']);
@@ -74,12 +77,19 @@ test('discovery keeps origin protection and private API authentication, rejects 
   assert.equal((await s.request(url, 'GET', undefined, 'wrong-origin')).statusCode, 403);
   assert.equal((await s.request('https://app.example.test/api/session')).statusCode, 401);
   assert.equal((await s.request(`${url}/unexpected`)).statusCode, 401);
-  assert.equal((await s.request(url, 'POST', {})).statusCode, 405);
+  const rejected = await s.request(url, 'POST', {});
+  assert.equal(rejected.statusCode, 405);
+  assert.equal(rejected.headers['cache-control'], 'no-store');
   assert.equal((await s.request(`${url}/`)).statusCode, 200);
   assert.deepEqual(localAuth('/.well-known/oauth-authorization-server', false, '', {verify: () => { throw Error('Discovery must be public'); }}), {authorization: 'Bearer '});
   const unconfigured = createHandler(new MemoryRepositories(), {decode: async () => { throw Error('No network'); }}, undefined, undefined, undefined, undefined, undefined,
     {mcp: {...config, oauthDomain: undefined}});
-  assert.equal((await unconfigured({path: '/.well-known/oauth-authorization-server', method: 'GET'})).statusCode, 503);
+  const unavailable = await unconfigured({path: '/.well-known/oauth-authorization-server', method: 'GET'});
+  assert.equal(unavailable.statusCode, 503);
+  assert.equal(unavailable.headers['cache-control'], 'no-store');
+  const first = await s.handle({path: '/.well-known/oauth-authorization-server', method: 'GET'});
+  const second = await s.handle({path: '/.well-known/oauth-authorization-server', method: 'GET', authorization: 'Bearer unrelated'});
+  assert.deepEqual(first, second);
 });
 
 test('MCP deployment config keeps OAuth discovery separate from the access-token issuer', () => {
@@ -91,7 +101,16 @@ test('MCP deployment config keeps OAuth discovery separate from the access-token
   assert.match(template, /Path: \/.well-known\/oauth-authorization-server\n\s+Method: GET\n\s+Auth: \{Authorizer: NONE\}/);
   const behavior = template.split('PathPattern: /.well-known/oauth-authorization-server\n')[1].split('          - PathPattern:')[0];
   assert.match(behavior, /TargetOriginId: api/); assert.match(behavior, /AllowedMethods: \[GET, HEAD\]/);
-  assert.match(behavior, /CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad/);
+  assert.match(behavior, /CachePolicyId: !Ref OAuthDiscoveryCachePolicy/);
+  assert.doesNotMatch(behavior, /OriginRequestPolicyId:/);
+  const cache = template.split('  OAuthDiscoveryCachePolicy:\n')[1].split('  Distribution:')[0];
+  assert.match(cache, /MinTTL: 0\n\s+DefaultTTL: 0\n\s+MaxTTL: 300/);
+  assert.match(cache, /HeadersConfig: \{HeaderBehavior: none\}/);
+  assert.match(cache, /CookiesConfig: \{CookieBehavior: none\}/);
+  assert.match(cache, /QueryStringsConfig: \{QueryStringBehavior: none\}/);
+  const privateBehavior = template.split('PathPattern: /api/*\n')[1].split('          - PathPattern:')[0];
+  assert.match(privateBehavior, /CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad/);
+  for (const code of [500, 502, 503, 504]) assert.match(template, new RegExp(`ErrorCode: ${code}\\n\\s+ErrorCachingMinTTL: 0`));
   assert.match(behavior, /FunctionARN: !GetAtt ViewerFunction.FunctionARN/);
   const code = template.split('      FunctionCode: !Sub |\n')[1].split('\n  WebAcl:')[0].replaceAll('${RootDomain}', 'example.test');
   const handler = runInNewContext(`${code}; handler`) as (event: unknown) => {uri?: string; statusCode?: number};
