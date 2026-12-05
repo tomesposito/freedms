@@ -202,3 +202,12 @@ through real handler options and memory repository records, uses the local
 provider test double, blocks external requests, and saves eight screenshots to
 `~/workspace/tools/screenshots/freedms/assistant/` plus the README conversation
 capture at `docs/screenshots/ai-assistant.png`.
+
+### Independent chat and photo models
+
+`FREEDMS_ASSISTANT_CHAT_MODEL` overrides only chat. Photo prep uses
+`FREEDMS_ASSISTANT_PHOTO_PREP_MODEL`, then the shared `FREEDMS_ASSISTANT_MODEL`;
+it never falls back to the chat override. Known text-only Ergo 1.0 and Nemotron
+3 Super configurations hide/refuse photo prep before provider calls or billing.
+A separately configured vision model is required for that workflow. The AWS
+parameters and exact invocation ARN lists are described in `DEPLOYMENT.md`.

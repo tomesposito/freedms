@@ -39,6 +39,24 @@ Parameters:
     Type: String
     Default: ''
     Description: Foundation model ID used by the configured inference profile
+  AssistantChatModelId:
+    Type: String
+    Default: ''
+    Description: Optional independent Chat model; empty inherits the shared model
+  AssistantChatModelResources:
+    Type: CommaDelimitedList
+    Default: ''
+    AllowedPattern: '^$|^arn:aws:bedrock:[a-z0-9-]*:[0-9]*:(foundation-model|inference-profile)/[a-zA-Z0-9_.:-]+$'
+    Description: Exact model and inference-profile ARNs returned by Bedrock for this override; no wildcard resources
+  AssistantPhotoPrepModelId:
+    Type: String
+    Default: ''
+    Description: Optional independent PhotoPrep model; empty inherits the shared model
+  AssistantPhotoPrepModelResources:
+    Type: CommaDelimitedList
+    Default: ''
+    AllowedPattern: '^$|^arn:aws:bedrock:[a-z0-9-]*:[0-9]*:(foundation-model|inference-profile)/[a-zA-Z0-9_.:-]+$'
+    Description: Exact model and inference-profile ARNs returned by Bedrock for this override; no wildcard resources
   BriaApiKey:
     Type: String
     Default: ''
@@ -117,6 +135,8 @@ Parameters:
     AllowedValues: ['true', 'false']
     Description: Enable app/apex DNS only after Free plan and application acceptance
 Conditions:
+  HasAssistantChatModel: !Not [!Equals [!Ref AssistantChatModelId, '']]
+  HasAssistantPhotoPrepModel: !Not [!Equals [!Ref AssistantPhotoPrepModelId, '']]
   HasStripeSecret: !Not [!Equals [!Ref StripeSecretArn, '']]
   McpRegistered: !Not [!Equals [!Join ['', !Ref McpCallbackURLs], '']]
   McpLogoutRegistered: !Not [!Equals [!Join ['', !Ref McpLogoutURLs], '']]
@@ -145,6 +165,26 @@ Rules:
               - !Not [!Equals [!Ref AssistantModelId, '']]
               - !Not [!Equals [!Ref AssistantFoundationModelId, '']]
         AssertDescription: "AssistantModelId and AssistantFoundationModelId must be set together: the inference profile and its foundation model are both required for Bedrock authorization (see docs/DEPLOYMENT.md)."
+  AssistantChatModelPairing:
+    Assertions:
+      - Assert: !Or
+          - !And
+              - !Equals [!Ref AssistantChatModelId, '']
+              - !Equals [!Join ['', !Ref AssistantChatModelResources], '']
+          - !And
+              - !Not [!Equals [!Ref AssistantChatModelId, '']]
+              - !Not [!Equals [!Join ['', !Ref AssistantChatModelResources], '']]
+        AssertDescription: AssistantChatModelId and exact invocation resources must be provided together
+  AssistantPhotoPrepModelPairing:
+    Assertions:
+      - Assert: !Or
+          - !And
+              - !Equals [!Ref AssistantPhotoPrepModelId, '']
+              - !Equals [!Join ['', !Ref AssistantPhotoPrepModelResources], '']
+          - !And
+              - !Not [!Equals [!Ref AssistantPhotoPrepModelId, '']]
+              - !Not [!Equals [!Join ['', !Ref AssistantPhotoPrepModelResources], '']]
+        AssertDescription: AssistantPhotoPrepModelId and exact invocation resources must be provided together
 Resources:
   Table:
     Type: AWS::DynamoDB::Table
@@ -390,6 +430,8 @@ Resources:
           ANALYTICS_IDENTITY_SECRET: !Ref AnalyticsIdentitySecret
           PILOT_OPERATOR_SUBJECT: !Ref PilotOperatorSubject
           PILOT_OPERATOR_TENANT_ID: !Ref PilotOperatorTenantId
+          FREEDMS_ASSISTANT_CHAT_MODEL: !Ref AssistantChatModelId
+          FREEDMS_ASSISTANT_PHOTO_PREP_MODEL: !Ref AssistantPhotoPrepModelId
           FREEDMS_ASSISTANT_MODEL: !Ref AssistantModelId
           FREEDMS_BRIA_API_KEY: !Ref BriaApiKey
           FREEDMS_STRIPE_SECRET_ARN: !Ref StripeSecretArn
@@ -429,6 +471,18 @@ Resources:
                 - !Sub 'arn:aws:bedrock:us-east-1::foundation-model/${AssistantFoundationModelId}'
                 - !Sub 'arn:aws:bedrock:us-east-2::foundation-model/${AssistantFoundationModelId}'
                 - !Sub 'arn:aws:bedrock:us-west-2::foundation-model/${AssistantFoundationModelId}'
+            - !If
+              - HasAssistantChatModel
+              - Effect: Allow
+                Action: [bedrock:InvokeModel]
+                Resource: !Ref AssistantChatModelResources
+              - !Ref AWS::NoValue
+            - !If
+              - HasAssistantPhotoPrepModel
+              - Effect: Allow
+                Action: [bedrock:InvokeModel]
+                Resource: !Ref AssistantPhotoPrepModelResources
+              - !Ref AWS::NoValue
             - Effect: Allow
               Action: [ses:SendEmail]
               Resource: '*'

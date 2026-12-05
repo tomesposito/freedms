@@ -1,6 +1,6 @@
 import { effectiveVehiclePhotos, PHOTO_PREP_IMAGE_BYTES, type PhotoPrepSuggestion, type PhotoBackgroundUsage, type Principal, type Vehicle } from '@freedms/shared';
 import { AssistantBilling, PHOTO_PRICE, zeroUsage } from './assistant-billing.js';
-import { assistantUnavailable, type AssistantMessage, type AssistantProvider, type PhotoPrepImageEditor } from './assistant-provider.js';
+import { assistantConfiguredForTask, assistantUnavailable, type AssistantMessage, type AssistantProvider, type PhotoPrepImageEditor } from './assistant-provider.js';
 import { ASSISTANT_SETTLEMENT_RESERVE_MS, ASSISTANT_TURN_BUDGET_MS, expired, timeLimit, withinAssistantBudget } from './assistant.js';
 import { conflict } from './errors.js';
 import { invalid, object, onlyKeys } from './validation.js';
@@ -31,7 +31,7 @@ function observation(raw: unknown): Observation {
 
 export async function runPhotoPrep(input: Record<string, unknown>, vehicle: Vehicle, principal: Principal,
   billing: AssistantBilling, provider: AssistantProvider | undefined, imageEditor?: PhotoPrepImageEditor) {
-  if (!provider?.configured) throw assistantUnavailable();
+  if (!assistantConfiguredForTask(provider, 'photo-prep')) throw assistantUnavailable();
   if (input.version !== vehicle.version) throw conflict();
   const count = effectiveVehiclePhotos(vehicle).length;
   if (input.descriptionOnly !== undefined && typeof input.descriptionOnly !== 'boolean') throw invalid('Invalid photo prep scope.');

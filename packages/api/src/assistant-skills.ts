@@ -1,6 +1,6 @@
 import { effectiveVehiclePhotos, PHOTO_PREP_BODY_LIMIT, PHOTO_PREP_SKILL } from '@freedms/shared';
 import type { AssistantProvider, PhotoPrepImageEditor } from './assistant-provider.js';
-import { assistantUnavailable } from './assistant-provider.js';
+import { assistantConfiguredForTask, assistantUnavailable } from './assistant-provider.js';
 import { runPhotoPrep } from './assistant-photo-prep.js';
 import type { AuthClaims, Principal, Customer, LeadView, Vehicle, DealView, FeedConfig, FeedOptions, CustomerTimelineEntry, LotAnalytics, AgingAction, PricingAction, MakeMetrics, ReconBoard, ReconProposal, EquityMiningEntry, DeclinedWorkEntry } from '@freedms/shared';
 import { AssistantBilling, PHOTO_PRICE, priceForTool, type AssistantMeter } from './assistant-billing.js';
@@ -135,14 +135,14 @@ export async function assistantSkillsEndpoint(request: ApiRequest, principal: Pr
     const record = await resolveAssistantContext(context, request.claims!, execute);
     if (context.id && !record) return response(200, {data: {context: null, skills: []}});
     const photos = context.surface === 'vehicle' && record ? effectiveVehiclePhotos(record as Vehicle) : [];
-    return response(200, {data: {context, skills: assistantSkills.filter(s => s.surfaces.includes(context.surface) && (s.kind !== 'photo' || (provider?.configured && photos.length))).map(s => ({
+    return response(200, {data: {context, skills: assistantSkills.filter(s => s.surfaces.includes(context.surface) && (s.kind !== 'photo' || (assistantConfiguredForTask(provider, 'photo-prep') && photos.length))).map(s => ({
       id: s.id, name: s.name, kind: s.kind, ...(s.kind === 'photo' ? {perPhotoCredits: PHOTO_PRICE.credits, ...(imageEditor?.configured ? {backgroundAvailable: true} : {})} : {}), costCredits: s.kind === 'photo' ? photos.length * PHOTO_PRICE.credits : readPlan(s, context, record).reduce((sum, tool) => sum + priceForTool(tool)!.credits, 0),
     }))}});
   }
   const skill = assistantSkills.find(s => s.id === input.skill && s.surfaces.includes(context.surface));
   if (!skill || (apply && skill.kind !== 'cleanup')) throw invalid('This skill is not available on this surface.');
   if (skill.kind === 'photo') {
-    if (!(entitlement instanceof AssistantBilling) || !provider?.configured) throw assistantUnavailable();
+    if (!(entitlement instanceof AssistantBilling) || !assistantConfiguredForTask(provider, 'photo-prep')) throw assistantUnavailable();
     const record = await resolveAssistantContext(context, request.claims!, execute);
     if (!record) throw new ApiError(404, 'NOT_FOUND', 'Vehicle not found.');
     return response(200, {data: await runPhotoPrep(input, record as Vehicle, principal, entitlement, provider, imageEditor)});

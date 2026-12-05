@@ -1,0 +1,19 @@
+{
+  "date": "2026-12-05",
+  "baseRevision": "a2572ad4767de8a3388c71690f25da8d5b32df77",
+  "sourceHashes": {
+    "scripts/assistant-eval-lib.ts": "2e16b60b4d4a42b7730af7e24d6a44a55997eab9d95b2a0b8a35c7fbb18f43e9",
+    "scripts/assistant-eval-fixtures.ts": "61de27577f1234b5e10b19ca996c18742d3413d8b76ca3ee959a5cf8a4c4b74c",
+    "packages/api/src/assistant-provider.ts": "f37732a720e6cfce1cd871f91d5a772c301f2990cc3cd109b552c59123197de6",
+    "packages/api/src/assistant.ts": "8c62451764322cbf2d2990c59473642eda56c0e37fd9a9d0b40498a99089e3fa",
+    "packages/api/src/mcp/tools.ts": "dcdcc5376251ca575feec570ad903bb0015127119445780afa4b7d298c6b087a",
+    "packages/api/src/mcp/execute.ts": "06d94ab19fbcf343f751b1b787f01b191c2ad1236c10529f33d2ea9cde7ef7be"
+  },
+  "notes": [
+    "Run uses this PR code over baseRevision; no production settings changed.",
+    "Original run JSON is preserved, including scorer false positives and all failures.",
+    "CLI exception/stop-reason diagnostics were added after the main run; those fields are absent from original main-run artifacts.",
+    "Artifacts contain synthetic records only; UUIDs are generated fresh per case.",
+    "Tests ran two independent model processes in the same AWS region concurrently; prompts were sequential within each model."
+  ]
+}
