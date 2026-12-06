@@ -5,7 +5,7 @@ import { MemoryRepositories } from '../src/memory.js';
 import { createHandler } from '../src/handler.js';
 import { gatewayHandler } from '../src/gateway.js';
 import { AssistantBilling, zeroUsage } from '../src/assistant-billing.js';
-import { runSiteChat, siteChatMeterFor, SITE_CHAT_TURN_BUDGET_MS } from '../src/site-chat.js';
+import { runSiteChat, siteChatClaimsGrounded, siteChatMeterFor, SITE_CHAT_TURN_BUDGET_MS, type PublicVehicleRecord } from '../src/site-chat.js';
 import { ASSISTANT_SETTLEMENT_RESERVE_MS } from '../src/assistant.js';
 import { ApiError } from '../src/errors.js';
 import type { AssistantMessage, AssistantProvider } from '../src/assistant-provider.js';
@@ -20,9 +20,10 @@ class FakeProvider implements AssistantProvider {
   configured = true;
   lastUsage = {inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0};
   seenToolResults: string[] = [];
-  constructor(private mode: 'grounded' | 'direct' | 'fail' = 'grounded') {}
+  constructor(private mode: 'grounded' | 'direct' | 'fail' | 'contradict' | 'financing' | 'wrongstore' = 'grounded') {}
   async converse(messages: AssistantMessage[]): Promise<AssistantMessage> {
     if (this.mode === 'fail') throw new Error('provider down');
+    if (this.mode === 'financing') return {role: 'assistant', content: [{text: 'You can finance it at 5.9% APR, $399 a month for 60 months.'}]};
     const last = messages.at(-1)?.content ?? [];
     const result = last.find(block => block.toolResult)?.toolResult;
     if (result) {
@@ -32,8 +33,10 @@ class FakeProvider implements AssistantProvider {
       if (Array.isArray(data.vehicles)) {
         if (!data.vehicles.length) return {role: 'assistant', content: [{text: 'I could not find that in our live inventory. I can take your name and a number, and the store will help you.'}]};
         const v = data.vehicles[0];
+        if (this.mode === 'contradict') return {role: 'assistant', content: [{text: `The ${v.name} is available at $32,995 with 10,000 miles (stock ${v.stockNumber}).`}]};
         return {role: 'assistant', content: [{text: `The ${v.name} is available at ${v.price} with ${v.mileage.toLocaleString('en-US')} miles (stock ${v.stockNumber}).`}]};
       }
+      if (this.mode === 'wrongstore') return {role: 'assistant', content: [{text: `${data.storeName} is open Sunday 9am to 9pm. Call 555-999-8888.`}]};
       return {role: 'assistant', content: [{text: `${data.storeName} is open ${data.hours}. Call ${data.phone}.`}]};
     }
     if (this.mode === 'direct') return {role: 'assistant', content: [{text: 'Direct answer, no lookup.'}]};
@@ -171,6 +174,56 @@ test('an ungrounded answer is never shipped: the server substitutes the honest f
   assert.ok(!data.reply.includes('Direct answer'), data.reply);
   assert.equal(data.source, undefined);
   assert.equal((await pool()).usedCredits, 1, 'the fallback is an answered turn, charged once');
+});
+
+test('#243: a reply that contradicts the retrieved record is replaced, with no source label', async () => {
+  const {add, chat, enableChat} = await setup(new FakeProvider('contradict'));
+  await add(); await enableChat();
+  const r = await chat({message: 'Is the F-150 still available?'});
+  assert.equal(r.statusCode, 200, r.body);
+  const data = JSON.parse(r.body).data;
+  assert.ok(data.reply.includes('don\'t have that in the store\'s live records'), data.reply);
+  assert.ok(!data.reply.includes('$32,995') && !data.reply.includes('10,000 miles'), data.reply);
+  assert.equal(data.source, undefined);
+});
+
+test('#243: vehicle-page evidence does not ground a financing answer', async () => {
+  const {add, chat, enableChat} = await setup(new FakeProvider('financing'));
+  const v = await add(); await enableChat();
+  const r = await chat({message: 'Can I finance this car?', vehicleId: v.id});
+  assert.equal(r.statusCode, 200, r.body);
+  const data = JSON.parse(r.body).data;
+  assert.ok(data.reply.includes('don\'t have that in the store\'s live records'), data.reply);
+  assert.ok(!data.reply.includes('5.9%') && !data.reply.includes('$399'), data.reply);
+  assert.equal(data.source, undefined);
+});
+
+test('#243: store facts the settings do not contain are replaced, with no source label', async () => {
+  const {add, chat, enableChat} = await setup(new FakeProvider('wrongstore'));
+  await add(); await enableChat();
+  const r = await chat({message: 'What hours are you open?'});
+  assert.equal(r.statusCode, 200, r.body);
+  const data = JSON.parse(r.body).data;
+  assert.ok(data.reply.includes('don\'t have that in the store\'s live records'), data.reply);
+  assert.ok(!data.reply.includes('Sunday') && !data.reply.includes('555-999-8888'), data.reply);
+  assert.equal(data.source, undefined);
+});
+
+test('#243 validator: claims bind to the named vehicle, substrings do not ground, closed days invert', () => {
+  const rec = (stockNumber: string, priceCents: number, mileage: number, description = ''): PublicVehicleRecord =>
+    ({id: stockNumber, stockNumber, name: 'Car', year: 2020, make: 'Ford', model: 'F-150', trim: '', price: `$${(priceCents / 100).toLocaleString('en-US')}`, priceCents, mileage, vin: '1HGCM82633A004352', photoCount: 0, description});
+  const a = rec('A1', 2_000_000, 42000), b = rec('B2', 3_000_000, 10000, '15% window tint');
+  const info = {storeName: 'Dealer A', phone: '555-123-4567', address: '', hours: 'Mon–Sat 9–6', about: ''};
+  assert.equal(siteChatClaimsGrounded('Stock A1 costs $30,000.', [a, b], info, false), false, 'one car cannot ground another car\'s price');
+  assert.equal(siteChatClaimsGrounded('Stock A1 costs $20,000 with 42,000 miles.', [a, b], info, false), true);
+  assert.equal(siteChatClaimsGrounded('It has 42k miles.', [a], info, false), true);
+  assert.equal(siteChatClaimsGrounded('It costs $32.', [rec('A1', 3_299_500, 1)], info, false), false, '$32 must not ride on $32,995');
+  assert.equal(siteChatClaimsGrounded('Finance it at 5% APR.', [b], info, false), false, '5% must not ride on the 15% in a description');
+  assert.equal(siteChatClaimsGrounded('We are closed on Sunday.', [a], info, true), true);
+  assert.equal(siteChatClaimsGrounded('We are closed on Monday.', [a], info, true), false);
+  assert.equal(siteChatClaimsGrounded('Call 5551234567 for details.', [a], info, true), true, 'a bare 10-digit phone is still a phone claim');
+  assert.equal(siteChatClaimsGrounded('Call 5551234567 for details.', [a], info, false), false, 'vehicle evidence does not ground a phone number');
+  assert.equal(siteChatClaimsGrounded('Would a callback at 3pm work for you?', [a], info, false), true, 'a callback time is the shopper\'s choice, not a store claim');
 });
 
 test('gateway routes both chat endpoints publicly, and the tenant-wide chat cap holds across visitors and environments', async () => {

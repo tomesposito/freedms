@@ -62,6 +62,130 @@ export interface SiteChatResult { reply: string; source?: string; vehicleId?: st
  * evidence behind it, so an ungrounded answer is never shipped or billed
  * as a grounded one. */
 export const SITE_CHAT_FALLBACK = 'I don\'t have that in the store\'s live records, so I can\'t answer it from here. I can take your name and a number, and the store will help you.';
+
+/** #243: evidence existing is not evidence for the answer. Before a reply
+ * earns a source label, every consequential claim in it — a price, a mileage,
+ * a VIN, a stock number, a phone number, a time, a day of opening, a
+ * percentage — must match the evidence actually retrieved this turn, and the
+ * evidence must be of the right type: a vehicle record grounds vehicle facts
+ * only, store info grounds store facts only, and a percentage is grounded
+ * only when it appears verbatim in a retrieved field (a listing description
+ * or the store's own about text). A claim with no matching evidence fails
+ * the whole reply, which then takes the same fallback path as a reply with
+ * no evidence at all. Replies that make no checkable claim (offering the
+ * callback form, say) are untouched. */
+interface SiteChatClaim {
+  kind: 'vehicle' | 'store' | 'any';
+  raw: string;
+  vehicle?: (v: PublicVehicleRecord) => boolean;
+  store?: (info: SiteInfo) => boolean;
+  /** A stock or full-VIN claim names one vehicle: the sentence's other
+   * vehicle claims must match that same vehicle, not any retrieved one. */
+  binds?: boolean;
+  sub?: 'phone' | 'time' | 'day';
+  day?: number;
+}
+const escapeRe = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** Verbatim evidence match on claim boundaries only, so $32 does not ride
+ * on $32,995 and 5% does not ride on 15%. */
+function textHasClaim(text: string, raw: string): boolean {
+  return new RegExp(`(?<![\\w$.,%])${escapeRe(raw)}(?![\\w.,%])`, 'i').test(text);
+}
+const digitsOf = (value: string) => value.replace(/\D/g, '');
+const vehicleText = (v: PublicVehicleRecord) => [v.name, v.stockNumber, v.vin, v.price, v.mileage ?? '', v.description].join(' ');
+const storeText = (info: SiteInfo) => [info.storeName, info.phone, info.address, info.hours, info.about].join(' ');
+const DAY_TOKENS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+const DAY_RE = /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tues?|wed|thurs?|fri|sat|sun)\b/gi;
+const dayIndex = (token: string) => DAY_TOKENS.indexOf(token.toLowerCase().slice(0, 3));
+function storeDays(info: SiteInfo): Set<number> {
+  const text = storeText(info); const days = new Set<number>();
+  for (const match of text.matchAll(new RegExp(`${DAY_RE.source}\\s*[-–—]\\s*(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tues?|wed|thurs?|fri|sat|sun)\\b`, 'gi'))) {
+    const from = dayIndex(match[1]), to = dayIndex(match[2]);
+    if (from >= 0 && to >= from) for (let d = from; d <= to; d++) days.add(d);
+  }
+  for (const match of text.matchAll(DAY_RE)) days.add(dayIndex(match[0]));
+  return days;
+}
+function clockMinutes(raw: string): number | undefined {
+  const match = raw.trim().toLowerCase().match(/^(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?$/);
+  if (!match) return undefined;
+  let hour = Number(match[1]); const minute = Number(match[2] ?? 0);
+  if (match[3]?.startsWith('p') && hour < 12) hour += 12;
+  if (match[3]?.startsWith('a') && hour === 12) hour = 0;
+  return hour * 60 + minute;
+}
+export function extractSiteChatClaims(reply: string): SiteChatClaim[] {
+  const claims: SiteChatClaim[] = [];
+  for (const match of reply.matchAll(/\$[\d,]+(?:\.\d{1,2})?|\b[\d,]+(?:\.\d{1,2})?\s*(?:dollars|usd)\b/gi)) {
+    const cents = Math.round(Number(match[0].replace(/[$,a-z]/gi, '')) * 100);
+    claims.push({kind: 'vehicle', raw: match[0], vehicle: v => v.priceCents === cents});
+  }
+  for (const match of reply.matchAll(/\b[\d,]+(?:\.\d+)?\s*(?:miles|mi)\b|\b[\d,]+-mile\b/gi)) {
+    const miles = Math.round(Number(match[0].replace(/[^\d.]/g, '')));
+    claims.push({kind: 'vehicle', raw: match[0], vehicle: v => v.mileage === miles});
+  }
+  for (const match of reply.matchAll(/\b(\d+(?:\.\d+)?)\s*k\s*(?:miles|mi)\b/gi)) {
+    const miles = Math.round(Number(match[1]) * 1000);
+    claims.push({kind: 'vehicle', raw: match[0], vehicle: v => v.mileage === miles});
+  }
+  for (const match of reply.matchAll(/\b[A-HJ-NPR-Z0-9]{17}\b/gi))
+    claims.push({kind: 'vehicle', raw: match[0], binds: true, vehicle: v => v.vin.toUpperCase() === match[0].toUpperCase()});
+  for (const match of reply.matchAll(/\bvin\b[^.!?]{0,30}?\b(?:ends in|ending in|last digits are)\s*:?\s*([A-Za-z0-9]{4,})/gi))
+    claims.push({kind: 'vehicle', raw: match[0], vehicle: v => v.vin.toUpperCase().endsWith(match[1].toUpperCase())});
+  for (const match of reply.matchAll(/\bstock(?:\s*(?:number|no\.?|#))?\s*(?:is\s+)?[:#]?\s*([A-Za-z0-9][A-Za-z0-9-]*)/gi)) {
+    if (!/\d/.test(match[1])) continue;
+    claims.push({kind: 'vehicle', raw: match[0], binds: true, vehicle: v => v.stockNumber.toLowerCase() === match[1].toLowerCase()});
+  }
+  for (const match of reply.matchAll(/(?:\+?1[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}\b/g)) {
+    const phone = digitsOf(match[0]).slice(-10);
+    claims.push({kind: 'store', sub: 'phone', raw: match[0], store: info => digitsOf(info.phone).slice(-10) === phone});
+  }
+  for (const match of reply.matchAll(/\b(?:\+?1)?(\d{10})\b/g)) {
+    const phone = match[1].slice(-10);
+    claims.push({kind: 'store', sub: 'phone', raw: match[0], store: info => digitsOf(info.phone).slice(-10) === phone});
+  }
+  for (const match of reply.matchAll(/\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\b|\b\d{1,2}:\d{2}\b/gi)) {
+    const minutes = clockMinutes(match[0]);
+    claims.push({kind: 'store', sub: 'time', raw: match[0], store: info => minutes !== undefined
+      && [...storeText(info).matchAll(/\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\b|\b\d{1,2}:\d{2}\b/gi)].some(found => clockMinutes(found[0]) === minutes)});
+  }
+  for (const match of reply.matchAll(/\b24\/7\b/g))
+    claims.push({kind: 'store', sub: 'time', raw: match[0], store: () => false});
+  if (/\b(open|opens|opening|hours|closed|closing)\b/i.test(reply))
+    for (const match of reply.matchAll(DAY_RE))
+      claims.push({kind: 'store', sub: 'day', raw: match[0], day: dayIndex(match[0])});
+  for (const match of reply.matchAll(/\b\d+(?:\.\d+)?\s*(?:%|percent\b)/gi))
+    claims.push({kind: 'any', raw: match[0]});
+  return claims;
+}
+export function siteChatClaimsGrounded(reply: string, vehicles: PublicVehicleRecord[], info: SiteInfo, usedStoreInfo: boolean): boolean {
+  // Sentence by sentence: a sentence that names one vehicle (stock or VIN)
+  // binds its other vehicle claims to that vehicle, a "closed on X" day
+  // claim must name a day the store is actually closed, and a time or day
+  // inside a callback-preference offer ("shall we call you at 3pm?") is the
+  // shopper's choice, not a claim about the store.
+  const sentences = reply.split(/(?<=[.!?])\s+/).map(part => part.trim()).filter(Boolean);
+  return (sentences.length ? sentences : [reply]).every(sentence => {
+    const claims = extractSiteChatClaims(sentence);
+    const bound = vehicles.filter(v => claims.some(claim => claim.binds && claim.vehicle?.(v)));
+    const pool = bound.length ? bound : vehicles;
+    const preference = /\b(callback|call you|call back|reach you|works for you)\b/i.test(sentence);
+    const closed = /\bclosed\b/i.test(sentence);
+    return claims.every(claim => {
+      if (claim.kind === 'vehicle')
+        return pool.length > 0 && pool.some(v => claim.vehicle?.(v) || textHasClaim(vehicleText(v), claim.raw));
+      if (claim.kind === 'store') {
+        if (preference && claim.sub === 'time') return true;
+        if (!usedStoreInfo) return false;
+        if (claim.sub === 'day' && claim.day !== undefined)
+          return closed ? !storeDays(info).has(claim.day) : storeDays(info).has(claim.day);
+        return !!claim.store?.(info) || textHasClaim(storeText(info), claim.raw);
+      }
+      return (vehicles.some(v => textHasClaim(vehicleText(v), claim.raw))
+        || (usedStoreInfo && textHasClaim(storeText(info), claim.raw)));
+    });
+  });
+}
 export const SITE_CHAT_TURN_BUDGET_MS = 45_000;
 export async function runSiteChat(args: {
   repo: TenantRepository; provider: AssistantProvider; meter: AssistantMeter; tenantId: string;
@@ -89,6 +213,7 @@ export async function runSiteChat(args: {
       : 'Website chat.';
     messages.push({role: 'user', content: [{text: lead}, {text: args.message}]});
     let lastRecords: PublicVehicleRecord[] | undefined;
+    let evidenceRecords: PublicVehicleRecord[] = [];
     let usedStoreInfo = false;
 
     if (!meter.reserve || !meter.releaseReservation) throw new ApiError(503, 'CHAT_UNAVAILABLE', 'The chat is unavailable right now.');
@@ -129,9 +254,20 @@ export async function runSiteChat(args: {
         // prompt: a reply with no retrieved evidence this turn — no tool
         // result, no vehicle in context — or one that follows an empty
         // search with nothing else behind it, becomes the honest fallback.
-        const grounded = (lastRecords !== undefined && lastRecords.length > 0) || usedStoreInfo || !!contextVehicle;
+        // #243: evidence alone is not enough — every consequential claim in
+        // the reply must match that evidence, of the right type, or the
+        // reply takes the same fallback and carries no source label.
+        const evidenceVehicles = [...evidenceRecords, ...(contextVehicle && !evidenceRecords.some(v => v.id === contextVehicle.id) ? [contextVehicle] : [])];
+        const grounded = ((lastRecords !== undefined && lastRecords.length > 0) || usedStoreInfo || !!contextVehicle)
+          && siteChatClaimsGrounded(reply, evidenceVehicles, info, usedStoreInfo);
         if (!grounded) reply = SITE_CHAT_FALLBACK;
-        const source = lastRecords?.length === 1 ? `From the live listing for stock ${lastRecords[0].stockNumber}.`
+        // When every checkable claim in the reply is a store fact, the
+        // settings label is the honest one even if a search also ran.
+        const replyClaims = extractSiteChatClaims(reply);
+        const allStoreClaims = replyClaims.length > 0 && replyClaims.every(claim => claim.kind === 'store');
+        const source = !grounded ? undefined
+          : allStoreClaims && usedStoreInfo ? 'From the store\'s website settings.'
+          : lastRecords?.length === 1 ? `From the live listing for stock ${lastRecords[0].stockNumber}.`
           : lastRecords?.length ? 'From the store\'s live inventory.'
           : usedStoreInfo ? 'From the store\'s website settings.'
           : contextVehicle ? `From the live listing for stock ${contextVehicle.stockNumber}.` : undefined;
@@ -156,6 +292,7 @@ export async function runSiteChat(args: {
           const records = await withinAssistantBudget(() => searchPublicInventory(repo, query, photoBase), remainingWork());
           if (records === expired) throw assistantFailure();
           lastRecords = records;
+          for (const record of records) if (!evidenceRecords.some(v => v.id === record.id)) evidenceRecords.push(record);
           payload = {vehicles: lastRecords};
         } else if (call.name === 'store_info') {
           usedStoreInfo = true;

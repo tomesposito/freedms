@@ -66,7 +66,10 @@ Deals → Workspace settings → Website; sites are free with the DMS.
 The site also carries an optional sales chat (Website settings, off by
 default): shoppers ask about live inventory and can request a callback
 without leaving the page. Answers come only from the public listings and
-site settings, and each answered question uses one credit from the
+site settings: the server checks each price, mileage, and other checkable
+fact in a reply against the records it retrieved, and a reply whose facts
+do not match is replaced with a plain can't-answer line and no source
+label. Each answered question uses one credit from the
 dealer's AI assistant pool. The captures above show the site with the
 chat on — the "Ask about a car" pill at the bottom right; with the chat
 off, nothing about it appears on the site. The chat capture below is a
