@@ -51,11 +51,11 @@ export function reconRunFinished(vehicle: Pick<Vehicle, 'reconSteps' | 'readyAt'
   return Boolean(vehicle.readyAt) || vehicle.reconSteps.every(s => s.state === 'done' || s.state === 'skipped');
 }
 
-function event(principal: Principal, type: OutboxEvent['type'], aggregateId: string, aggregateVersion: number, now: Date, action?: string): OutboxEvent {
-  return {id: randomUUID(), tenantId: principal.tenantId, actorId: principal.userId, type, aggregateId, aggregateVersion, ...(action ? {action} : {}), occurredAt: now.toISOString(), deliveryStatus: 'pending'};
+function event(principal: Principal, type: OutboxEvent['type'], aggregateId: string, aggregateVersion: number, now: Date, action?: string, agent = false): OutboxEvent {
+  return {id: randomUUID(), tenantId: principal.tenantId, actorId: principal.userId, ...(agent ? {actorType: 'agent' as const} : {}), type, aggregateId, aggregateVersion, ...(action ? {action} : {}), occurredAt: now.toISOString(), deliveryStatus: 'pending'};
 }
 
-export async function reconTemplate(request: ApiRequest, principal: Principal, repo: TenantRepository, now: Date) {
+export async function reconTemplate(request: ApiRequest, principal: Principal, repo: TenantRepository, now: Date, agent = false) {
   const method = request.method.toUpperCase();
   const old = await repo.crmGet('recon-template', reconTemplateId);
   if (method === 'GET') {
@@ -72,7 +72,7 @@ export async function reconTemplate(request: ApiRequest, principal: Principal, r
   if (new Set(steps.map(name => name.toLowerCase())).size !== steps.length) throw invalid('Recon step names must be unique.');
   const date = now.toISOString();
   const record: ReconTemplate = {id: reconTemplateId, tenantId: principal.tenantId, kind: 'recon-template', steps, version: expected + 1, createdAt: old?.createdAt ?? date, updatedAt: date};
-  const write: CrmWrite = {record, expectedVersion: expected, event: event(principal, expected ? 'recon-template.updated' : 'recon-template.created', record.id, record.version, now)};
+  const write: CrmWrite = {record, expectedVersion: expected, event: event(principal, expected ? 'recon-template.updated' : 'recon-template.created', record.id, record.version, now, undefined, agent)};
   await repo.crmWrite([write]);
   return response(200, {data: record});
 }
@@ -89,7 +89,7 @@ const transitions: Record<ReconStepState, ReconStepState[]> = {
  * audited on the outbox event). Completing the last open step stamps readyAt;
  * recon never changes the vehicle's status on its own — a dealer marks the
  * car available. Reopening a step on a ready car clears readyAt. */
-export async function reconVehicle(request: ApiRequest, principal: Principal, repo: TenantRepository, now: Date, vehicleId: string, stepId: string | undefined) {
+export async function reconVehicle(request: ApiRequest, principal: Principal, repo: TenantRepository, now: Date, vehicleId: string, stepId: string | undefined, agent = false) {
   const method = request.method.toUpperCase();
   if (method !== 'POST') throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
   const existing = await repo.get(vehicleId); if (!existing) throw missing();
@@ -103,7 +103,7 @@ export async function reconVehicle(request: ApiRequest, principal: Principal, re
     const names = await reconTemplateSteps(repo);
     const base = existing.reconSteps?.length ? startFreshReconRun(existing, names, today) : enterRecon(existing, names, today);
     const started: Vehicle = {...base, status: 'in recon', version: expected + 1, updatedAt: now.toISOString()};
-    await repo.update(started, expected, event(principal, 'vehicle.updated', started.id, started.version, now, 'recon-start'));
+    await repo.update(started, expected, event(principal, 'vehicle.updated', started.id, started.version, now, 'recon-start', agent));
     return started;
   }
   onlyKeys(b, ['version', 'to', 'ownerId', 'blockedNote']);
@@ -138,6 +138,6 @@ export async function reconVehicle(request: ApiRequest, principal: Principal, re
   const next: Vehicle = {...existing, reconSteps: nextSteps,
     readyAt: allClosed ? existing.readyAt ?? today : null,
     version: expected + 1, updatedAt: now.toISOString()};
-  await repo.update(next, expected, event(principal, 'vehicle.updated', next.id, next.version, now, `recon-step:${step.name}:${step.state}->${to}`));
+  await repo.update(next, expected, event(principal, 'vehicle.updated', next.id, next.version, now, `recon-step:${step.name}:${step.state}->${to}`, agent));
   return next;
 }

@@ -153,7 +153,7 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
           if (!sandboxAllowed && path === '/settings/website-copy/draft' && method === 'POST') throw sandboxDenied();
           return siteCopy(request, principal, repo, now(), {provider: options.assistantProvider ?? new UnconfiguredAssistantProvider(), billing: new AssistantBilling(repository, now, options.assistantSeedLocalPlan === true && !options.hosted)});
         }
-        if (path === '/settings/recon-template') return reconTemplate(request, principal, repo, now());
+        if (path === '/settings/recon-template') return reconTemplate(request, principal, repo, now(), request.agent);
         if (path === '/recon/board') {
           if (method !== 'GET') throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
           onlyKeys(request.query ?? {}, []);
@@ -321,7 +321,7 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
         if (reconStartRoute || reconStepRoute) {
           if (method !== 'POST') throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
           requireWrite(principal, method);
-          const updated = await reconVehicle(request, principal, repo, date, requireId((reconStartRoute ?? reconStepRoute)![1]), reconStepRoute ? requireId(reconStepRoute[2]) : undefined);
+          const updated = await reconVehicle(request, principal, repo, date, requireId((reconStartRoute ?? reconStepRoute)![1]), reconStepRoute ? requireId(reconStepRoute[2]) : undefined, request.agent);
           return response(200, {data: view(updated, date, photoBase)});
         }
         if (path !== '/vehicles' && !/^\/vehicles\/[^/]+$/.test(path)) throw new ApiError(404, 'NOT_FOUND', 'Endpoint not found.');

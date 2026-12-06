@@ -21,7 +21,11 @@ async function setup(role: 'admin' | 'staff' = 'admin') {
     const result = await handler({method, path, body: body === undefined ? undefined : JSON.stringify(body), query, claims: claims(tenant)});
     return {status: result.statusCode, ...JSON.parse(result.body)};
   };
-  return {repositories, call};
+  const callAgent = async (tenant: string, method = 'GET', path = '/vehicles', body?: unknown, query?: ApiRequest['query']) => {
+    const result = await handler({method, path, body: body === undefined ? undefined : JSON.stringify(body), query, claims: claims(tenant), agent: true});
+    return {status: result.statusCode, ...JSON.parse(result.body)};
+  };
+  return {repositories, call, callAgent};
 }
 
 test('creating a vehicle in recon seeds the default pipeline and stamps reconStartedAt', async () => {
@@ -310,4 +314,56 @@ test('move_recon_step via the tool registry lands identically to the UI move, an
   assert.equal(viaTool.isError, false);
   const viaRoute = await call('A', 'GET', '/recon/board');
   assert.deepEqual((viaTool.structuredContent as {data: unknown}).data, viaRoute.data);
+});
+
+test('agent recon writes stamp actorType agent on the outbox; manual writes do not (#245)', async () => {
+  const {call, callAgent, repositories} = await setup();
+  // Manual start + step move: no actorType on either event.
+  const manual = (await call('A', 'POST', '/vehicles', input)).data as VehicleView;
+  const mStart = await call('A', 'POST', `/vehicles/${manual.id}/recon/start`, {version: 1});
+  assert.equal(mStart.status, 200);
+  const mStep = await call('A', 'POST', `/vehicles/${manual.id}/recon/steps/${mStart.data.reconSteps[0].id}`, {version: mStart.data.version, to: 'done'});
+  assert.equal(mStep.status, 200);
+  const manualEvents = repositories.eventsForTest('A').filter(e => e.aggregateId === manual.id && (e.action === 'recon-start' || e.action?.startsWith('recon-step:')));
+  assert.equal(manualEvents.length, 2);
+  assert.ok(manualEvents.every(e => !('actorType' in e) && e.actorId === 'user'));
+  // Agent start + step move (the internal request shape MCP/assistant execution uses): both stamped.
+  const agentCar = (await call('A', 'POST', '/vehicles', {...input, stockNumber: 'recon-agent', vin: '1HGCM82633A004360'})).data as VehicleView;
+  const aStart = await callAgent('A', 'POST', `/vehicles/${agentCar.id}/recon/start`, {version: 1});
+  assert.equal(aStart.status, 200, JSON.stringify(aStart).slice(0, 300));
+  const aStep = await callAgent('A', 'POST', `/vehicles/${agentCar.id}/recon/steps/${aStart.data.reconSteps[0].id}`, {version: aStart.data.version, to: 'done'});
+  assert.equal(aStep.status, 200, JSON.stringify(aStep).slice(0, 300));
+  const agentEvents = repositories.eventsForTest('A').filter(e => e.aggregateId === agentCar.id && (e.action === 'recon-start' || e.action?.startsWith('recon-step:')));
+  assert.equal(agentEvents.length, 2);
+  assert.ok(agentEvents.every(e => e.actorType === 'agent' && e.actorId === 'user' && e.tenantId === 'A'));
+  // Agent template write is stamped at the recon layer too.
+  const before = repositories.eventsForTest('A').length;
+  const tpl = await callAgent('A', 'PUT', '/settings/recon-template', {version: 0, steps: ['Check-in', 'Wash']});
+  assert.equal(tpl.status, 200);
+  const tplEvents = repositories.eventsForTest('A').slice(before).filter(e => e.type.startsWith('recon-template.'));
+  assert.equal(tplEvents.length, 1);
+  assert.equal(tplEvents[0].actorType, 'agent'); assert.equal(tplEvents[0].actorId, 'user');
+  // Manual template write stays unstamped.
+  const before2 = repositories.eventsForTest('A').length;
+  const tpl2 = await call('A', 'PUT', '/settings/recon-template', {version: 1, steps: ['Check-in']});
+  assert.equal(tpl2.status, 200);
+  const tpl2Events = repositories.eventsForTest('A').slice(before2).filter(e => e.type.startsWith('recon-template.'));
+  assert.equal(tpl2Events.length, 1);
+  assert.ok(!('actorType' in tpl2Events[0]));
+});
+
+test('move_recon_step through the MCP tool registry persists an agent-stamped event (#245)', async () => {
+  const {call, repositories} = await setup();
+  const created = (await call('A', 'POST', '/vehicles', {...input, status: 'in recon'})).data as VehicleView;
+  const tokens = new LocalTokens('test-secret-must-be-at-least-32-characters', () => now.getTime());
+  const claimsA = tokens.verify(tokens.issue('user', 'A'));
+  const handler2 = createHandler(repositories, {decode: async vin => ({vin, year: 2003, make: 'Test make', model: 'Test model', trim: '', warnings: []})}, () => now);
+  const execute = async (req: ApiRequest) => handler2({...req, claims: claimsA});
+  const tool = tools.find(x => x.name === 'move_recon_step')!;
+  const before = repositories.eventsForTest('A').length;
+  const moved = await executeTool(tool, {id: created.id, stepId: created.reconSteps![0].id, version: 1, to: 'done'}, claimsA, execute);
+  assert.equal(moved.isError, false, moved.content[0]?.text);
+  const events = repositories.eventsForTest('A').slice(before).filter(e => e.action?.startsWith('recon-step:'));
+  assert.equal(events.length, 1);
+  assert.equal(events[0].actorType, 'agent'); assert.equal(events[0].actorId, 'user'); assert.equal(events[0].tenantId, 'A');
 });
