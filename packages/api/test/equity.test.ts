@@ -253,3 +253,32 @@ test('declined work lists declined and pending recommendations at 90+ days with 
   const capped = await call();
   assert.equal(capped.declinedWork.length, 50); assert.equal(capped.declinedTotal, 58);
 });
+test('indexed joins return the exact payload for repeat customers with several deals, leads and declined recommendations (#246)', async () => {
+  const {call, save, lead, makeLead, deal} = await setup();
+  // A second lead for the same customer: the deal-linked lead must win for its
+  // own deal, and the most-recent-lead fallback must match ownershipLead order.
+  const lead2 = await makeLead('Jamie', lead.customerId);
+  const mostRecent = [lead, lead2].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))[0];
+  await deal('d1');
+  await deal('d2', {leadId: 'no-such-lead'});
+  const solo = await makeLead('Solo');
+  await deal('solo-deal', {customerId: solo.customerId, leadId: solo.id});
+  const rec = (id: string) => ({id, inspectionItemId: `insp-${id}`, description: `Work ${id}`, estimatedPriceCents: 1000, status: 'declined' as const, lines: [], lineIds: [], decidedAt: '2026-05-01T12:00:00.000Z'});
+  await save(roRecord({id: 'ro-a', customerId: lead.customerId, recommendations: [rec('a1'), rec('a2')]}));
+  await save(roRecord({id: 'ro-b', customerId: lead.customerId, recommendations: [rec('b1'), rec('b2')]}));
+  const res = await call();
+  const rows = res.data as EquityMiningEntry[];
+  assert.deepEqual(rows.map(r => r.dealId), ['d1', 'd2', 'solo-deal']);
+  assert.equal(rows[0].leadId, lead.id);
+  assert.equal(rows[1].leadId, mostRecent.id);
+  assert.ok(rows.slice(0, 2).every(r => r.repeatBuyer));
+  assert.equal(rows[2].repeatBuyer, false);
+  assert.deepEqual(res.counts, {opportunities: 3, termEndingSoon: 0, termEnded: 0, tradeWindow: 3, servicedRecently: 2, goneQuiet: 1});
+  assert.deepEqual(res.summary, {soldDeals: 3, oldestSaleMonths: 44});
+  assert.equal(res.declinedTotal, 4);
+  assert.deepEqual(res.declinedWork.map((r: {recommendationId: string}) => r.recommendationId), ['a1', 'a2', 'b1', 'b2']);
+  assert.ok(res.declinedWork.every((r: {leadId: string; daysSince: number}) => r.leadId === lead.id && r.daysSince === 171));
+  const searched = await call('A', 'GET', '/equity-mining', undefined, {search: 'Solo'});
+  assert.deepEqual((searched.data as EquityMiningEntry[]).map(r => r.dealId), ['solo-deal']);
+  assert.equal(searched.declinedTotal, 0); assert.equal(searched.summary.soldDeals, 3);
+});
