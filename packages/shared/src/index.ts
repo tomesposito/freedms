@@ -76,6 +76,10 @@ export interface Vehicle extends VehicleInput {
   /** Recon pipeline (#230): server-managed, never accepted from vehicle
    * writes. Absent on vehicles that have never entered recon. */
   reconSteps?: ReconStep[];
+  /** Steps from finished recon runs (#244): kept on the record so cost
+   * lines linked to a prior run's steps stay valid and labelled after a
+   * fresh run starts. Server-managed, like reconSteps. */
+  reconHistorySteps?: ReconStep[];
   reconStartedAt?: string | null;
   readyAt?: string | null;
 }

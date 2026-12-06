@@ -78,6 +78,73 @@ test('a finished car that re-enters recon starts a fresh run', async () => {
   assert.notDeepEqual(again.data.reconSteps.map((s: {id: string}) => s.id), v.reconSteps!.map(s => s.id));
 });
 
+test('a step-linked cost survives a second recon run through the edit flow (#244)', async () => {
+  const {call} = await setup();
+  const created = await call('A', 'POST', '/vehicles', {...input, status: 'in recon'});
+  let v = created.data as VehicleView;
+  const firstStepId = v.reconSteps![0].id;
+  const linked = [{description: 'Test work', amount: 1999, stepId: firstStepId}];
+  const withCost = await call('A', 'PUT', `/vehicles/${v.id}`, {...input, status: 'in recon', reconCosts: linked, version: v.version});
+  assert.equal(withCost.status, 200);
+  v = withCost.data as VehicleView;
+  for (const step of v.reconSteps!) {
+    const moved = await call('A', 'POST', `/vehicles/${v.id}/recon/steps/${step.id}`, {version: v.version, to: 'done'});
+    assert.equal(moved.status, 200);
+    v = moved.data as VehicleView;
+  }
+  assert.equal(v.readyAt, today);
+  const available = await call('A', 'PUT', `/vehicles/${v.id}`, {...input, status: 'available', reconCosts: linked, version: v.version});
+  assert.equal(available.status, 200);
+  // The edit form resubmits the cost lines as-is: the historical stepId must
+  // not block re-entering recon.
+  const again = await call('A', 'PUT', `/vehicles/${v.id}`, {...input, status: 'in recon', reconCosts: linked, version: available.data.version});
+  assert.equal(again.status, 200, JSON.stringify(again).slice(0, 300));
+  assert.deepEqual(again.data.reconCosts, linked);
+  assert.equal(again.data.reconTotal, 1999);
+  assert.equal(again.data.readyAt, null);
+  assert.equal(again.data.reconStartedAt, today);
+  assert.ok(again.data.reconSteps.every((s: {state: string}) => s.state === 'not-started'));
+  assert.ok(!again.data.reconSteps.some((s: {id: string}) => s.id === firstStepId));
+  assert.deepEqual(again.data.reconHistorySteps.map((s: {id: string}) => s.id), v.reconSteps!.map(s => s.id));
+  // A later plain edit resubmitting the same lines still succeeds, and an
+  // invented stepId is still rejected.
+  const edited = await call('A', 'PUT', `/vehicles/${v.id}`, {...input, status: 'in recon', reconCosts: linked, notes: 'second pass', version: again.data.version});
+  assert.equal(edited.status, 200);
+  assert.equal((await call('A', 'PUT', `/vehicles/${v.id}`, {...input, status: 'in recon', reconCosts: [{description: 'x', amount: 1, stepId: 'invented-step'}], version: edited.data.version})).status, 400);
+  // A real stepId from another vehicle is rejected too, and the preserved
+  // history is server-managed: clients cannot write it directly.
+  const other = await call('A', 'POST', '/vehicles', {...input, stockNumber: 'recon-9', vin: '1HGCM82633A004359', status: 'in recon'});
+  assert.equal((await call('A', 'PUT', `/vehicles/${v.id}`, {...input, status: 'in recon', reconCosts: [{description: 'x', amount: 1, stepId: other.data.reconSteps[0].id}], version: edited.data.version})).status, 400);
+  assert.equal((await call('A', 'PUT', `/vehicles/${v.id}`, {...input, status: 'in recon', reconCosts: linked, reconHistorySteps: [], version: edited.data.version})).status, 400);
+  // Tenant B cannot touch the vehicle or its preserved steps.
+  assert.equal((await call('B', 'PUT', `/vehicles/${v.id}`, {...input, status: 'in recon', reconCosts: linked, version: edited.data.version})).status, 404);
+  assert.equal((await call('B', 'GET', `/vehicles/${v.id}`)).status, 404);
+});
+
+test('the start endpoint starts a fresh run on a finished vehicle and preserves its costs (#244)', async () => {
+  const {call} = await setup();
+  const created = await call('A', 'POST', '/vehicles', {...input, status: 'in recon'});
+  let v = created.data as VehicleView;
+  const firstStepId = v.reconSteps![0].id;
+  const linked = [{description: 'Test work', amount: 1999, stepId: firstStepId}];
+  const withCost = await call('A', 'PUT', `/vehicles/${v.id}`, {...input, status: 'in recon', reconCosts: linked, version: v.version});
+  v = withCost.data as VehicleView;
+  for (const step of v.reconSteps!) {
+    const moved = await call('A', 'POST', `/vehicles/${v.id}/recon/steps/${step.id}`, {version: v.version, to: 'done'});
+    v = moved.data as VehicleView;
+  }
+  const available = await call('A', 'PUT', `/vehicles/${v.id}`, {...input, status: 'available', reconCosts: linked, version: v.version});
+  assert.equal(available.status, 200);
+  const restarted = await call('A', 'POST', `/vehicles/${v.id}/recon/start`, {version: available.data.version});
+  assert.equal(restarted.status, 200, JSON.stringify(restarted).slice(0, 300));
+  assert.equal(restarted.data.status, 'in recon');
+  assert.deepEqual(restarted.data.reconCosts, linked);
+  assert.ok(restarted.data.reconSteps.every((s: {state: string}) => s.state === 'not-started'));
+  assert.ok(restarted.data.reconHistorySteps.some((s: {id: string}) => s.id === firstStepId));
+  // The new run is unfinished, so a second start is rejected again.
+  assert.equal((await call('A', 'POST', `/vehicles/${v.id}/recon/start`, {version: restarted.data.version})).status, 400);
+});
+
 test('a sold vehicle cannot start recon', async () => {
   const {call} = await setup();
   const created = await call('A', 'POST', '/vehicles', {...input, status: 'sold'});

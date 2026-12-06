@@ -4,7 +4,7 @@ import { siteCopy } from './site-copy.js';
 import { createPublicInventoryHandler, type RateLimitBuckets as PublicRateLimitBuckets } from './public-inventory.js';
 export interface SharedRateLimitBuckets { dealerSite?: DealerRateLimitBuckets; publicInventory?: PublicRateLimitBuckets }
 import { searchRecords } from './repository.js';
-import { enterRecon, reconTemplate, reconTemplateSteps, reconVehicle } from './recon.js';
+import { enterRecon, isKnownReconStep, reconTemplate, reconTemplateSteps, reconVehicle, startFreshReconRun } from './recon.js';
 import { reconBoard } from './recon-board.js';
 import { assistantSkillsEndpoint } from './assistant-skills.js';
 import { billingAction, billingReturnUrl, stripeWebhook } from './assistant-stripe.js';
@@ -343,7 +343,7 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
           const input = vehicleInput(fields, date);
           const vehicle: Vehicle = {...input, id: randomUUID(), tenantId: principal.tenantId, version: 1, createdAt: date.toISOString(), updatedAt: date.toISOString()};
           if (input.status === 'in recon') Object.assign(vehicle, enterRecon(vehicle, await reconTemplateSteps(repository), date.toISOString().slice(0, 10)));
-          if (vehicle.reconCosts.some(item => item.stepId && !(vehicle.reconSteps ?? []).some(s => s.id === item.stepId))) throw invalid('A recon cost line must link to a step on this vehicle.');
+          if (vehicle.reconCosts.some(item => item.stepId && !isKnownReconStep(vehicle, item.stepId))) throw invalid('A recon cost line must link to a step on this vehicle.');
           if (photos !== undefined) { vehicle.photos = selectVehiclePhotos(photos); vehicle.photoUrls = projectedPhotoUrls(vehicle, photoBase); }
           await repository.create(vehicle, event('vehicle.created', vehicle.id, 1));
           return response(201, {data: view(vehicle, date, photoBase)});
@@ -362,7 +362,7 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
         if (prepared) {
           onlyKeys(body, ['version', 'photoPrep']);
           const {id: _id, tenantId: _tenant, version: _existingVersion, createdAt: _created, updatedAt: _updated,
-            photos: _photos, photoUrls: _urls, reconSteps: _steps, reconStartedAt: _started, readyAt: _ready, ...current} = existing;
+            photos: _photos, photoUrls: _urls, reconSteps: _steps, reconHistorySteps: _historySteps, reconStartedAt: _started, readyAt: _ready, ...current} = existing;
           Object.assign(fields, current, prepared.fields);
         }
         const vehicle: Vehicle = {...vehicleInput(fields, date), ...(fields.photoUrls === undefined && existing.photoUrls ? {photoUrls: existing.photoUrls} : {}), ...(fields.listingDescription === undefined && existing.listingDescription !== undefined ? {listingDescription: existing.listingDescription} : {}), id: existing.id, tenantId: principal.tenantId, version: expected + 1, createdAt: existing.createdAt, updatedAt: date.toISOString()};
@@ -383,15 +383,18 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
         // Recon fields are server-managed (#230): a normal edit preserves
         // them; only status transitions stamp them.
         if (existing.reconSteps) vehicle.reconSteps = existing.reconSteps;
+        if (existing.reconHistorySteps) vehicle.reconHistorySteps = existing.reconHistorySteps;
         if (existing.reconStartedAt !== undefined) vehicle.reconStartedAt = existing.reconStartedAt;
         if (existing.readyAt !== undefined) vehicle.readyAt = existing.readyAt;
         const reconToday = date.toISOString().slice(0, 10);
         if (existing.status !== 'in recon' && vehicle.status === 'in recon') {
           if (existing.readyAt) {
             // A car that finished recon and comes back starts a fresh run:
-            // a new template copy, a new start date, no ready date.
-            const fresh = enterRecon({...vehicle, reconSteps: undefined, reconStartedAt: null, readyAt: null}, await reconTemplateSteps(repository), reconToday);
-            vehicle.reconSteps = fresh.reconSteps; vehicle.reconStartedAt = fresh.reconStartedAt; vehicle.readyAt = null;
+            // a new template copy, a new start date, no ready date. The old
+            // run's steps are preserved as history (#244) so its step-linked
+            // cost lines stay valid below.
+            const fresh = startFreshReconRun(vehicle, await reconTemplateSteps(repository), reconToday);
+            vehicle.reconSteps = fresh.reconSteps; vehicle.reconHistorySteps = fresh.reconHistorySteps; vehicle.reconStartedAt = fresh.reconStartedAt; vehicle.readyAt = null;
           } else if (!vehicle.reconSteps?.length) Object.assign(vehicle, enterRecon(vehicle, await reconTemplateSteps(repository), reconToday));
         }
         // Leaving to available stamps readyAt only when the pipeline is
@@ -399,8 +402,9 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
         // not recorded as ready.
         if (existing.status === 'in recon' && vehicle.status === 'available' && vehicle.reconStartedAt && !vehicle.readyAt
           && (!vehicle.reconSteps?.length || vehicle.reconSteps.every(s => s.state === 'done' || s.state === 'skipped'))) vehicle.readyAt = reconToday;
-        // Cost lines may only link to this vehicle's own steps.
-        if (vehicle.reconCosts.some(item => item.stepId && !(vehicle.reconSteps ?? []).some(s => s.id === item.stepId))) throw invalid('A recon cost line must link to a step on this vehicle.');
+        // Cost lines may only link to this vehicle's own steps, current
+        // run or a preserved prior run (#244).
+        if (vehicle.reconCosts.some(item => item.stepId && !isKnownReconStep(vehicle, item.stepId))) throw invalid('A recon cost line must link to a step on this vehicle.');
         if (vehicle.photos) vehicle.photoUrls = projectedPhotoUrls(vehicle, photoBase);
         const store = prepared?.uploads.length ? requireVehiclePhotoStore(documents, principal.tenantId) : undefined;
         try {

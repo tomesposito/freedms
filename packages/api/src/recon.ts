@@ -30,6 +30,27 @@ export function enterRecon(vehicle: Vehicle, names: string[], today: string): Ve
   return {...vehicle, reconSteps: seedReconSteps(names), reconStartedAt: today, readyAt: null};
 }
 
+/** Start a fresh run on a vehicle whose previous run finished (#244): the
+ * old steps move to reconHistorySteps so cost lines linked to them stay
+ * valid and labelled, and a new template copy becomes the pipeline. */
+export function startFreshReconRun(vehicle: Vehicle, names: string[], today: string): Vehicle {
+  const history = [...(vehicle.reconHistorySteps ?? []), ...(vehicle.reconSteps ?? [])];
+  return {...vehicle, reconSteps: seedReconSteps(names), ...(history.length ? {reconHistorySteps: history} : {}), reconStartedAt: today, readyAt: null};
+}
+
+/** A cost line may link to a step of the current run or of any preserved
+ * prior run of this same vehicle (#244). */
+export function isKnownReconStep(vehicle: Pick<Vehicle, 'reconSteps' | 'reconHistorySteps'>, stepId: string): boolean {
+  return (vehicle.reconSteps ?? []).some(s => s.id === stepId) || (vehicle.reconHistorySteps ?? []).some(s => s.id === stepId);
+}
+
+/** A previous run is finished when the car was stamped ready, or every
+ * step is done or skipped. */
+export function reconRunFinished(vehicle: Pick<Vehicle, 'reconSteps' | 'readyAt'>): boolean {
+  if (!vehicle.reconSteps?.length) return false;
+  return Boolean(vehicle.readyAt) || vehicle.reconSteps.every(s => s.state === 'done' || s.state === 'skipped');
+}
+
 function event(principal: Principal, type: OutboxEvent['type'], aggregateId: string, aggregateVersion: number, now: Date, action?: string): OutboxEvent {
   return {id: randomUUID(), tenantId: principal.tenantId, actorId: principal.userId, type, aggregateId, aggregateVersion, ...(action ? {action} : {}), occurredAt: now.toISOString(), deliveryStatus: 'pending'};
 }
@@ -78,8 +99,10 @@ export async function reconVehicle(request: ApiRequest, principal: Principal, re
     onlyKeys(b, ['version']);
     const expected = version(b.version); if (existing.version !== expected) throw conflict();
     if (existing.status === 'sold') throw invalid('A sold vehicle cannot enter recon.');
-    if (existing.reconSteps?.length) throw invalid('Recon has already started for this vehicle.');
-    const started: Vehicle = {...enterRecon(existing, await reconTemplateSteps(repo), today), status: 'in recon', version: expected + 1, updatedAt: now.toISOString()};
+    if (existing.reconSteps?.length && !reconRunFinished(existing)) throw invalid('Recon has already started for this vehicle.');
+    const names = await reconTemplateSteps(repo);
+    const base = existing.reconSteps?.length ? startFreshReconRun(existing, names, today) : enterRecon(existing, names, today);
+    const started: Vehicle = {...base, status: 'in recon', version: expected + 1, updatedAt: now.toISOString()};
     await repo.update(started, expected, event(principal, 'vehicle.updated', started.id, started.version, now, 'recon-start'));
     return started;
   }
