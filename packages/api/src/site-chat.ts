@@ -30,15 +30,20 @@ export function publicVehicleRecord(v: Vehicle, photoBase = ''): PublicVehicleRe
     price: priceOf(v), priceCents: v.listPrice, mileage: v.mileage ?? null, vin: v.vin,
     photoCount: projectedPhotoUrls(v, photoBase).length, description: v.listingDescription ?? ''};
 }
-export async function searchPublicInventory(repo: TenantRepository, query: string, photoBase = ''): Promise<PublicVehicleRecord[]> {
-  const available = publiclyVisibleVehicles(await repo.list({status: 'available'}))
+async function loadPublicInventory(repo: TenantRepository): Promise<Vehicle[]> {
+  return publiclyVisibleVehicles(await repo.list({status: 'available'}))
     .sort((a, b) => a.stockNumber.localeCompare(b.stockNumber) || a.id.localeCompare(b.id));
+}
+function matchPublicInventory(available: Vehicle[], query: string, photoBase: string): PublicVehicleRecord[] {
   const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
   const matches = tokens.length ? available.filter(v => {
     const haystack = `${titleOf(v)} ${v.stockNumber} ${v.vin}`.toLowerCase();
     return tokens.every(token => haystack.includes(token));
   }) : available;
   return matches.slice(0, 10).map(v => publicVehicleRecord(v, photoBase));
+}
+export async function searchPublicInventory(repo: TenantRepository, query: string, photoBase = ''): Promise<PublicVehicleRecord[]> {
+  return matchPublicInventory(await loadPublicInventory(repo), query, photoBase);
 }
 export interface SiteInfo { storeName: string; phone: string; address: string; hours: string; about: string }
 export const siteChatActor = (tenantId: string) => ({tenantId, userId: 'website-chat', role: 'staff' as const});
@@ -213,6 +218,7 @@ export async function runSiteChat(args: {
       : 'Website chat.';
     messages.push({role: 'user', content: [{text: lead}, {text: args.message}]});
     let lastRecords: PublicVehicleRecord[] | undefined;
+    let inventory: Promise<Vehicle[]> | undefined;
     let evidenceRecords: PublicVehicleRecord[] = [];
     let usedStoreInfo = false;
 
@@ -289,7 +295,10 @@ export async function runSiteChat(args: {
         let payload: unknown;
         if (call.name === 'search_inventory') {
           const query = typeof (call.input as {query?: unknown})?.query === 'string' ? (call.input as {query: string}).query.slice(0, 200) : '';
-          const records = await withinAssistantBudget(() => searchPublicInventory(repo, query, photoBase), remainingWork());
+          const records = await withinAssistantBudget(async () => {
+            inventory ??= loadPublicInventory(repo);
+            return matchPublicInventory(await inventory, query, photoBase);
+          }, remainingWork());
           if (records === expired) throw assistantFailure();
           lastRecords = records;
           for (const record of records) if (!evidenceRecords.some(v => v.id === record.id)) evidenceRecords.push(record);

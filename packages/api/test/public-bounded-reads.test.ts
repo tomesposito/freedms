@@ -1,9 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { VehicleInput } from '@freedms/shared';
+import { defaultFeedOptions, type VehicleInput } from '@freedms/shared';
 import { MemoryRepositories } from '../src/memory.js';
 import { createHandler } from '../src/handler.js';
 import type { RepositoryFactory, TenantRepository, VehicleQuery } from '../src/repository.js';
+import { buildFacebookRows, facebookCsv } from '../src/facebook-feed.js';
+import { buildCarsforsaleRows, buildGoogleRows, carsforsaleCsv, googleCsv } from '../src/destination-feeds.js';
+import { buildPublicInventory, publicInventoryHtml } from '../src/public-inventory.js';
 
 // #170: public inventory and dealer-site requests must not enumerate the full
 // tenant inventory for responses that render few or no vehicles. These tests
@@ -29,7 +32,7 @@ async function setup() {
   const reset = () => { reads.featured = 0; reads.list = []; reads.listPage = []; reads.get = []; };
   const noReads = () => { assert.deepEqual(reads, {featured: 0, list: [], listPage: [], get: []}); };
   const schemaItems = (body: string) => JSON.parse(body.match(/<script type="application\/ld\+json">(.*?)<\/script>/)![1]).numberOfItems as number;
-  return {inner, handler, add, reads, reset, noReads, schemaItems};
+  return {inner, handler, admin, add, reads, reset, noReads, schemaItems};
 }
 
 test('agent index, about and contact pages, and contact submissions never read vehicles (#170)', async () => {
@@ -46,6 +49,59 @@ test('agent index, about and contact pages, and contact submissions never read v
   assert.equal(submit.statusCode, 200, submit.body); assert.match(submit.body, /Your message has been sent/);
   assert.equal(schemaItems(submit.body), 0); noReads();
   assert.equal((await inner.forTenant('A').crmList('lead')).length, 1);
+});
+
+test('destination reads preserve live CSVs and counts across status, price and settings changes', async () => {
+  const {inner, handler, admin, add, reads, reset} = await setup();
+  const withdrawn = await add();
+  const repriced = await add({stockNumber: 'A2', vin: '1HGCM82633A004353'});
+  for (const [i, status] of (['sold', 'reserved', 'in recon'] as const).entries()) {
+    await add({stockNumber: status, vin: `1HGCM82633A00436${i}`, status});
+  }
+  await add({stockNumber: 'Foreign'}, 'B');
+  const config = {...defaultFeedOptions, facebookEnabled: true, googleEnabled: true, carsforsaleEnabled: true};
+  const publish = async (options: typeof config) => {
+    assert.equal((await admin('/feeds/config', 'PUT', options)).statusCode, 200);
+    assert.equal((await admin('/feeds/generate', 'POST', {})).statusCode, 201);
+  };
+  const get = (file: string) => handler({path: `/public/A/${file}`, method: 'GET'});
+  const check = async (options: typeof config, query: VehicleQuery) => {
+    const all = await inner.forTenant('A').list({});
+    const facebook = buildFacebookRows(all, options, 'A', 'Dealer A');
+    const google = buildGoogleRows(all, options, 'A', 'Dealer A');
+    const carsforsale = buildCarsforsaleRows(all, options, 'A', 'Dealer A');
+    for (const [file, csv] of [['facebook.csv', facebookCsv(facebook)], ['google.csv', googleCsv(google)], ['carsforsale.csv', carsforsaleCsv(carsforsale)]]) {
+      reset();
+      const result = await get(file);
+      assert.equal(result.statusCode, 200);
+      assert.equal(result.body, csv);
+      assert.deepEqual(reads.list, [query]);
+    }
+    reset();
+    const status = await admin('/feeds/config');
+    assert.equal(status.statusCode, 200);
+    assert.deepEqual(JSON.parse(status.body).data.destinations.map((d: {vehicleCount: number}) => d.vehicleCount),
+      [facebook.length, google.length, carsforsale.length]);
+    assert.deepEqual(reads.list, [query]);
+    const document = buildPublicInventory('Dealer A', all);
+    reset();
+    assert.deepEqual(JSON.parse((await get('inventory.json')).body), document);
+    assert.equal((await get('inventory.html')).body, publicInventoryHtml('Dealer A', document));
+    assert.deepEqual(reads.list, [{status: 'available'}, {status: 'available'}]);
+  };
+  const indexed = {status: 'available'} as const;
+  await publish(config);
+  await check(config, indexed);
+  assert.equal((await admin(`/vehicles/${withdrawn.id}`, 'PUT', {...input, status: 'sold', version: withdrawn.version})).statusCode, 200);
+  assert.equal((await admin(`/vehicles/${repriced.id}`, 'PUT', {...input, stockNumber: repriced.stockNumber, vin: repriced.vin, listPrice: 1234567, version: repriced.version})).statusCode, 200);
+  await check(config, indexed);
+  const multi = {...config, includedStatuses: ['available', 'sold', 'reserved', 'in recon'] as typeof config.includedStatuses};
+  assert.equal((await admin('/feeds/config', 'PUT', multi)).statusCode, 200);
+  reset();
+  for (const file of ['facebook.csv', 'google.csv', 'carsforsale.csv']) assert.equal((await get(file)).statusCode, 404);
+  assert.deepEqual(reads.list, []);
+  await publish(multi);
+  await check(multi, {});
 });
 
 test('vehicle pages resolve one vehicle by point read and stay scoped (#170)', async () => {

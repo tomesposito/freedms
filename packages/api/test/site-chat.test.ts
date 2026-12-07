@@ -5,7 +5,7 @@ import { MemoryRepositories } from '../src/memory.js';
 import { createHandler } from '../src/handler.js';
 import { gatewayHandler } from '../src/gateway.js';
 import { AssistantBilling, zeroUsage } from '../src/assistant-billing.js';
-import { runSiteChat, siteChatClaimsGrounded, siteChatMeterFor, SITE_CHAT_TURN_BUDGET_MS, type PublicVehicleRecord } from '../src/site-chat.js';
+import { publicVehicleRecord, runSiteChat, siteChatClaimsGrounded, siteChatMeterFor, SITE_CHAT_TURN_BUDGET_MS, type PublicVehicleRecord } from '../src/site-chat.js';
 import { ASSISTANT_SETTLEMENT_RESERVE_MS } from '../src/assistant.js';
 import { ApiError } from '../src/errors.js';
 import type { AssistantMessage, AssistantProvider } from '../src/assistant-provider.js';
@@ -123,6 +123,46 @@ test('cross-tenant isolation: another dealer\'s inventory never reaches a shoppe
   assert.ok(!seen.includes('B-SECRET') && !seen.includes('9999900'), seen);
   const rb = await chat({message: 'Do you have a B-SECRET?'}, 'B');
   assert.ok(JSON.parse(rb.body).data.reply.includes('B-SECRET') || JSON.parse(rb.body).data.reply.includes('$99,999'), rb.body);
+});
+
+test('searches share one tenant lot per turn and refresh on the next turn', async () => {
+  const seen: PublicVehicleRecord[][] = [];
+  const provider: AssistantProvider = {configured: true, converse: async messages => {
+    const results = messages.at(-1)?.content?.flatMap(block => block.toolResult ? [block.toolResult] : []) ?? [];
+    for (const result of results) seen.push(JSON.parse(result.content![0].text!).vehicles);
+    const search = (toolUseId: string, query: string) => ({toolUse: {toolUseId, name: 'search_inventory', input: {query}}});
+    if (!results.length) return {role: 'assistant', content: [search('all', ''), search('missing', 'Foreign')]};
+    if (results[0].toolUseId === 'all') return {role: 'assistant', content: [search('match', ' FoRd A02 ')]};
+    return {role: 'assistant', content: [{text: 'I can take a number for the store to call you.'}]};
+  }};
+  const {repositories, admin, add, enableChat, chat} = await setup(provider);
+  const available = [];
+  for (let i = 12; i >= 1; i--) available.unshift(await add({stockNumber: `A${String(i).padStart(2, '0')}`}));
+  for (const status of ['sold', 'reserved', 'in recon'] as const) await add({stockNumber: status, status});
+  await add({stockNumber: 'Foreign'}, 'B');
+  await enableChat();
+  const forTenant = repositories.forTenant.bind(repositories);
+  const reads: string[] = [];
+  repositories.forTenant = tenantId => {
+    const repo = forTenant(tenantId);
+    return {...repo, list: async query => {
+      assert.deepEqual(query, {status: 'available'});
+      reads.push(tenantId);
+      return repo.list(query);
+    }};
+  };
+  assert.equal((await chat({message: 'What cars do you have?'})).statusCode, 200);
+  assert.deepEqual(reads, ['A']);
+  assert.deepEqual(seen.splice(0), [available.slice(0, 10).map(v => publicVehicleRecord(v)), [], [publicVehicleRecord(available[1])]]);
+
+  const withdrawn = available.shift()!;
+  const repriced = available[0];
+  assert.equal((await admin(`/vehicles/${withdrawn.id}`, 'PUT', {...input, stockNumber: withdrawn.stockNumber, status: 'sold', version: withdrawn.version})).statusCode, 200);
+  assert.equal((await admin(`/vehicles/${repriced.id}`, 'PUT', {...input, stockNumber: repriced.stockNumber, listPrice: 1234567, version: repriced.version})).statusCode, 200);
+  available[0] = {...repriced, listPrice: 1234567};
+  assert.equal((await chat({message: 'What cars do you have now?'})).statusCode, 200);
+  assert.deepEqual(reads, ['A', 'A']);
+  assert.deepEqual(seen, [available.slice(0, 10).map(v => publicVehicleRecord(v)), [], [publicVehicleRecord(available[0])]]);
 });
 
 test('store info answers come from website settings; failed turns are free', async () => {

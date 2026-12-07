@@ -2,6 +2,7 @@ import type { DocumentStore } from './document-store.js';
 import { projectedPhotoUrls, publiclyVisibleVehicles, serveVehiclePhoto } from './vehicle-photos.js';
 import { buildFacebookRows, facebookCsv, feedDestinationFingerprint } from './facebook-feed.js';
 import { buildCarsforsaleRows, buildGoogleRows, carsforsaleCsv, googleCsv } from './destination-feeds.js';
+import { destinationFeedVehicles } from './feed-selection.js';
 import type { Vehicle } from '@freedms/shared';
 import { ApiError, missing } from './errors.js';
 import { response, type ApiRequest, type ApiResponse } from './handler.js';
@@ -75,7 +76,7 @@ export function createPublicInventoryHandler(documents?: DocumentStore, photoBas
       if (!(destination === 'facebook' ? config?.facebookEnabled : destination === 'google' ? config?.googleEnabled : config?.carsforsaleEnabled)) throw missing();
       const pointer = await repo.destinationFeedPointer(destination);
       if (!pointer || pointer.fingerprint !== feedDestinationFingerprint(config!, destination)) throw missing();
-      const vehicles = await repo.list({});
+      const vehicles = await destinationFeedVehicles(repo, config!);
       const result = response(200, null);
       result.headers['content-type'] = 'text/csv; charset=utf-8';
       result.body = destination === 'facebook' ? facebookCsv(buildFacebookRows(vehicles, config!, tenantId, tenant.name, photoBase, publicBase))

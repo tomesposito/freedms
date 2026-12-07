@@ -483,6 +483,27 @@ test('available index bounds hosted reads as sold history grows and stays in syn
   const args = [{decode: async () => { throw new Error('offline'); }}, () => new Date(vehicle.createdAt)] as const;
   const hosted = createHandler(dynamo, ...args);
   const local = createHandler(memory, ...args);
+  const fresh = dynamo.forTenant('fresh');
+  await fresh.provision({...tenant, id: 'fresh'}, {id: 'owner', name: 'Owner'}, {tenantId: 'fresh', userId: 'owner', role: 'admin', active: true},
+    {...event, tenantId: 'fresh', aggregateId: 'fresh', type: 'tenant.created'});
+  queries.length = 0;
+  assert.deepEqual(await fresh.list({status: 'available'}), []);
+  assert.deepEqual(queries.map(q => q.input.ExpressionAttributeValues?.[':prefix']), ['AVAILABLE#']);
+
+  const markerKey = 'TENANT#A/AVAILABLE-INDEX#ready';
+  const marker = table.get(markerKey)!;
+  table.delete(markerKey);
+  queries.length = 0;
+  for (const format of ['json', 'html']) {
+    const request = {method: 'GET', path: `/public/A/inventory.${format}`};
+    const actual = await hosted(request);
+    assert.equal(actual.statusCode, 200);
+    assert.equal(actual.body, (await local(request)).body);
+  }
+  assert.ok(queries.length > 0);
+  assert.ok(queries.every(q => q.input.ExpressionAttributeValues?.[':prefix'] === 'VEHICLE#' &&
+    q.input.ExpressionAttributeValues[':pk'] === 'TENANT#A'));
+  store(marker);
   for (const soldCount of [0, 200]) {
     for (let i = 0; i < soldCount; i++) await repo.create({...make('sold' + i, 22), status: 'sold'},
       {...event, id: 'sale' + i, aggregateId: 'sold' + i});

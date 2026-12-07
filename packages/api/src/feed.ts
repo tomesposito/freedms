@@ -1,5 +1,5 @@
 import { splitFeedRun } from './feed-snapshot.js';
-import { feedExclusion, sortedFeedVehicles } from './feed-selection.js';
+import { destinationFeedVehicles, feedExclusion, sortedFeedVehicles } from './feed-selection.js';
 import { buildFacebookRows, feedDestinationFingerprint, feedOptionsFingerprint } from './facebook-feed.js';
 import { agreementGatedDestinations, buildGoogleRows, buildCarsforsaleRows, destinationNames } from './destination-feeds.js';
 import { track } from './analytics.js';
@@ -63,17 +63,17 @@ export async function feeds(request: ApiRequest, principal: Principal, repo: Ten
     // reconciled count while its pointer is current, and null once the
     // publication settings have moved on from the last generation.
     const fingerprintFor = (id: FeedDestinationId) => config ? feedDestinationFingerprint(config, id) : null;
-    const vehicles = config ? await repo.list({}) : [];
+    let vehicles: Promise<Vehicle[]> | undefined;
     const dealer = config ? (await repo.tenant())!.name : '';
-    const status = async (id: FeedDestinationId, name: string, enabled: boolean, file: string, build: () => number): Promise<DestinationFeedStatus> => {
+    const status = async (id: FeedDestinationId, name: string, enabled: boolean, file: string, build: (vehicles: Vehicle[]) => number): Promise<DestinationFeedStatus> => {
       const pointer = await repo.destinationFeedPointer(id);
       const current = pointer && config && pointer.fingerprint === fingerprintFor(id) ? pointer : undefined;
-      return {id, name, enabled, feedUrl: `${publicBase}/public/${principal.tenantId}/${file}`, lastGeneratedAt: pointer?.createdAt ?? null, vehicleCount: current ? build() : null};
+      return {id, name, enabled, feedUrl: `${publicBase}/public/${principal.tenantId}/${file}`, lastGeneratedAt: pointer?.createdAt ?? null, vehicleCount: current ? build(await (vehicles ??= destinationFeedVehicles(repo, config!))) : null};
     };
-    const facebook = await status('facebook', feedDestinationNames.facebook, config?.facebookEnabled ?? false, 'facebook.csv', () => buildFacebookRows(vehicles, config!, principal.tenantId, dealer, photoBase, publicBase).length);
+    const facebook = await status('facebook', feedDestinationNames.facebook, config?.facebookEnabled ?? false, 'facebook.csv', vehicles => buildFacebookRows(vehicles, config!, principal.tenantId, dealer, photoBase, publicBase).length);
     const destinations = [facebook,
-      await status('google', destinationNames.google, config?.googleEnabled ?? false, 'google.csv', () => buildGoogleRows(vehicles, config!, principal.tenantId, dealer, photoBase, publicBase).length),
-      await status('carsforsale', destinationNames.carsforsale, config?.carsforsaleEnabled ?? false, 'carsforsale.csv', () => buildCarsforsaleRows(vehicles, config!, principal.tenantId, dealer, photoBase, publicBase).length)];
+      await status('google', destinationNames.google, config?.googleEnabled ?? false, 'google.csv', vehicles => buildGoogleRows(vehicles, config!, principal.tenantId, dealer, photoBase, publicBase).length),
+      await status('carsforsale', destinationNames.carsforsale, config?.carsforsaleEnabled ?? false, 'carsforsale.csv', vehicles => buildCarsforsaleRows(vehicles, config!, principal.tenantId, dealer, photoBase, publicBase).length)];
     return response(200, {data: {config: config ?? null, defaults: defaultFeedOptions, local, facebook: {enabled: facebook.enabled, feedUrl: facebook.feedUrl, lastGeneratedAt: facebook.lastGeneratedAt, vehicleCount: facebook.vehicleCount}, destinations, agreementGated: agreementGatedDestinations}});
   }
   requireWrite(principal, method);
