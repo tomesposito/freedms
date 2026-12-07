@@ -325,6 +325,10 @@ export async function runSiteChat(args: {
     }
     throw assistantFailure();
   } finally {
+    // #249: the refund and the usage record run concurrently, each with the
+    // full remaining budget. Run in sequence, a slow refund could consume
+    // the settlement reserve and the turn's usage would never be recorded.
+    const settling: Promise<unknown>[] = [];
     if (!delivered && meter.releaseReservation) {
       // An in-flight debit can become durable after its work budget expires.
       // Queue the refund behind it and bound how long the response waits.
@@ -332,12 +336,13 @@ export async function runSiteChat(args: {
         try { await reservation; } catch { /* Check for a reservation even if admission failed. */ }
         await meter.releaseReservation!();
       };
-      const pending = release().catch(() => {});
-      await withinAssistantBudget(() => pending, totalRemaining());
+      settling.push(release().catch(() => {}));
     }
     if (meter.recordUsage && Object.values(usage).some(tokens => tokens !== 0)) {
-      try { await withinAssistantBudget(() => meter.recordUsage!(usage), totalRemaining()); } catch { /* Telemetry never blocks a shopper answer. */ }
+      // Telemetry never blocks a shopper answer.
+      settling.push(Promise.resolve().then(() => meter.recordUsage!(usage)).catch(() => {}));
     }
+    if (settling.length) await withinAssistantBudget(() => Promise.all(settling), totalRemaining());
     void meter.finish().catch(() => {});
   }
 }
