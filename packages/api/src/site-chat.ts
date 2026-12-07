@@ -333,16 +333,22 @@ export async function runSiteChat(args: {
     // retry. But neither may starve the other either: an uncapped refund
     // first could eat the whole settlement reserve and lose the turn's
     // usage, and an uncapped usage record could delay the dealer's refund.
+    let usageWrite: Promise<void> | undefined;
     if (meter.recordUsage && Object.values(usage).some(tokens => tokens !== 0)) {
       const refundOwed = !delivered && !!meter.releaseReservation;
       const cap = refundOwed ? Math.ceil(totalRemaining() / 2) : totalRemaining();
-      try { await withinAssistantBudget(() => meter.recordUsage!(usage), cap); } catch { /* Telemetry never blocks a shopper answer. */ }
+      usageWrite = Promise.resolve().then(() => meter.recordUsage!(usage)).catch(() => {});
+      // The cap bounds how long the response waits, not the write itself:
+      // the refund below chains behind usageWrite, so the two ledger
+      // transactions never overlap even when the write outlives its cap.
+      try { await withinAssistantBudget(() => usageWrite!, cap); } catch { /* Telemetry never blocks a shopper answer. */ }
     }
     if (!delivered && meter.releaseReservation) {
       // An in-flight debit can become durable after its work budget expires.
       // Queue the refund behind it and bound how long the response waits.
       const release = async () => {
         try { await reservation; } catch { /* Check for a reservation even if admission failed. */ }
+        if (usageWrite) await usageWrite;
         await meter.releaseReservation!();
       };
       const pending = release().catch(() => {});
