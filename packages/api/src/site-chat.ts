@@ -235,22 +235,34 @@ export async function runSiteChat(args: {
       if (timeoutMs <= 0) throw assistantFailure();
       let answer: AssistantMessage | typeof expired;
       let roundUsage: typeof zeroUsage | undefined;
+      let roundCaptured = false;
+      // #249: a round that reports usage and then fails still cost the
+      // operator money, so its tokens join the turn total exactly once —
+      // on the success path and on every failure exit below. Only usage
+      // reported through this round's onUsage counts on a failure exit:
+      // provider.lastUsage may still hold an earlier round's tokens, which
+      // were already captured when that round finished.
+      const captureRoundUsage = (reported?: typeof zeroUsage) => {
+        if (roundCaptured) return;
+        const tokens = reported ?? roundUsage;
+        if (!tokens) return;
+        roundCaptured = true;
+        for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const)
+          usage[key] += tokens[key];
+      };
       try {
         answer = await withinAssistantBudget(() => provider.converse(messages, siteChatToolSpecs, {
           system: SITE_CHAT_SYSTEM, timeoutMs, onUsage: tokens => { roundUsage = tokens; },
         }), remainingWork());
       } catch (error) {
+        captureRoundUsage();
         // A provider failure is a failed turn: free for the dealer, and the
         // shopper sees the plain could-not-answer line from the page script.
         if (remainingWork() > 0 && error instanceof ApiError) throw error;
         throw assistantFailure();
       }
-      if (answer === expired) throw assistantFailure();
-      roundUsage ??= provider.lastUsage;
-      if (roundUsage) {
-        for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const)
-          usage[key] += roundUsage[key];
-      }
+      if (answer === expired) { captureRoundUsage(); throw assistantFailure(); }
+      captureRoundUsage(roundUsage ?? provider.lastUsage);
       if (remainingWork() <= 0) throw assistantFailure();
       const calls = answer.content?.flatMap(block => block.toolUse ? [block.toolUse] : []) ?? [];
       if (!calls.length) {

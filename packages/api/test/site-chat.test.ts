@@ -332,3 +332,39 @@ test('site chat shrinks provider timeouts as the work deadline approaches and re
   assert.equal(rows.filter(row => row.actionClass === 'refund').length, 1);
   assert.equal(rows.reduce((total, row) => total + row.inputTokens, 0), 3);
 });
+
+test('#249: usage a round reports before it fails is still recorded, exactly once', async () => {
+  // Round 1 answers with a tool call and reports usage through onUsage.
+  // Round 2 reports its usage through onUsage and then throws — the real
+  // provider does this when it returns an empty message after a billed call.
+  // The failed turn stays free for the dealer, but the operator's usage
+  // ledger must carry both rounds, not just the first.
+  const round1 = {inputTokens: 10, outputTokens: 5, cacheReadTokens: 2, cacheWriteTokens: 1};
+  const round2 = {inputTokens: 20, outputTokens: 7, cacheReadTokens: 3, cacheWriteTokens: 4};
+  let calls = 0;
+  const provider: AssistantProvider = {
+    configured: true,
+    lastUsage: {...zeroUsage},
+    async converse(_messages, _tools, options) {
+      calls++;
+      if (calls === 1) {
+        options?.onUsage?.(round1);
+        return {role: 'assistant', content: [{toolUse: {toolUseId: 't1', name: 'search_inventory', input: {query: 'F-150'}}}]};
+      }
+      options?.onUsage?.(round2);
+      throw new Error('provider returned an empty message');
+    },
+  };
+  const {repositories, add, chat, enableChat, pool} = await setup(provider);
+  await add(); await enableChat();
+  const r = await chat({message: 'Is the F-150 available?'});
+  assert.equal(r.statusCode, 502, r.body);
+  assert.equal(calls, 2);
+  const result = await pool();
+  assert.equal(result.usedCredits, 0, 'a failed turn is free for the dealer');
+  const rows = await repositories.forTenant('A').assistantLedger(result.cycleStart);
+  const usageRows = rows.filter(row => row.action === 'provider-usage');
+  assert.equal(usageRows.length, 1);
+  for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const)
+    assert.equal(usageRows[0][key], round1[key] + round2[key], key);
+});
