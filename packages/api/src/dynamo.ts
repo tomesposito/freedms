@@ -798,6 +798,24 @@ export class DynamoRepositories implements RepositoryFactory {
         } while (cursor);
         return rows;
       },
+      reconCompletionRows: async (since: string) => {
+        const rows: Vehicle[] = [];
+        let cursor: Record<string, unknown> | undefined;
+        // Still reads every vehicle page; retain only completions in the
+        // window (any status, sold included) before fetching the next.
+        do {
+          const result = await this.client.send(new QueryCommand({TableName: this.table,
+            KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
+            ExpressionAttributeValues: {':pk': PK, ':prefix': 'VEHICLE#'}, ConsistentRead: true, ExclusiveStartKey: cursor}));
+          for (const item of result.Items ?? []) {
+            const row = item.data as Vehicle;
+            assertScope(tenantId, row);
+            if (row.readyAt && row.readyAt >= since) rows.push(row);
+          }
+          cursor = result.LastEvaluatedKey;
+        } while (cursor);
+        return rows;
+      },
       forecastRows: async window => {
         const selection = forecastSelection(window);
         // Page through tenant prefixes; discard excluded rows before fetching the next page.

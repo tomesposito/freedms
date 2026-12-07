@@ -101,6 +101,10 @@ export interface TenantRepository {
   serviceBoard(day: string): Promise<ServiceBoardRows>;
   accountingBalances(range: SalesReportRange): Promise<AccountBalance[]>;
   inventoryReportRows(): Promise<Vehicle[]>;
+  /** Vehicles of any status (sold included) whose readyAt is a date on or
+   * after `since` — the recon board's completion sample (#248). Bounded the
+   * same way as inventoryReportRows: only matching rows are retained. */
+  reconCompletionRows(since: string): Promise<Vehicle[]>;
   forecastRows(window: ForecastWindow): Promise<ForecastRows>;
   salesReportRows(range: SalesReportRange): Promise<SalesReportRows>;
   commandSearch(search: string): Promise<CommandSearchRows>;

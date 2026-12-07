@@ -62,7 +62,12 @@ export async function reconBoard(repo: TenantRepository, now: Date): Promise<Rec
   const load = (async () => {
     // Owner names are decoration: a failed user read degrades them to
     // null instead of rejecting every section with the board.
-    const [vehicles, users] = await Promise.all([repo.inventoryReportRows(), repo.users().catch(() => [])]);
+    // The queue reads active inventory (unsold). The completion sample
+    // reads reconCompletionRows instead (#248): inventoryReportRows drops
+    // sold cars, so a finished car used to vanish from the count and the
+    // median the moment it sold, though no recon completion had changed.
+    const windowStart = new Date(Date.parse(today) - 90 * day).toISOString().slice(0, 10);
+    const [vehicles, completions, users] = await Promise.all([repo.inventoryReportRows(), repo.reconCompletionRows(windowStart), repo.users().catch(() => [])]);
     const names = new Map(users.map(user => [user.id, user.name]));
     const cars: ReconBoardCar[] = [];
     for (const vehicle of vehicles) {
@@ -73,7 +78,9 @@ export async function reconBoard(repo: TenantRepository, now: Date): Promise<Rec
     // dealer's available call) and in the tiles' car count. The median
     // sample is cars that reached ready in the trailing 90 days, with
     // sane dates only (start on or before ready, ready not in the future).
-    const finished = vehicles.filter(v => v.reconStartedAt && v.readyAt &&
+    // Its clock is reconStartedAt -> readyAt; Lot Analytics' days-to-ready
+    // tile uses dateStocked -> readyAt over sold cars, a different start.
+    const finished = completions.filter(v => v.reconStartedAt && v.readyAt &&
       Date.parse(v.reconStartedAt) <= Date.parse(v.readyAt) && Date.parse(v.readyAt) <= Date.parse(today) &&
       daysBetween(v.readyAt, today) <= 90);
     return {vehicles, cars, finished};

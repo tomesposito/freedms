@@ -337,6 +337,14 @@ export class MemoryRepositories implements RepositoryFactory {
         }
         return structuredClone(rows);
       },
+      reconCompletionRows: async (since: string) => {
+        const rows: Vehicle[] = [];
+        for (const row of s.vehicles.values()) {
+          assertScope(tenantId, row);
+          if (row.readyAt && row.readyAt >= since) rows.push(row);
+        }
+        return structuredClone(rows);
+      },
       forecastRows: async window => {
         const key = JSON.stringify([s.forecastEpoch, window.from, window.to]);
         const cached = s.forecastCache.get(key);

@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { OutboxEvent, ReconBoard, ReconStep, Vehicle } from '@freedms/shared';
+import { DynamoDBDocumentClient, QueryCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoRepositories } from '../src/dynamo.js';
 import { MemoryRepositories } from '../src/memory.js';
 import { createHandler, type ApiRequest } from '../src/handler.js';
 import { LocalTokens } from '../src/auth.js';
@@ -141,6 +143,76 @@ test('median tile is thin below five finished cars and names the count', async (
   assert.equal(data.tiles.value.medianDaysToReady, null);
   assert.equal(data.tiles.value.finishedInWindow, 1);
   assert.equal(data.tiles.value.carsInRecon, 1);
+});
+
+test('sold cars stay in the completion count and median, and never join the queue (#248)', async () => {
+  const {board, seed} = await setup();
+  // Five finished cars, durations 4, 6, 8, 10, 12 — three of them sold.
+  // Before #248 the three sold cars dropped out of the sample the moment
+  // they sold, leaving 2 finished cars and no median at all.
+  const finished: [string, Vehicle['status'], string, string][] = [
+    ['6001', 'sold', '2026-11-01', '2026-11-05'], ['6002', 'sold', '2026-11-02', '2026-11-08'],
+    ['6003', 'sold', '2026-11-03', '2026-11-11'], ['6004', 'available', '2026-11-04', '2026-11-14'],
+    ['6005', 'available', '2026-11-05', '2026-11-17']];
+  for (const [stockNumber, status, started, ready] of finished)
+    await seed(vehicle({stockNumber, status, dateStocked: started, reconStartedAt: started, readyAt: ready,
+      reconSteps: pipeline({Inspection: {state: 'done', startedAt: started, completedAt: ready}})}));
+  // A sold car that finished before the 90-day window stays out.
+  await seed(vehicle({stockNumber: '6006', status: 'sold', dateStocked: '2026-08-01', reconStartedAt: '2026-08-01', readyAt: '2026-08-11',
+    reconSteps: pipeline({Inspection: {state: 'done', startedAt: '2026-08-01', completedAt: '2026-08-11'}})}));
+  // A sold car with a ready date but no recon start is not a recon completion.
+  await seed(vehicle({stockNumber: '6007', status: 'sold', dateStocked: '2026-11-01', reconStartedAt: undefined, readyAt: '2026-11-10', reconSteps: undefined}));
+  await seed(vehicle({stockNumber: '6008', dateStocked: '2026-11-29', reconStartedAt: '2026-11-29', reconSteps: pipeline({})}));
+  const data = await board('A');
+  if (data.tiles.status !== 'fulfilled' || data.groups.status !== 'fulfilled' || data.ready.status !== 'fulfilled') assert.fail('section rejected');
+  assert.equal(data.tiles.value.finishedInWindow, 5);
+  assert.equal(data.tiles.value.medianDaysToReady, 8);
+  // The queue is unchanged: only the car still in recon is on the board,
+  // and no sold or long-finished car surfaces as a group or a proposal.
+  assert.equal(data.tiles.value.carsInRecon, 1);
+  assert.equal(data.groups.value.total, 1);
+  assert.deepEqual(data.groups.value.groups.map(g => g.cars.map(c => c.stockNumber)), [['6008']]);
+  assert.equal(data.ready.value.total, 0);
+});
+
+test('reconCompletionRows: memory and Dynamo agree, sold included, tenant-isolated, detached', async () => {
+  const since = '2026-09-02';
+  const rows: Vehicle[] = [
+    vehicle({stockNumber: '7001', status: 'sold', reconStartedAt: '2026-11-01', readyAt: '2026-11-05'}),
+    vehicle({stockNumber: '7002', status: 'available', reconStartedAt: '2026-11-02', readyAt: '2026-11-08'}),
+    vehicle({stockNumber: '7003', status: 'in recon', reconStartedAt: '2026-11-29', readyAt: null}),
+    vehicle({stockNumber: '7004', status: 'sold', reconStartedAt: '2026-08-01', readyAt: '2026-08-11'}),
+    vehicle({stockNumber: '7005', status: 'sold', reconStartedAt: '2026-09-01', readyAt: since}),
+  ];
+  const foreign = vehicle({tenantId: 'B', stockNumber: 'B-1', status: 'sold', reconStartedAt: '2026-11-01', readyAt: '2026-11-05'});
+  const memory = new MemoryRepositories();
+  for (const v of [...rows, foreign]) await memory.forTenant(v.tenantId).create(v, event(v));
+  let corrupt = false;
+  const client = {send: async (command: InstanceType<typeof QueryCommand>) => {
+    assert.equal(command.input.KeyConditionExpression, 'PK = :pk AND begins_with(SK, :prefix)');
+    assert.equal(command.input.ExpressionAttributeValues?.[':prefix'], 'VEHICLE#');
+    const pk = command.input.ExpressionAttributeValues?.[':pk'] as string;
+    const data = pk === 'TENANT#A' ? rows : pk === 'TENANT#B' ? [foreign] : [];
+    const offset = Number((command.input.ExclusiveStartKey as {offset?: number} | undefined)?.offset ?? 0);
+    // Two rows per page, fresh deserialized objects like the real client.
+    return {Items: structuredClone(data.slice(offset, offset + 2).map(data => ({data: corrupt ? {...data, tenantId: 'B'} : data}))),
+      ...(offset + 2 < data.length ? {LastEvaluatedKey: {PK: pk, offset: offset + 2}} : {})};
+  }} as unknown as DynamoDBDocumentClient;
+  const dynamo = new DynamoRepositories('table', client);
+  const expected = ['7001', '7002', '7005'];
+  for (const repo of [memory.forTenant('A'), dynamo.forTenant('A')]) {
+    assert.deepEqual((await repo.reconCompletionRows(since)).map(v => v.stockNumber).sort(), expected);
+    assert.deepEqual((await repo.reconCompletionRows('2026-11-06')).map(v => v.stockNumber), ['7002']);
+  }
+  for (const factory of [memory, dynamo]) {
+    assert.deepEqual((await factory.forTenant('B').reconCompletionRows(since)).map(v => v.stockNumber), ['B-1']);
+    assert.deepEqual(await factory.forTenant('empty').reconCompletionRows(since), []);
+  }
+  const detached = await memory.forTenant('A').reconCompletionRows(since);
+  detached[0].stockNumber = 'MUTATED';
+  assert.deepEqual((await memory.forTenant('A').reconCompletionRows(since)).map(v => v.stockNumber).sort(), expected);
+  corrupt = true;
+  await assert.rejects(dynamo.forTenant('A').reconCompletionRows(since), /scope/);
 });
 
 test('empty board: no cars in recon, every section settles empty', async () => {

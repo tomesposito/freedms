@@ -290,8 +290,8 @@ export async function assistantSkillsEndpoint(request: ApiRequest, principal: Pr
       const lines: string[] = [];
       if (tiles) {
         lines.push(`Cars in recon: ${tiles.carsInRecon}, ${money(tiles.costTiedUp)} of cost tied up in them.`);
-        lines.push(tiles.medianDaysToReady !== null ? `Median days to ready: ${tiles.medianDaysToReady} days (${tiles.finishedInWindow} finished in the last 90 days).` :
-          `Median days to ready needs 5 finished cars. ${tiles.finishedInWindow === 0 ? 'None have finished yet.' : `${tiles.finishedInWindow} ${tiles.finishedInWindow === 1 ? 'has' : 'have'} finished in the last 90 days.`}`);
+        lines.push(tiles.medianDaysToReady !== null ? `Median days to ready: ${tiles.medianDaysToReady} days (${tiles.finishedInWindow} finished in the last 90 days, counted from the day recon started).` :
+          `Median days to ready needs 5 finished cars, counted from the day recon started. ${tiles.finishedInWindow === 0 ? 'None have finished yet.' : `${tiles.finishedInWindow} ${tiles.finishedInWindow === 1 ? 'has' : 'have'} finished in the last 90 days.`}`);
         if (tiles.waitingLongest) lines.push(`Waiting longest: ${tiles.waitingLongest.vehicle} (stock ${tiles.waitingLongest.stockNumber}) — ${tiles.waitingLongest.daysInStep} days on ${tiles.waitingLongest.step}.`);
       }
       const stalled = loaded<{rows: ReconProposal[]; total: number}>(data.stalled);
