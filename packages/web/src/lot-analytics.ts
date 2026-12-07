@@ -142,7 +142,7 @@ const tiles: Tile[] = [
     label: 'Median days to ready', mode: 'standard', read: data => {
       const sales = value(data.sales);
       if (!sales) return;
-      if (sales.medianDaysToReady === null) return {amount: '—', basis: `Needs 5 sales with a ready date. You have ${sales.splitSales}.`};
+      if (sales.medianDaysToReady === null) return {amount: '—', basis: `Needs 5 sales with a ready date, counted stocked to ready. You have ${sales.splitSales}.`};
       return {amount: sales.medianDaysToReady + ' days', basis: `${sales.splitSales} sales with a ready date · stocked to ready · trailing 12 months; ${sales.unsplitSales} without one counted in days to sell only`};
     }
   },

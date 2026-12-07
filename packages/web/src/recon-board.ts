@@ -21,8 +21,8 @@ function tiles(data?: ReconBoard) {
   if (!data) return [card('Cars in recon', skeleton), card('Median days to ready', skeleton), card('Waiting longest', skeleton)].join('');
   if (!t) return [card('Cars in recon', retry), card('Median days to ready', retry), card('Waiting longest', retry)].join('');
   const median = t.medianDaysToReady !== null
-    ? `<strong>${t.medianDaysToReady} days</strong><small>${t.finishedInWindow} cars finished in the last 90 days · counted from the day recon started</small>`
-    : `<strong>—</strong><small>Median days to ready needs ${reconMedianMinCars} finished cars, counted from the day recon started. ${t.finishedInWindow === 0 ? 'None have finished yet.' : `${t.finishedInWindow} ${t.finishedInWindow === 1 ? 'has' : 'have'} finished in the last 90 days.`}</small>`;
+    ? `<strong>${t.medianDaysToReady} days</strong><small>${t.finishedInWindow} cars finished in the last 90 days · recon start to ready</small>`
+    : `<strong>—</strong><small>Median days to ready needs ${reconMedianMinCars} finished cars (recon start to ready). ${t.finishedInWindow === 0 ? 'None have finished yet.' : `${t.finishedInWindow} ${t.finishedInWindow === 1 ? 'has' : 'have'} finished in the last 90 days.`}</small>`;
   const waiting = t.waitingLongest
     ? `<strong>Stock ${e(t.waitingLongest.stockNumber)}</strong><small>${t.waitingLongest.daysInStep} days on ${e(t.waitingLongest.step)} — ${e(t.waitingLongest.vehicle)}</small>`
     : '<strong>—</strong><small>No car is waiting on a step.</small>';

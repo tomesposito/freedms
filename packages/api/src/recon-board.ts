@@ -59,34 +59,37 @@ export function currentStepOf(v: Vehicle, today: string): {car: Omit<ReconBoardC
 
 export async function reconBoard(repo: TenantRepository, now: Date): Promise<ReconBoard> {
   const today = now.toISOString().slice(0, 10);
+  // The queue reads active inventory (unsold). The completion sample
+  // reads reconCompletionRows instead (#248): inventoryReportRows drops
+  // sold cars, so a finished car used to vanish from the count and the
+  // median the moment it sold, though no recon completion had changed.
+  // The two loads stay separate so a failed completions read rejects
+  // only the tiles section, never the queue sections below.
+  const windowStart = new Date(Date.parse(today) - 90 * day).toISOString().slice(0, 10);
   const load = (async () => {
     // Owner names are decoration: a failed user read degrades them to
     // null instead of rejecting every section with the board.
-    // The queue reads active inventory (unsold). The completion sample
-    // reads reconCompletionRows instead (#248): inventoryReportRows drops
-    // sold cars, so a finished car used to vanish from the count and the
-    // median the moment it sold, though no recon completion had changed.
-    const windowStart = new Date(Date.parse(today) - 90 * day).toISOString().slice(0, 10);
-    const [vehicles, completions, users] = await Promise.all([repo.inventoryReportRows(), repo.reconCompletionRows(windowStart), repo.users().catch(() => [])]);
+    const [vehicles, users] = await Promise.all([repo.inventoryReportRows(), repo.users().catch(() => [])]);
     const names = new Map(users.map(user => [user.id, user.name]));
     const cars: ReconBoardCar[] = [];
     for (const vehicle of vehicles) {
       const found = currentStepOf(vehicle, today);
       if (found) cars.push({...found.car, ownerName: found.car.ownerId ? names.get(found.car.ownerId) ?? null : null});
     }
-    // Finished cars still in recon count on the board (they wait on the
-    // dealer's available call) and in the tiles' car count. The median
-    // sample is cars that reached ready in the trailing 90 days, with
-    // sane dates only (start on or before ready, ready not in the future).
-    // Its clock is reconStartedAt -> readyAt; Lot Analytics' days-to-ready
-    // tile uses dateStocked -> readyAt over sold cars, a different start.
-    const finished = completions.filter(v => v.reconStartedAt && v.readyAt &&
-      Date.parse(v.reconStartedAt) <= Date.parse(v.readyAt) && Date.parse(v.readyAt) <= Date.parse(today) &&
-      daysBetween(v.readyAt, today) <= 90);
-    return {vehicles, cars, finished};
+    return {vehicles, cars};
   })();
+  // Finished cars still in recon count on the board (they wait on the
+  // dealer's available call) and in the tiles' car count. The median
+  // sample is cars that reached ready in the trailing 90 days, with
+  // sane dates only (start on or before ready, ready not in the future).
+  // Its clock is reconStartedAt -> readyAt; Lot Analytics' days-to-ready
+  // tile uses dateStocked -> readyAt over sold cars, a different start.
+  const finishedLoad = repo.reconCompletionRows(windowStart).then(completions =>
+    completions.filter(v => v.reconStartedAt && v.readyAt &&
+      Date.parse(v.reconStartedAt) <= Date.parse(v.readyAt) && Date.parse(v.readyAt) <= Date.parse(today) &&
+      daysBetween(v.readyAt, today) <= 90));
   const [tiles, groups, stalled, ready] = await Promise.all([
-    settle(load.then(({cars, finished}) => {
+    settle(Promise.all([load, finishedLoad]).then(([{cars}, finished]) => {
       const durations = finished.map(v => daysBetween(v.reconStartedAt!, v.readyAt!));
       const waiting = cars.filter(car => car.currentStep !== null)
         .sort((a, b) => b.daysInStep - a.daysInStep || b.daysSinceStocked - a.daysSinceStocked || a.stockNumber.localeCompare(b.stockNumber))[0];

@@ -175,6 +175,22 @@ test('sold cars stay in the completion count and median, and never join the queu
   assert.equal(data.ready.value.total, 0);
 });
 
+test('a failed completions read rejects only the tiles, not the queue sections', async () => {
+  const { reconBoard } = await import('../src/recon-board.js');
+  type Repo = import('../src/repository.js').TenantRepository;
+  const car = vehicle({stockNumber: '8001', dateStocked: '2026-11-29', reconStartedAt: '2026-11-29', reconSteps: pipeline({})});
+  const repo = {
+    inventoryReportRows: async () => [structuredClone(car)],
+    reconCompletionRows: async () => { throw new Error('private database detail'); },
+    users: async () => [],
+  } as unknown as Repo;
+  const data = await reconBoard(repo, now);
+  assert.equal(data.tiles.status, 'rejected');
+  if (data.groups.status !== 'fulfilled' || data.stalled.status !== 'fulfilled' || data.ready.status !== 'fulfilled') assert.fail('queue section rejected');
+  assert.equal(data.groups.value.total, 1);
+  assert.doesNotMatch(JSON.stringify(data), /private database/);
+});
+
 test('reconCompletionRows: memory and Dynamo agree, sold included, tenant-isolated, detached', async () => {
   const since = '2026-09-02';
   const rows: Vehicle[] = [
