@@ -325,10 +325,19 @@ export async function runSiteChat(args: {
     }
     throw assistantFailure();
   } finally {
-    // #249: the refund and the usage record run concurrently, each with the
-    // full remaining budget. Run in sequence, a slow refund could consume
-    // the settlement reserve and the turn's usage would never be recorded.
-    const settling: Promise<unknown>[] = [];
+    // #249 settlement order: the usage record runs first, capped at half
+    // the remaining budget when a refund is also owed, and the refund runs
+    // second with whatever is left. Sequential, never concurrent — both
+    // writes transact on the same billing-cycle item, and overlapping
+    // transactions can be cancelled in ways the ledger commit does not
+    // retry. But neither may starve the other either: an uncapped refund
+    // first could eat the whole settlement reserve and lose the turn's
+    // usage, and an uncapped usage record could delay the dealer's refund.
+    if (meter.recordUsage && Object.values(usage).some(tokens => tokens !== 0)) {
+      const refundOwed = !delivered && !!meter.releaseReservation;
+      const cap = refundOwed ? Math.ceil(totalRemaining() / 2) : totalRemaining();
+      try { await withinAssistantBudget(() => meter.recordUsage!(usage), cap); } catch { /* Telemetry never blocks a shopper answer. */ }
+    }
     if (!delivered && meter.releaseReservation) {
       // An in-flight debit can become durable after its work budget expires.
       // Queue the refund behind it and bound how long the response waits.
@@ -336,13 +345,9 @@ export async function runSiteChat(args: {
         try { await reservation; } catch { /* Check for a reservation even if admission failed. */ }
         await meter.releaseReservation!();
       };
-      settling.push(release().catch(() => {}));
+      const pending = release().catch(() => {});
+      await withinAssistantBudget(() => pending, totalRemaining());
     }
-    if (meter.recordUsage && Object.values(usage).some(tokens => tokens !== 0)) {
-      // Telemetry never blocks a shopper answer.
-      settling.push(Promise.resolve().then(() => meter.recordUsage!(usage)).catch(() => {}));
-    }
-    if (settling.length) await withinAssistantBudget(() => Promise.all(settling), totalRemaining());
     void meter.finish().catch(() => {});
   }
 }
