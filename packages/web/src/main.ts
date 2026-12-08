@@ -266,7 +266,13 @@ async function form(id: string | undefined, sequence: number): Promise<void> {
     photos.setBusy(true);
     try {
       const data: VehicleInput = {mileage: input('mileage').value === '' ? null : Number(input('mileage').value), stockNumber: input('stockNumber').value, vin: input('vin').value, year: Number(input('year').value), make: input('make').value, model: input('model').value, trim: input('trim').value,
-        status: input('status').value as VehicleInput['status'], dateStocked: input('dateStocked').value, listPrice: cents(input('listPrice').value), cost: cents(input('cost').value), location: input('location').value, notes: input('notes').value, listingDescription: input('listingDescription').value,
+        status: input('status').value as VehicleInput['status'], dateStocked: input('dateStocked').value, listPrice: cents(input('listPrice').value), cost: cents(input('cost').value), location: input('location').value, notes: input('notes').value,
+        // Send the listing description only when it changed (#266 review): the
+        // API preserves it when the field is omitted, and a textarea normalizes
+        // CRLF to LF, so resubmitting an untouched value would silently rewrite
+        // a description saved through the API with CRLF line endings. Clearing
+        // the box still sends '' and clears it deliberately.
+        ...(input('listingDescription').value !== (v?.listingDescription ?? '').replace(/\r\n/g, '\n') ? {listingDescription: input('listingDescription').value} : {}),
         reconCosts: [...formEl.querySelectorAll('.recon-row')].map(row => ({description: row.querySelector<HTMLInputElement>('[name=reconDescription]')!.value, amount: cents(row.querySelector<HTMLInputElement>('[name=reconAmount]')!.value), ...(row.querySelector<HTMLSelectElement>('[name=reconStep]')!.value ? {stepId: row.querySelector<HTMLSelectElement>('[name=reconStep]')!.value} : {})}))};
       const saved = await api<VehicleView>(v ? `/vehicles/${v.id}` : '/vehicles', v ? 'PUT' : 'POST', {...data, ...(v ? {version: v.version} : {photos: photos.urlsForCreate()})});
       draftSaved();

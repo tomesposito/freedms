@@ -62,8 +62,9 @@ test('vehicle detail and form expose the saved listing description (#266)', asyn
   assert.match(main, /<dt>Listing description<\/dt><dd class="notes">\$\{e\(v\.listingDescription\) \|\| 'No listing description saved\.'\}<\/dd>/);
   // Form: labeled textarea carrying the API's 5,000-character limit, prefilled from the vehicle.
   assert.match(main, /<label>Listing description<textarea name="listingDescription" rows="4" maxlength="5000">\$\{e\(v\?\.listingDescription \|\| ''\)\}<\/textarea><\/label>/);
-  // Submit: the field is always sent, so unrelated edits preserve it and clearing the box clears it.
-  assert.match(main, /listingDescription: input\('listingDescription'\)\.value/);
+  // Submit: the field is sent only when it changed, so unrelated edits omit it
+  // (the API then preserves the saved text byte-for-byte) and clearing sends ''.
+  assert.match(main, /input\('listingDescription'\)\.value !== \(v\?\.listingDescription \?\? ''\)\.replace\(\/\\r\\n\/g, '\\n'\) \? \{listingDescription: input\('listingDescription'\)\.value\} : \{\}/);
 });
 
 test('lead board wires paged envelopes, range controls and filter resets', async () => {
