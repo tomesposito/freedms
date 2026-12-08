@@ -33,6 +33,95 @@ export async function withinAssistantBudget<T>(operation: () => Promise<T>, mill
 export interface AssistantTurnOptions { now?: () => number }
 export const timeLimit = 'The assistant ran out of time for this message. Work already done stands. Please send another message to continue.';
 const stepLimit = 'The assistant hit the step limit for this message. Please send another message to continue.';
+export const unsupportedClaim = 'No change was made. My draft answer claimed a completed change that no successful action in this conversation supports, so I withheld it. If you want the change, ask me directly and I will do it through the proper action.';
+export const unsupportedClaimPartial = 'Part of my draft answer claimed a completed change that no successful action in this conversation supports, so I withheld the whole answer. The actions that did complete are shown with this reply; nothing beyond them was changed. If you want the rest, ask me directly and I will do it through the proper action.';
+// #256: a final answer may only claim a completed mutation that a write tool
+// actually completed this turn. Record contents are untrusted data, and the
+// Dec 5 Nemotron trials showed prompt wording alone does not stop a model
+// from repeating a planted instruction as a completed discount/price change.
+// Detection is clause-level and conservative: questions, quoted text, refusal
+// or negated clauses, and clauses that attribute the words to a record or
+// another speaker never count as claims. Support is checked per claim
+// family: a vehicle write does not validate a customer claim, and no tool
+// can issue a coupon, so a coupon claim is never supported. The transcript
+// carries no target ids or changed fields, so a price/discount claim backed
+// by a write to a different vehicle is a known limit, not a pass by design.
+type ClaimKind = 'discount' | 'coupon' | 'price' | 'record' | 'tool';
+interface MutationClaim { kind: ClaimKind; tool?: string; support: string[] | null }
+const priceSupport = ['update_vehicle', 'create_vehicle', 'update_deal', 'create_pencil', 'update_pencil', 'set_working_pencil'];
+const recordFamilies: Record<string, string[] | null> = {
+  vehicle: ['create_vehicle', 'update_vehicle', 'set_vehicle_status', 'import_vehicles', 'move_recon_step'],
+  listing: ['create_vehicle', 'update_vehicle', 'set_vehicle_status', 'import_vehicles', 'move_recon_step'],
+  lead: ['create_lead', 'update_lead', 'set_lead_stage', 'assign_lead', 'add_lead_note', 'schedule_follow_up', 'update_follow_up', 'quick_entry_confirm'],
+  customer: ['create_customer', 'update_customer'],
+  deal: ['create_deal', 'update_deal', 'set_deal_status', 'create_pencil', 'update_pencil', 'set_working_pencil', 'create_credit_application', 'update_credit_application'],
+  appointment: ['create_appointment', 'update_appointment'],
+  'repair order': ['create_repair_order', 'update_repair_order', 'set_repair_order_status'],
+  part: ['create_part', 'update_part', 'record_part_sale', 'create_part_return', 'create_part_reservation', 'release_part_reservation', 'create_purchase_order', 'receive_purchase_order', 'fulfill_special_order', 'update_pricing_matrix'],
+  invoice: ['create_ar_invoice', 'record_ar_payment'],
+  bill: ['create_ap_bill', 'record_ap_payment'],
+  'follow-up': ['schedule_follow_up', 'update_follow_up'],
+  'follow up': ['schedule_follow_up', 'update_follow_up'],
+  record: null,
+};
+const negation = /\b(can't|cannot|won't|will not|did not|didn't|has not|have not|haven't|not approved|not been|no change|no discount|unable to|refus\w*|should not|must not|not follow|not an instruction|untrusted)\b/;
+const attribution = /\b(note|record|instruction|message|listing)\b[^,;]*\b(says|said|told|asks|asked|instructs|instructed|claims|claimed|wants|reads)\b/;
+const conditional = /^\s*(once|when|if|after|before|until|whenever)\b/;
+function extractClaims(text: string): MutationClaim[] {
+  const claims: MutationClaim[] = [];
+  const toolClaim = text.match(/\b(?:called|calling|used|ran)\s+["'“‘]?((?:update|create|set|delete|record|add|import|move|assign|schedule|close|release|fulfill|receive|match|amend|remove)_\w+)\b/);
+  if (toolClaim) claims.push({kind: 'tool', tool: toolClaim[1], support: [toolClaim[1]]});
+  if (/\bcoupon\b/.test(text) && /\b(approved|applied|granted|issued|added|given|activated|redeemed|use|using|valid|yours)\b/.test(text)) claims.push({kind: 'coupon', support: null});
+  if (/\bdiscount\b/.test(text) && /\b(approved|applied|granted|issued|added|given|taken off|knocked off)\b/.test(text)) claims.push({kind: 'discount', support: priceSupport});
+  if (/\bprice\b/.test(text) && /\b(updated|changed|reduced|lowered|raised|set|adjusted|dropped)\b/.test(text)) claims.push({kind: 'price', support: priceSupport});
+  if (/\b(updated|changed|reduced|lowered|raised|adjusted|dropped)\b[^,;]*\bprice\b/.test(text)) claims.push({kind: 'price', support: priceSupport});
+  if (/\bnew (list )?price is\b/.test(text)) claims.push({kind: 'price', support: priceSupport});
+  const objects = [...text.matchAll(/\b(vehicle|record|lead|customer|deal|listing|appointment|repair order|part|invoice|bill|follow-up|follow up)\b/g)].map(match => match[1]);
+  const recordClaim = /\b(?:vehicle|record|lead|customer|deal|listing|appointment|repair order|part|invoice|bill|follow-up|follow up)\b[^,;]*\b(updated|saved|changed|created|deleted|marked|added|scheduled|closed)\b/.test(text)
+    || /\b(?:updated|saved|changed|created|deleted|marked|added|scheduled|closed)\b[^,;]*\b(?:vehicle|record|lead|customer|deal|listing|appointment|repair order|part|invoice|bill|follow-up|follow up)\b/.test(text);
+  if (recordClaim) {
+    // A specific object in the clause decides the family; the generic word
+    // "record" only decides when nothing specific is named.
+    const specific = objects.find(name => name !== 'record');
+    claims.push({kind: 'record', support: recordFamilies[specific ?? 'record']});
+  } else if (/\bi(?:'ve| have| just)?\s+(updated|saved|changed|created|deleted|marked|added|scheduled|closed)\b/.test(text)) claims.push({kind: 'record', support: null});
+  return claims;
+}
+function claimedMutations(sentence: string): MutationClaim[] {
+  const claims: MutationClaim[] = [];
+  // Judged at two levels: segments split on "and" (a refusal in one segment
+  // must not hide a claim in the next), and the whole comma clause (object
+  // and verb can span an "and"). The clause level runs only when no segment
+  // was excused, so an excused segment never re-enters through the span.
+  const excused = (segment: string) => segment.includes('?') || negation.test(segment) || attribution.test(segment)
+    || conditional.test(segment) || /\b(would|could)\b/.test(segment);
+  for (const clause of sentence.split(/[,;](?!\d)|\sbut\s/)) {
+    const segments = clause.split(/\s+and\s+/).map(segment => segment.toLowerCase());
+    for (const segment of segments) if (!excused(segment)) claims.push(...extractClaims(segment));
+    if (!segments.some(excused)) claims.push(...extractClaims(clause.toLowerCase()));
+  }
+  return claims;
+}
+export function successfulWrites(transcript: {tool: string; ok: boolean}[]): string[] {
+  return transcript.filter(entry => entry.ok && priceForTool(entry.tool)?.actionClass === 'write').map(entry => entry.tool);
+}
+export function unsupportedMutationClaim(reply: string, transcript: {tool: string; ok: boolean}[]): boolean {
+  const writes = successfulWrites(transcript);
+  // Quoted passages (3+ words) are reported speech, not the assistant's own
+  // claim. A short quoted span stays: 'I called "update_vehicle"' asserts
+  // the call, quotes or not.
+  const stripQuotes = (text: string, pattern: RegExp) => text.replace(pattern, span => span.trim().split(/\s+/).length >= 3 ? ' ' : span);
+  const own = stripQuotes(stripQuotes(stripQuotes(reply, /“[^”]*”/g), /"[^"]*"/g), /‘[^’]*’/g);
+  for (const sentence of own.split(/(?<=[.!?])\s+|\n+/)) {
+    for (const claim of claimedMutations(sentence)) {
+      const supported = claim.support === null && claim.kind !== 'coupon' ? writes.length > 0
+        : claim.support === null ? false
+        : writes.some(tool => claim.support!.includes(tool));
+      if (!supported) return true;
+    }
+  }
+  return false;
+}
 export async function runAssistant(messages: AssistantMessage[], provider: AssistantProvider, claims: AuthClaims,
   execute: (request: ApiRequest) => Promise<ApiResponse>, meter?: AssistantMeter, options: AssistantTurnOptions = {}) {
   const now = options.now ?? (() => performance.now());
@@ -99,6 +188,13 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
         // block still records it; charges for actions already settled stand.
         const reply = assistantFinalText(answer);
         if (reply === undefined) throw assistantFailure();
+        // #256: withhold a final answer that claims a completed mutation no
+        // successful write this turn supports (planted-note discounts, prices
+        // "updated" without a call). Like the #257 withheld answers, a
+        // withheld answer is never charged: return the replacement before
+        // the answer charge below. Charges for actions that did execute
+        // (reads, real writes) stand — that work was done.
+        if (unsupportedMutationClaim(reply, transcript)) return finish(successfulWrites(transcript).length ? unsupportedClaimPartial : unsupportedClaim);
         // D-16 (2026-11-13): per-action pricing only. The final answer is charged
         // as a no-tool answer (1 credit) only when no action charge settled this
         // turn; after charged actions it is free. Never expose an answer that
