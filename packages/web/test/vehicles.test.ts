@@ -55,6 +55,17 @@ test('fetchAllVehicles checks the next page when the last populated page is full
   assert.deepEqual(await fetchAllVehicles(api), rows); assert.equal(calls, 2);
 });
 
+test('vehicle detail and form expose the saved listing description (#266)', async () => {
+  const {readFileSync} = await import('node:fs');
+  const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
+  // Detail: rendered in the Vehicle details list, escaped through e(), with an empty-state fallback.
+  assert.match(main, /<dt>Listing description<\/dt><dd class="notes">\$\{e\(v\.listingDescription\) \|\| 'No listing description saved\.'\}<\/dd>/);
+  // Form: labeled textarea carrying the API's 5,000-character limit, prefilled from the vehicle.
+  assert.match(main, /<label>Listing description<textarea name="listingDescription" rows="4" maxlength="5000">\$\{e\(v\?\.listingDescription \|\| ''\)\}<\/textarea><\/label>/);
+  // Submit: the field is always sent, so unrelated edits preserve it and clearing the box clears it.
+  assert.match(main, /listingDescription: input\('listingDescription'\)\.value/);
+});
+
 test('lead board wires paged envelopes, range controls and filter resets', async () => {
   const {readFileSync} = await import('node:fs');
   const source = readFileSync(new URL('../src/crm.ts', import.meta.url), 'utf8');

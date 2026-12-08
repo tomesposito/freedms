@@ -38,6 +38,20 @@ async function setup(role: 'admin' | 'staff' = 'admin', active = true) {
   };
   return {repositories, handler, call, claims, decodeCalls: () => decodeCalls};
 }
+test('listing description persists, survives edits that omit it, and clears on an explicit empty value (#266)', async () => {
+  const {call} = await setup();
+  const created = await call('A', 'POST', '/vehicles', {...input, listingDescription: 'Clean one-owner, fresh tires.'});
+  assert.equal(created.status, 201); assert.equal(created.data.listingDescription, 'Clean one-owner, fresh tires.');
+  const v = created.data as VehicleView;
+  const omitted = await call('A', 'PUT', `/vehicles/${v.id}`, {...input, notes: 'Unrelated edit', version: 1});
+  assert.equal(omitted.status, 200); assert.equal(omitted.data.listingDescription, 'Clean one-owner, fresh tires.');
+  const replaced = await call('A', 'PUT', `/vehicles/${v.id}`, {...input, listingDescription: 'New copy.', version: 2});
+  assert.equal(replaced.status, 200); assert.equal(replaced.data.listingDescription, 'New copy.');
+  const cleared = await call('A', 'PUT', `/vehicles/${v.id}`, {...input, listingDescription: '', version: 3});
+  assert.equal(cleared.status, 200); assert.equal(cleared.data.listingDescription, '');
+  assert.equal((await call('A', 'GET', `/vehicles/${v.id}`)).data.listingDescription, '');
+  assert.equal((await call('A', 'POST', '/vehicles', {...input, stockNumber: 'too-long', listingDescription: 'x'.repeat(5001)})).status, 400);
+});
 test('inventory begins empty, full CRUD computes aging and recon and writes attributable events', async () => {
   const {call, repositories} = await setup();
   assert.deepEqual((await call('A')).data, []);
