@@ -50,6 +50,27 @@ export class MemoryRepositories implements RepositoryFactory {
     const matches = [...this.states].filter(([, state]) => state.memberships.has(subject));
     return matches.length === 1 ? matches[0][0] : undefined;
   }
+  async tenantForSlug(slug: string) {
+    const wanted = slug.toLowerCase();
+    // Current claims outrank aliases: an expired alias must not shadow the
+    // tenant who claimed the name after it was released (D-S3). Among
+    // aliases for the same name, the newest expiry wins — a later rename
+    // is the live alias, an earlier one is the released name it replaced.
+    // No clock is consulted here; the caller judges liveness against its
+    // own request time.
+    for (const [tenantId, state] of this.states) {
+      const settings = state.crm.get('website-settings#website') as import('@freedms/shared').WebsiteSettings | undefined;
+      if (settings?.slug === wanted) return {tenantId, currentSlug: wanted, alias: false};
+    }
+    let best: {tenantId: string; currentSlug: string | null; alias: true; expiresAt: string} | undefined;
+    for (const [tenantId, state] of this.states) {
+      const settings = state.crm.get('website-settings#website') as import('@freedms/shared').WebsiteSettings | undefined;
+      if (!settings?.previousSlugExpiresAt || settings.previousSlug !== wanted) continue;
+      if (!best || settings.previousSlugExpiresAt > best.expiresAt)
+        best = {tenantId, currentSlug: settings.slug ?? null, alias: true, expiresAt: settings.previousSlugExpiresAt};
+    }
+    return best;
+  }
   forTenant(tenantId: string): TenantRepository {
     requireId(tenantId);
     let state = this.states.get(tenantId);
@@ -401,6 +422,20 @@ export class MemoryRepositories implements RepositoryFactory {
       crmList: async kind => structuredClone([...(s.crmByKind.get(kind)?.values() ?? [])]) as never,
       crmGet: async (kind, id) => structuredClone(s.crm.get(`${kind}#${requireId(id)}`)) as never,
       crmWrite: async (writes, vehicles = []) => {
+        // #267: a claimed slug is globally unique — the same check the
+        // Dynamo SLUG# pointer's conditional write enforces. A live alias
+        // (previous slug inside its 90 days) blocks a claim the same way.
+        for (const {record} of writes) {
+          if (record.kind !== 'website-settings' || !record.slug) continue;
+          for (const [otherId, other] of this.states) {
+            if (otherId === tenantId) continue;
+            const theirs = other.crm.get('website-settings#website') as import('@freedms/shared').WebsiteSettings | undefined;
+            if (!theirs) continue;
+            if (theirs.slug === record.slug ||
+              (theirs.previousSlug === record.slug && theirs.previousSlugExpiresAt && theirs.previousSlugExpiresAt > record.updatedAt))
+              throw new ApiError(409, 'CONFLICT', 'That site name is taken. Pick another.');
+          }
+        }
         assertVehicleWrites(tenantId, vehicles, writes);
         for (const {record, expectedVersion, event} of vehicles) {
           requireId(record.id); check(event);

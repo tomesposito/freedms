@@ -9,29 +9,67 @@ import type { RepositoryFactory, TenantRepository } from './repository.js';
 import { invalid, onlyKeys, text } from './validation.js';
 import { siteCss } from './dealer-site.css.js';
 import { siteChatHtml, siteChatLead, siteChatMeterFor, siteChatTurn, type SiteChatDeps } from './site-chat.js';
+import { ALIAS_TTL_MS, aliasLive, slugProblem, suggestSlug } from './site-slug.js';
 
 export const websiteFields = ['storeName', 'logoUrl', 'phone', 'address', 'hours', 'about', 'primaryColor', 'storePhotoUrl'] as const;
 export function websiteDefaults(tenant: Tenant) {
   return {storeName: tenant.name, logoUrl: '', phone: tenant.phone ?? '', address: tenant.address ?? '', hours: '', about: '', primaryColor: '#ff6a00', storePhotoUrl: '', chatEnabled: false};
 }
 function safeUrl(value: string): string { return /^https?:\/\//i.test(value) ? value : ''; }
-export async function websiteSettings(request: ApiRequest, principal: Principal, repo: TenantRepository, now: Date): Promise<ApiResponse> {
+export async function websiteSettings(request: ApiRequest, principal: Principal, repo: TenantRepository, now: Date, repositories?: RepositoryFactory): Promise<ApiResponse> {
   if (principal.role !== 'admin') throw new ApiError(403, 'FORBIDDEN', 'Only administrators can manage the website.');
   onlyKeys(request.query ?? {}, []);
   const tenant = await repo.tenant(); if (!tenant) throw missing();
   const old = await repo.crmGet('website-settings', 'website');
   const defaults = websiteDefaults(tenant);
-  if (request.method.toUpperCase() === 'GET') return response(200, {data: {...defaults, ...old, version: old?.version ?? 0, siteUrl: `/public/${principal.tenantId}/site/`}});
+  if (request.method.toUpperCase() === 'GET') return response(200, {data: {...defaults, ...old, slug: old?.slug ?? '', suggestedSlug: suggestSlug(old?.storeName || tenant.name), version: old?.version ?? 0, siteUrl: `/public/${old?.slug ?? principal.tenantId}/site/`}});
   if (request.method.toUpperCase() !== 'PUT') throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
-  const b = parseBody(request.body); onlyKeys(b, [...websiteFields, 'chatEnabled', 'version']);
+  const b = parseBody(request.body); onlyKeys(b, [...websiteFields, 'chatEnabled', 'version', 'slug', 'suggestedSlug', 'siteUrl']);
+  // suggestedSlug and siteUrl are GET-only derived fields; a client that
+  // round-trips the GET body back into the PUT is tolerated, and both are
+  // ignored here — the slug claim comes only from the slug field itself.
   if (!Number.isSafeInteger(b.version) || b.version !== (old?.version ?? 0)) throw new ApiError(409, 'CONFLICT', 'Settings changed. Reload and try again.');
   if (b.chatEnabled !== undefined && typeof b.chatEnabled !== 'boolean') throw invalid('chatEnabled must be true or false.');
   const values = Object.fromEntries(websiteFields.map(key => [key, text(b[key], key, key === 'about' ? 2000 : key.endsWith('Url') ? 2000 : 500, key !== 'primaryColor')])) as Omit<ReturnType<typeof websiteDefaults>, 'chatEnabled'>;
   for (const key of ['logoUrl', 'storePhotoUrl'] as const) if (values[key] && !safeUrl(values[key])) throw invalid('Images must use HTTP(S) URLs.');
   if (!/^#[0-9a-f]{6}$/i.test(values.primaryColor)) throw invalid('Primary color must be a six-digit hex color.');
+  // #267 slug claim/change (D-S2/D-S3): an empty field never claims or
+  // clears a name; a changed name is validated, checked against the live
+  // pointer, and the old name becomes the single 90-day alias.
+  let slug = old?.slug ?? null, previousSlug = old?.previousSlug ?? null, previousSlugExpiresAt = old?.previousSlugExpiresAt ?? null;
+  if (b.slug !== undefined) {
+    if (typeof b.slug !== 'string') throw invalid('Site name must be text.');
+    const wanted = b.slug.trim().toLowerCase();
+    if (wanted && wanted !== slug) {
+      const problem = slugProblem(wanted); if (problem) throw invalid(problem);
+      if (repositories?.tenantForSlug) {
+        const taken = await repositories.tenantForSlug(wanted);
+        if (taken && taken.tenantId !== principal.tenantId && aliasLive(taken, now))
+          throw new ApiError(409, 'CONFLICT', 'That site name is taken. Pick another.');
+      }
+      // A name that IS another tenant's id can never be a slug: public
+      // routing gives the existing tenant id precedence, so the claim
+      // would point shoppers at that other store.
+      if (repositories && wanted !== principal.tenantId && await repositories.forTenant(wanted).tenant())
+        throw new ApiError(409, 'CONFLICT', 'That site name is taken. Pick another.');
+      previousSlug = slug; previousSlugExpiresAt = slug ? new Date(now.getTime() + ALIAS_TTL_MS).toISOString() : null;
+      slug = wanted;
+    }
+  }
   const date = now.toISOString();
-  const record: WebsiteSettings = {...values, chatEnabled: b.chatEnabled ?? old?.chatEnabled ?? false, id: 'website', tenantId: principal.tenantId, kind: 'website-settings', version: (old?.version ?? 0) + 1, createdAt: old?.createdAt ?? date, updatedAt: date};
-  await repo.crmWrite([{record, expectedVersion: old?.version ?? 0, event: {id: randomUUID(), tenantId: principal.tenantId, actorId: principal.userId, aggregateId: record.id, aggregateVersion: record.version, type: old ? 'website-settings.updated' : 'website-settings.created', occurredAt: date, deliveryStatus: 'pending'}}]);
+  const record: WebsiteSettings = {...values, chatEnabled: b.chatEnabled ?? old?.chatEnabled ?? false, slug, previousSlug, previousSlugExpiresAt, id: 'website', tenantId: principal.tenantId, kind: 'website-settings', version: (old?.version ?? 0) + 1, createdAt: old?.createdAt ?? date, updatedAt: date};
+  try {
+    await repo.crmWrite([{record, expectedVersion: old?.version ?? 0, event: {id: randomUUID(), tenantId: principal.tenantId, actorId: principal.userId, aggregateId: record.id, aggregateVersion: record.version, type: old ? 'website-settings.updated' : 'website-settings.created', occurredAt: date, deliveryStatus: 'pending'}}]);
+  } catch (error) {
+    // A claim that loses the pointer race at write time (both dealers
+    // passed the check above) is still a name-taken 409, not a generic
+    // version conflict — verify ownership before relabeling it.
+    if (slug && slug !== (old?.slug ?? null) && error instanceof ApiError && error.status === 409 && repositories?.tenantForSlug) {
+      const winner = await repositories.tenantForSlug(slug);
+      if (winner && winner.tenantId !== principal.tenantId) throw new ApiError(409, 'CONFLICT', 'That site name is taken. Pick another.');
+    }
+    throw error;
+  }
   return response(200, {data: record});
 }
 const title = (v: Vehicle) => [v.year, v.make, v.model, v.trim].filter(Boolean).join(' ');
@@ -53,8 +91,36 @@ export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps,
   return async (request: ApiRequest, repositories: RepositoryFactory, now: Date): Promise<ApiResponse> => {
     const match = /^\/public\/([\w-]{1,128})\/site(?:\/(inventory|about|contact|chat|chat\/lead|vehicles\/([\w-]{1,128})))?\/?$/.exec(request.path);
     if (!match) throw missing();
-    const [, tenantId, page = 'home', vehicleId] = match;
-    const repo = repositories.forTenant(tenantId), tenant = await repo.tenant(); if (!tenant) throw missing();
+    const [, segment, page = 'home', vehicleId] = match;
+    // #267 resolution: an existing tenant id proceeds exactly as before
+    // (D-S4 permanent alias); otherwise the segment is a slug. A live
+    // alias 301-redirects GETs to the current slug; POSTs resolve and
+    // serve under the owning tenant so a printed form never loses a lead.
+    let tenantId = segment, publicName = segment;
+    let repo = repositories.forTenant(segment), tenant = await repo.tenant();
+    if (!tenant) {
+      const resolution = repositories.tenantForSlug ? await repositories.tenantForSlug(segment.toLowerCase()) : undefined;
+      if (!resolution || !aliasLive(resolution, now)) throw missing();
+      if (resolution.alias) {
+        if (!resolution.currentSlug) throw missing();
+        // Redirect only GET page/document requests, with the query string
+        // intact; POSTs and the POST-only chat endpoints resolve and
+        // serve (or 405) under the owning tenant instead.
+        if (request.method.toUpperCase() === 'GET' && page !== 'chat' && page !== 'chat/lead') {
+          const qs = new URLSearchParams(Object.entries(request.query ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined)).toString();
+          const redirect = response(301, null);
+          redirect.headers['location'] = `/public/${resolution.currentSlug}` + request.path.slice(`/public/${segment}`.length) + (qs ? `?${qs}` : '');
+          redirect.body = '';
+          return redirect;
+        }
+        publicName = resolution.currentSlug;
+      } else publicName = segment.toLowerCase();
+      tenantId = resolution.tenantId;
+      repo = repositories.forTenant(tenantId); tenant = await repo.tenant(); if (!tenant) throw missing();
+    }
+    // The binding this request commits under rides back on the response
+    // (see the returns below) — the handler's webhook dispatch uses
+    // exactly this tenant, never a second lookup of the path segment.
     const method = request.method.toUpperCase(), isChat = page === 'chat' || page === 'chat/lead';
     const canSubmit = page === 'contact' || !!vehicleId || isChat;
     if (isChat ? method !== 'POST' : method !== 'GET' && !(method === 'POST' && canSubmit)) throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
@@ -81,12 +147,17 @@ export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps,
     const s = {...websiteDefaults(tenant), ...settings};
     // An empty identity override falls back to the tenant's identity.
     s.storeName ||= tenant.name; s.phone ||= tenant.phone ?? ''; s.address ||= tenant.address ?? '';
+    // D-S4: once a slug exists, shopper-facing links present it — even on
+    // a page the shopper reached through the permanent UUID alias.
+    if (s.slug) publicName = s.slug;
     if (isChat) {
       // #207: when the toggle is off or no assistant provider is configured,
       // the chat endpoints do not exist — the same 404 as any unknown page.
       if (!s.chatEnabled || !chatDeps?.provider.configured) throw missing();
       const info = {storeName: s.storeName, phone: s.phone, address: s.address, hours: s.hours, about: s.about};
-      return page === 'chat' ? siteChatTurn(repo, tenantId, info, photoBase, chatDeps, request, now) : siteChatLead(repo, tenantId, s.storeName, request.body, now);
+      const chatResult = page === 'chat' ? await siteChatTurn(repo, tenantId, info, photoBase, chatDeps, request, now) : await siteChatLead(repo, tenantId, s.storeName, request.body, now);
+      chatResult.resolvedTenantId = tenantId;
+      return chatResult;
     }
     // #170: never enumerate inventory for a page that does not render it.
     // Vehicle pages resolve their one vehicle with a point read; the home
@@ -101,7 +172,7 @@ export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps,
     let all: Vehicle[] | undefined;
     const loadAvailable = async () => all ??= publiclyVisibleVehicles(await repo.list({status: 'available'}))
       .sort((a, b) => a.stockNumber.localeCompare(b.stockNumber) || a.id.localeCompare(b.id));
-    const base = `/public/${tenantId}/site`, action = vehicle ? `${base}/vehicles/${vehicle.id}` : `${base}/contact`;
+    const base = `/public/${publicName}/site`, action = vehicle ? `${base}/vehicles/${vehicle.id}` : `${base}/contact`;
     let success = false, error = '', status = 200; let values: Record<string, string> = {};
     if (method === 'POST') {
       try {
@@ -166,12 +237,16 @@ export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps,
     // exactly as before — no trace of the feature.
     let chat = '';
     if (s.chatEnabled && chatDeps?.provider.configured && await siteChatMeterFor(repo, now, chatDeps, tenantId)) {
-      chat = siteChatHtml({tenantId, storeName: s.storeName, vehicle, primary: s.primaryColor});
+      chat = siteChatHtml({tenantId, publicName, storeName: s.storeName, vehicle, primary: s.primaryColor});
     }
     const schema = buildPublicInventory(s.storeName, schemaVehicles, photoBase);
     const result = response(status, null); result.headers['content-type'] = 'text/html; charset=utf-8';
     result.headers['content-security-policy'] = `default-src 'none'; img-src https: http:; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'${chat ? "; script-src 'unsafe-inline'; connect-src 'self'" : ''}`;
-    result.body = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${e(pageTitle)}</title><link rel="alternate" type="text/plain" href="/public/${tenantId}/llms.txt" title="Agent index"><style>:root{--primary:${/^#[0-9a-f]{6}$/i.test(s.primaryColor) ? s.primaryColor : '#ff6a00'}}${siteCss}</style><script type="application/ld+json">${JSON.stringify(schema).replace(/</g, '\\u003c')}</script></head><body><header class="hd"><a class="logo" href="${base}/">${s.logoUrl ? `<img src="${e(safeUrl(s.logoUrl))}" alt="${e(s.storeName)}">` : e(s.storeName)}</a><nav aria-label="Site">${[['', 'Home'], ['inventory', 'Inventory'], ['about', 'About'], ['contact', 'Contact']].map(([path, label]) => `<a href="${base}/${path}"${page === (path || 'home') ? ' class="on" aria-current="page"' : ''}>${label}</a>`).join('')}</nav><a class="phone" href="tel:${e(s.phone.replace(/[^+\d]/g, ''))}">${e(s.phone)}</a></header><main>${content}</main><footer class="ft">${info}<div><b>Site</b><p>Inventory updates live from the store.</p><p>Powered by freeDMS. Free with the DMS.</p><a href="/public/${tenantId}/llms.txt">Agent index</a></div></footer>${chat}</body></html>`;
+    // #267: the canonical points at the slug form whenever a slug exists,
+    // whichever form the shopper arrived by (D-S4).
+    const canonical = s.slug ? `<link rel="canonical" href="/public/${s.slug}/site${page === 'home' ? '/' : `/${page}`}">` : '';
+    result.body = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${e(pageTitle)}</title>${canonical}<link rel="alternate" type="text/plain" href="/public/${tenantId}/llms.txt" title="Agent index"><style>:root{--primary:${/^#[0-9a-f]{6}$/i.test(s.primaryColor) ? s.primaryColor : '#ff6a00'}}${siteCss}</style><script type="application/ld+json">${JSON.stringify(schema).replace(/</g, '\\u003c')}</script></head><body><header class="hd"><a class="logo" href="${base}/">${s.logoUrl ? `<img src="${e(safeUrl(s.logoUrl))}" alt="${e(s.storeName)}">` : e(s.storeName)}</a><nav aria-label="Site">${[['', 'Home'], ['inventory', 'Inventory'], ['about', 'About'], ['contact', 'Contact']].map(([path, label]) => `<a href="${base}/${path}"${page === (path || 'home') ? ' class="on" aria-current="page"' : ''}>${label}</a>`).join('')}</nav><a class="phone" href="tel:${e(s.phone.replace(/[^+\d]/g, ''))}">${e(s.phone)}</a></header><main>${content}</main><footer class="ft">${info}<div><b>Site</b><p>Inventory updates live from the store.</p><p>Powered by freeDMS. Free with the DMS.</p><a href="/public/${tenantId}/llms.txt">Agent index</a></div></footer>${chat}</body></html>`;
+    result.resolvedTenantId = tenantId;
     return result;
   };
 }

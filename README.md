@@ -63,6 +63,15 @@ Deals → Workspace settings → Website; sites are free with the DMS.
 ![Demo Motors public home](docs/screenshots/dealer-site-home.png)
 ![Demo Motors public inventory](docs/screenshots/dealer-site-inventory.png)
 
+The dealer picks a readable name for the site address in Website
+settings — `app.freedms.co/public/demo-motors/site/` instead of the raw
+tenant UUID. The field arrives pre-filled with a suggestion from the
+store name; nothing is claimed until he saves. One name per store, and
+changing it keeps the old name redirecting to the new one for 90 days.
+The UUID address keeps working either way.
+
+![Website settings with the site-address field](docs/screenshots/website-settings.png)
+
 The site also carries an optional sales chat (Website settings, off by
 default): shoppers ask about live inventory and can request a callback
 without leaving the page. Answers come only from the public listings and

@@ -133,6 +133,8 @@ export interface RepositoryFactory {
   ideasQueue?(): Promise<Idea[]>;
   assistantWaitlistQueue?(): Promise<AssistantWaitlistEntry[]>;
   tenantForSubject?(subject: string): Promise<string | undefined>;
+  /** #267: resolve a public site slug (or its live alias) to its tenant. */
+  tenantForSlug?(slug: string): Promise<import('./site-slug.js').SlugResolution | undefined>;
   forTenant(tenantId: string): TenantRepository;
 }
 export function matches(vehicle: Vehicle, query: VehicleQuery): boolean {

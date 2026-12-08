@@ -55,7 +55,7 @@ import { OPERATOR_TENANT_ID, type RepositoryFactory, type TenantRepository } fro
 import type { VinDecoder } from './vin.js';
 import { pageNumber, invalid, object, onlyKeys, text, vehicleInput, version, view, vin } from './validation.js';
 export interface ApiRequest { contentType?: string; cookie?: string; stripeSignature?: string; origin?: string; sourceIp?: string; authorization?: string; agent?: boolean; method: string; path: string; query?: Record<string, string | undefined>; body?: string; claims?: AuthClaims; intakeToken?: string; acceptEncoding?: string }
-export interface ApiResponse { cookies?: string[]; statusCode: number; headers: Record<string, string>; body: string; isBase64Encoded?: boolean }
+export interface ApiResponse { cookies?: string[]; statusCode: number; headers: Record<string, string>; body: string; isBase64Encoded?: boolean; /** Internal only, never serialized: the tenant a public site request bound to (#267 — the path segment may be a slug). */ resolvedTenantId?: string }
 export function response(statusCode: number, body: unknown): ApiResponse {
   return {statusCode, headers: {'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff'}, body: JSON.stringify(body)};
 }
@@ -111,8 +111,14 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
       }
       if (/^\/public\/[^/]+\/site(?:\/|$)/.test(request.path)) {
         const result = await dealerSite(request, repositories, now());
-        if (request.method.toUpperCase() === 'POST' && result.statusCode === 200) {
-          try { await postCommit(repositories.forTenant(request.path.split('/')[2])); } catch { /* Keep committed lead successful. */ }
+        // #267 trap: dispatch for the tenant the site handler actually
+        // bound (reported on the response), never the raw path segment —
+        // a slug or alias segment is not a tenant id. The internal field
+        // is consumed here and stripped before the response leaves.
+        const resolvedTenantId = result.resolvedTenantId;
+        delete result.resolvedTenantId;
+        if (request.method.toUpperCase() === 'POST' && result.statusCode === 200 && resolvedTenantId) {
+          try { await postCommit(repositories.forTenant(resolvedTenantId)); } catch { /* Keep committed lead successful. */ }
         }
         return compressResponse(result, request.acceptEncoding);
       }
@@ -146,7 +152,7 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
 
       const photoRoute = /^\/vehicles\/([^/]+)\/photos$/.exec(path);
       const execute = async (): Promise<ApiResponse> => {
-        if (path === '/settings/website') return websiteSettings(request, principal, repo, now());
+        if (path === '/settings/website') return websiteSettings(request, principal, repo, now(), repositories);
         if (path === '/settings/website-copy' || path.startsWith('/settings/website-copy/')) {
           // Drafting spends on the provider: the hosted sandbox gate that
           // covers /assistant/ paths covers this spend too.

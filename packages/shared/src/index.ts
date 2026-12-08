@@ -116,7 +116,7 @@ export interface IntakeCredential extends CrmRecord { kind: 'intake'; hash: stri
 export * from './fi.js';
 import type { FiProduct } from './fi.js';
 export interface Invite extends CrmRecord { kind: 'invite'; name: string; email: string; role: Role; tokenHash: string; expiresAt: string; status: 'pending' | 'revoked' | 'accepted'; closedTokenHash?: string; acceptedAt?: string; acceptedUserId?: string; acceptedName?: string }
-export interface WebsiteSettings extends CrmRecord { kind: 'website-settings'; storeName: string; logoUrl: string; phone: string; address: string; hours: string; about: string; primaryColor: string; storePhotoUrl: string; chatEnabled: boolean }
+export interface WebsiteSettings extends CrmRecord { kind: 'website-settings'; storeName: string; logoUrl: string; phone: string; address: string; hours: string; about: string; primaryColor: string; storePhotoUrl: string; chatEnabled: boolean; slug?: string | null; previousSlug?: string | null; previousSlugExpiresAt?: string | null }
 /** Website copy layer (#239, design D-W1..D-W7): the closed fact set a
  * draft may claim, assembled on the server from store facts and live
  * inventory only — never vehicle notes, cost, deals, or customer data. */

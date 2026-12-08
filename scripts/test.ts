@@ -116,6 +116,7 @@ import '../packages/api/test/facebook-feed.test.js';
 import '../packages/api/test/destination-feeds.test.js';
 
 import '../packages/api/test/dealer-site.test.js';
+import '../packages/api/test/site-slug.test.js';
 import '../packages/api/test/site-copy.test.js';
 import '../packages/web/test/website.test.js';
 import '../packages/api/test/site-chat.test.js';

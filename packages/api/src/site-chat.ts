@@ -400,9 +400,10 @@ export async function siteChatTurn(repo: TenantRepository, tenantId: string, inf
 /** The chat widget, rendered only when the toggle is on and the chat is
  * actually available (configured provider + pool headroom). When it is off
  * or unavailable, nothing renders — the site reads exactly as before. */
-export function siteChatHtml(args: {tenantId: string; storeName: string; vehicle?: Vehicle; primary: string}): string {
+export function siteChatHtml(args: {tenantId: string; publicName?: string; storeName: string; vehicle?: Vehicle; primary: string}): string {
   const {tenantId, storeName, vehicle} = args;
-  const base = `/public/${tenantId}/site`;
+  // #267: the widget posts back to the address the shopper arrived on.
+  const base = `/public/${args.publicName ?? tenantId}/site`;
   const greeting = vehicle
     ? `Hi — ask me about this ${e(titleOf(vehicle))}, any other car on the lot, our hours, or how to find us.`
     : 'Hi — ask me about any car on the lot, our hours, or how to find us.';

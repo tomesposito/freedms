@@ -15,7 +15,7 @@ import type { FeedConfig, FeedRun } from '@freedms/shared';
 import type { InventoryImport, AnalyticsRecord, QuickEntryUsage } from '@freedms/shared';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, ScanCommand, TransactWriteCommand, type TransactWriteCommandInput, type ScanCommandOutput } from '@aws-sdk/lib-dynamodb';
-import type { Customer, Lead, CrmEntity, User, Membership, OutboxEvent, Tenant, Vehicle } from '@freedms/shared';
+import type { Customer, Lead, CrmEntity, User, Membership, OutboxEvent, Tenant, Vehicle, WebsiteSettings } from '@freedms/shared';
 import { assertBillingLink, type AssistantBillingLink, assertAssistantCommit, assertAssistantPlan, assertAssistantWaitlist, assertAssistantWaitlistRemoved, assertAssistantCycle, assertAssistantLedger, assertMcpGrant, assertIdea, assertMfa, assertWebhookEndpoint, assertFeedConfig, assertVehicleWrites, assertCrmWrites, assertEvent, assertScope, matches, commandSearchSelection, vehiclePage, leadPage, countLeads, serviceBoardKinds, serviceBoardSelection, salesReportSelection, forecastSelection, accountingBalanceSelection, type VehicleQuery, type LeadPage, type RepositoryFactory, type TenantRepository } from './repository.js';
 import { ApiError, conflict, requireId, requireCycleStart } from './errors.js';
 type AvailableRef = Pick<Vehicle, 'id' | 'createdAt'>;
@@ -219,6 +219,13 @@ export class DynamoRepositories implements RepositoryFactory {
       Key: {PK: `STRIPECUSTOMER#${requireId(customerId)}`, SK: 'TENANT'}, ConsistentRead: true}));
     return result.Item?.data?.tenantId;
   }
+  async tenantForSlug(slug: string) {
+    if (!/^[a-z0-9-]{1,128}$/.test(slug.toLowerCase())) return undefined;
+    const result = await this.client.send(new GetCommand({TableName: this.table,
+      Key: {PK: `SLUG#${slug.toLowerCase()}`, SK: 'TENANT'}, ConsistentRead: true}));
+    const data = result.Item?.data as {tenantId: string; currentSlug: string | null; alias: boolean; expiresAt?: string} | undefined;
+    return data ? {tenantId: requireId(data.tenantId), currentSlug: data.currentSlug, alias: data.alias === true, ...(data.expiresAt ? {expiresAt: data.expiresAt} : {})} : undefined;
+  }
   forTenant(tenantId: string): TenantRepository {
     requireId(tenantId);
     const PK = `TENANT#${tenantId}`;
@@ -314,8 +321,11 @@ export class DynamoRepositories implements RepositoryFactory {
     const transact = async (items: TransactWriteCommandInput['TransactItems']) => {
       try { await this.client.send(new TransactWriteCommand({TransactItems: items})); }
       catch (error) {
+        // A concurrent write to the same item (TransactionConflict) is the
+        // same client-visible outcome as a failed version condition: the
+        // record changed under the caller — a 409, never a 500.
         if (error instanceof Error && error.name === 'TransactionCanceledException' &&
-          (error as Error & {CancellationReasons?: {Code?: string}[]}).CancellationReasons?.some(r => r.Code === 'ConditionalCheckFailed')) throw conflict();
+          (error as Error & {CancellationReasons?: {Code?: string}[]}).CancellationReasons?.some(r => r.Code === 'ConditionalCheckFailed' || r.Code === 'TransactionConflict')) throw conflict();
         throw error;
       }
     };
@@ -941,7 +951,46 @@ export class DynamoRepositories implements RepositoryFactory {
             epoch ? '#d.#v = :v' : 'attribute_not_exists(PK)', epoch?.version));
         }
         for (const {record, expectedVersion} of vehicles) reservations.push(...await indexChange(record.id, expectedVersion, record));
-        await transact([...reservations, ...vehicles.flatMap(({record, expectedVersion, event}) => [put(`VEHICLE#${requireId(record.id)}`, record, '#d.#v = :v', expectedVersion), eventPut(event)]), ...writes.flatMap(({record, expectedVersion, event}) => [
+        // #267: maintain the SLUG# pointer rows in the same transaction as
+        // the website-settings write — the pointer is the only authority
+        // slug resolution reads, and its conditional put is the claim race
+        // guard (a collision cancels the whole save as a 409).
+        const slugItems: NonNullable<TransactWriteCommandInput['TransactItems']> = [];
+        for (const {record, expectedVersion} of writes) if (record.kind === 'website-settings') {
+          const old = expectedVersion ? await get<WebsiteSettings>('WEBSITE-SETTINGS#website') : undefined;
+          const pointer = (slug: string | null | undefined, currentSlug: string | null, alias: boolean, expiresAt?: string | null) =>
+            slug ? [[slug, {tenantId, currentSlug, alias, ...(expiresAt ? {expiresAt} : {})}]] as const : [];
+          // An alias already expired at this save is dead: it is neither
+          // re-put nor deleted here. Re-putting it would collide with —
+          // and lock this save out behind — the tenant who claimed the
+          // released name; the stale row is harmless because resolution
+          // treats it as expired and a later claim may overwrite it.
+          const liveAlias = record.previousSlugExpiresAt && record.previousSlugExpiresAt > record.updatedAt ? record.previousSlug : null;
+          const desired = new Map([...pointer(record.slug, record.slug ?? null, false),
+            ...pointer(liveAlias, record.slug ?? null, true, record.previousSlugExpiresAt)]);
+          const previous = new Map([...pointer(old?.slug, old?.slug ?? null, false),
+            ...pointer(old?.previousSlug, old?.slug ?? null, true, old?.previousSlugExpiresAt)]);
+          for (const [slug] of previous) {
+            if (desired.has(slug)) continue;
+            // Delete only a pointer this tenant still owns; if the name
+            // was released and claimed by another store, leave their row
+            // alone (a failing delete condition would cancel this save).
+            const existing = await this.client.send(new GetCommand({TableName: this.table,
+              Key: {PK: `SLUG#${slug}`, SK: 'TENANT'}, ConsistentRead: true}));
+            if (existing.Item?.data?.tenantId !== tenantId) continue;
+            slugItems.push({Delete: {TableName: this.table,
+              Key: {PK: `SLUG#${slug}`, SK: 'TENANT'}, ConditionExpression: '#d.#t = :tenant',
+              ExpressionAttributeNames: {'#d': 'data', '#t': 'tenantId'}, ExpressionAttributeValues: {':tenant': tenantId}}});
+          }
+          for (const [slug, data] of desired) slugItems.push({Put: {TableName: this.table,
+            Item: {PK: `SLUG#${slug}`, SK: 'TENANT', data},
+            // An expired alias pointer no longer owns its name (#267 D-S3);
+            // expiry is inclusive, matching resolution.
+            ConditionExpression: 'attribute_not_exists(PK) OR #d.#t = :tenant OR #d.#e <= :now',
+            ExpressionAttributeNames: {'#d': 'data', '#t': 'tenantId', '#e': 'expiresAt'},
+            ExpressionAttributeValues: {':tenant': tenantId, ':now': record.updatedAt}}});
+        }
+        await transact([...slugItems, ...reservations, ...vehicles.flatMap(({record, expectedVersion, event}) => [put(`VEHICLE#${requireId(record.id)}`, record, '#d.#v = :v', expectedVersion), eventPut(event)]), ...writes.flatMap(({record, expectedVersion, event}) => [
           put(`${record.kind.toUpperCase()}#${requireId(record.id)}`, record,
             expectedVersion ? '#d.#v = :v' : 'attribute_not_exists(PK)', expectedVersion || undefined), eventPut(event)])]);
       },

@@ -53,9 +53,26 @@ export function createPublicInventoryHandler(documents?: DocumentStore, photoBas
     const match = /^\/public\/([\w-]{1,128})\/(inventory\.json|inventory\.html|llms\.txt|facebook\.csv|google\.csv|carsforsale\.csv|photos\/([\w-]{1,128}))$/.exec(request.path);
     if (!match || Object.keys(request.query ?? {}).length) throw missing();
     if (request.method.toUpperCase() !== 'GET') throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
-    const [, tenantId, format, photoId] = match;
-    const repo = repositories.forTenant(tenantId), tenant = await repo.tenant();
-    if (!tenant) throw missing();
+    const [, segment, format, photoId] = match;
+    // #267: a slug segment resolves to its tenant exactly as in the dealer
+    // site handler; a live alias 301s this GET to the current slug. The
+    // document, feed and photo URLs themselves stay on the UUID form.
+    let tenantId = segment;
+    let repo = repositories.forTenant(segment), tenant = await repo.tenant();
+    if (!tenant) {
+      const resolution = repositories.tenantForSlug ? await repositories.tenantForSlug(segment.toLowerCase()) : undefined;
+      if (!resolution || (resolution.alias && resolution.expiresAt && Date.parse(resolution.expiresAt) <= now.getTime())) throw missing();
+      if (resolution.alias) {
+        if (!resolution.currentSlug) throw missing();
+        const redirect = response(301, null);
+        redirect.headers['location'] = `/public/${resolution.currentSlug}` + request.path.slice(`/public/${segment}`.length);
+        redirect.body = '';
+        return redirect;
+      }
+      tenantId = resolution.tenantId;
+      repo = repositories.forTenant(tenantId); tenant = await repo.tenant();
+      if (!tenant) throw missing();
+    }
     const time = now.getTime();
     // Expire idle keys so public traffic cannot accumulate buckets indefinitely.
     for (const [key, bucket] of buckets) if (time - bucket.start >= 60000) buckets.delete(key);
@@ -90,7 +107,10 @@ export function createPublicInventoryHandler(documents?: DocumentStore, photoBas
     if (format === 'llms.txt') {
       const result = response(200, null);
       result.headers['content-type'] = 'text/plain; charset=utf-8';
-      result.body = `# ${tenant.name}\n\nInventory:\n- /public/${tenantId}/inventory.json\n- /public/${tenantId}/inventory.html\n- /public/${tenantId}/site/\n`;
+      // #267: the site line names the slug address when one exists; the
+      // inventory document links stay on the UUID form, as designed.
+      const settings = await repo.crmGet('website-settings', 'website');
+      result.body = `# ${tenant.name}\n\nInventory:\n- /public/${tenantId}/inventory.json\n- /public/${tenantId}/inventory.html\n- /public/${settings?.slug ?? tenantId}/site/\n`;
       return result;
     }
     const document = buildPublicInventory(tenant.name, await repo.list({status: 'available'}), photoBase);
