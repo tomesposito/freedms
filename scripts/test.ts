@@ -104,6 +104,8 @@ import '../packages/api/test/assistant-sandbox.test.js';
 import '../packages/api/test/assistant-waitlist.test.js';
 import '../packages/api/test/assistant-skills.test.js';
 import '../packages/web/test/equity-draft.test.js';
+import '../packages/web/test/equity-mining.test.js';
+import '../packages/web/test/lot-analytics.test.js';
 
 import '../packages/api/test/search.test.js';
 import '../packages/web/test/command-bar.test.js';

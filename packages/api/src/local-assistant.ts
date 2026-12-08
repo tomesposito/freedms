@@ -75,7 +75,7 @@ export class LocalAssistantProvider implements AssistantProvider {
           if (inv) lines.push(`On lot: ${inv.count} vehicle(s), ${money(inv.totalCost)} in cost. Capital in aged 91+: ${money(inv.buckets[3]?.totalCost ?? 0)} across ${inv.buckets[3]?.count ?? 0} vehicle(s).`);
           if (turn && sales) lines.push(turn.rate !== null ? `Turn rate: ${turn.rate.toFixed(1)}× — ${sales.count} sold ÷ ${Number(turn.average.toFixed(2))} average on lot (trailing 12 months).` :
             sales.count >= 10 && sales.span >= 180 ? 'Turn rate: not shown — no inventory at the reconstructed month ends.' :
-            `Turn rate: not shown yet — it needs 10 sales across 6 months; you have ${sales.count} sales spanning ${sales.span} days.`);
+            `Turn rate: not shown yet — it needs 10 sales across 6 months; you have ${sales.count} ${sales.count === 1 ? 'sale' : 'sales'} spanning ${sales.span} ${sales.span === 1 ? 'day' : 'days'}.`);
           if (sales) lines.push(sales.medianDays !== null && sales.grossPerDay !== null ? `Median days to sell: ${sales.medianDays} days. Gross per day: ${money(sales.grossPerDay)} (front gross ÷ days on lot, ${sales.count} sales, trailing 12 months).` :
             `Sales numbers need 5 sales before medians are shown; you have ${sales.count} sale(s) in the trailing 12 months.`);
           if (failed.length) lines.push(`Some sections could not be loaded: ${failed.join(', ')}. The numbers above are only from the sections that loaded.`);

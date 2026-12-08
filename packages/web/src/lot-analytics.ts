@@ -19,7 +19,7 @@ function proposal(r: AgingAction) {
     return ['Start or finish recon', r.days + ' days on lot. ' + r.reconBasis + family];
   }
   if (r.suggestedPrice !== null) return ['Reprice to ' + price(r.suggestedPrice), 'Your ' + r.familySales + ' ' + r.model + ' sales had a median price of ' + price(r.suggestedPrice) + '.'];
-  return ['Review this car', r.familySales < 5 ? 'Only ' + r.familySales + ' ' + r.model + ' sales in 12 months. A suggested price needs 5.' : 'Already priced at or below your family median.'];
+  return ['Review this car', r.familySales < 5 ? 'Only ' + r.familySales + ' ' + r.model + ' ' + (r.familySales === 1 ? 'sale' : 'sales') + ' in 12 months. A suggested price needs 5.' : 'Already priced at or below your family median.'];
 }
 function proposalHtml(r: AgingAction, scope: string) {
   const record = '#/vehicles/' + encodeURIComponent(r.id);
@@ -66,7 +66,7 @@ function pricing(data: LotAnalytics, scope: string) {
   const p = value(data.pricing);
   if (!p) return retry;
   const sales = value(data.sales);
-  if (!p.decidableFamilies) return `<p>No pricing comparisons yet. A suggested price needs 5 sales of the same kind of car. You have ${sales?.count ?? 0} sales in total.</p>`;
+  if (!p.decidableFamilies) return `<p>No pricing comparisons yet. A suggested price needs 5 sales of the same kind of car. You have ${sales?.count ?? 0} ${(sales?.count ?? 0) === 1 ? 'sale' : 'sales'} in total.</p>`;
   const covered = p.coveredAbove ? `<p>${p.coveredAbove} aged ${p.coveredAbove === 1 ? 'vehicle' : 'vehicles'} with a pricing comparison ${p.coveredAbove === 1 ? 'is' : 'are'} covered in Aging above and ${p.coveredAbove === 1 ? 'does' : 'do'} not repeat here.</p>` : '';
   const cap = p.total > 50 ? `<p>Showing 50 of ${p.total} pricing proposals.</p>` : '';
   const table = p.rows.length ? '<div class="table-wrap"><table><thead><tr>' + ['Stock', 'Vehicle', 'Days', 'List price', 'Family median', 'Family highest', 'Proposal'].map(h => '<th>' + h + '</th>').join('') + '</tr></thead><tbody>' + p.rows.map(r => {
@@ -93,7 +93,7 @@ function segments(data: LotAnalytics, scope = '') {
   if (!s) return retry;
   const sales = value(data.sales);
   const thinBasis = sales && sales.count < 5 ? `<p>Median days to sell and gross per day for your store need 5 sales. You have ${sales.count}.</p>` : '';
-  return thinBasis + (s.rows.length ? '<div class="table-wrap"><table><thead><tr>' + ['Make', 'Sales · 12 mo', 'Median days · 12 mo', 'Avg front gross · 12 mo', 'Gross/day · 12 mo', 'On lot now', 'Sold · 90 days', 'Days of supply · 90 days', 'Guidance'].map(h => '<th>' + h + '</th>').join('') + '</tr></thead><tbody>' + s.rows.map(r => `<tr><th>${e(r.make)}</th><td>${r.count}</td><td>${r.medianDays ?? '—'}</td><td>${money(r.averageGross)}</td><td>${money(r.grossPerDay)}</td><td>${r.onLot}</td><td>${r.sold90}</td><td>${r.daysSupply ?? 'No sales in 90 days'}</td><td>${guidanceHtml(r, scope)}</td></tr>`).join('') + '</tbody></table></div>' : '<p>A make needs 3 sales to appear here.</p>') + `<small>Medians need 5 sales. ${s.omittedSales} sales across ${s.omittedMakes} makes below the 3-sale minimum.</small>`;
+  return thinBasis + (s.rows.length ? '<div class="table-wrap"><table><thead><tr>' + ['Make', 'Sales · 12 mo', 'Median days · 12 mo', 'Avg front gross · 12 mo', 'Gross/day · 12 mo', 'On lot now', 'Sold · 90 days', 'Days of supply · 90 days', 'Guidance'].map(h => '<th>' + h + '</th>').join('') + '</tr></thead><tbody>' + s.rows.map(r => `<tr><th>${e(r.make)}</th><td>${r.count}</td><td>${r.medianDays ?? '—'}</td><td>${money(r.averageGross)}</td><td>${money(r.grossPerDay)}</td><td>${r.onLot}</td><td>${r.sold90}</td><td>${r.daysSupply ?? 'No sales in 90 days'}</td><td>${guidanceHtml(r, scope)}</td></tr>`).join('') + '</tbody></table></div>' : '<p>A make needs 3 sales to appear here.</p>') + `<small>Medians need 5 sales. ${s.omittedSales} ${s.omittedSales === 1 ? 'sale' : 'sales'} across ${s.omittedMakes} ${s.omittedMakes === 1 ? 'make' : 'makes'} below the 3-sale minimum.</small>`;
 }
 type TileResult = {amount: string | number; basis: string};
 interface Tile {
@@ -128,14 +128,14 @@ const tiles: Tile[] = [
       if (turn.rate !== null) return {amount: turn.rate.toFixed(1) + '×', basis: `${sales.count} sold ÷ ${Number(turn.average.toFixed(2))} average on lot · month ends reconstructed from current records`};
       return {
         amount: '—', basis: sales.count >= 10 && sales.span >= 180 ? 'No inventory at the reconstructed month ends.' :
-          `Needs 10 sales across 6 months. You have ${sales.count} sales spanning ${sales.span} days.`
+          `Needs 10 sales across 6 months. You have ${sales.count} ${sales.count === 1 ? 'sale' : 'sales'} spanning ${sales.span} ${sales.span === 1 ? 'day' : 'days'}.`
       };
     }
   },
   {
     label: 'Median days to sell', mode: 'standard', read: data => {
       const sales = value(data.sales);
-      return sales && {amount: sales.medianDays === null ? '—' : sales.medianDays + ' days', basis: sales.count + ' sales · trailing 12 months'};
+      return sales && {amount: sales.medianDays === null ? '—' : sales.medianDays + ' days', basis: sales.count + ' ' + (sales.count === 1 ? 'sale' : 'sales') + ' · trailing 12 months'};
     }
   },
   {
