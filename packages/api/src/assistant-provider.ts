@@ -26,6 +26,22 @@ export function photoPrepImageEditorFromEnv(env: NodeJS.ProcessEnv = process.env
 }
 export const assistantUnavailable = () => new ApiError(503, 'ASSISTANT_UNAVAILABLE', "AI assistant isn't set up.");
 export const assistantFailure = () => new ApiError(502, 'ASSISTANT_PROVIDER_FAILED', 'AI assistant could not complete this turn. Please retry.');
+// Tool-call markup a model can leak as plain text instead of emitting a
+// structured tool call (issue #257: Nemotron returned a bare
+// "</parameter></function></tool_call>" fragment as its final answer). A final
+// reply containing it is not user-facing text, whatever else surrounds it.
+// The tag name must be followed by a real markup delimiter (whitespace, "=",
+// ">", "/") or end the reply, so lookalike words in prose — "<function-test>",
+// "<parameter:name>" — are not rejected.
+const leakedToolMarkup = /<\/?(?:tool_call|function|parameter|invoke)(?=[\s=>/]|$)|<\|tool_call\|>/;
+/** The user-facing text of a no-tool-call assistant message, or undefined when
+ * the message carries none: whitespace-only text, no text blocks, or leaked
+ * tool-call markup. Callers must reject an undefined final answer before
+ * delivering or charging for it; token telemetry is unaffected. */
+export function assistantFinalText(message: AssistantMessage): string | undefined {
+  const text = message.content?.map(block => block.text ?? '').join('\n') ?? '';
+  return text.trim() && !leakedToolMarkup.test(text) ? text : undefined;
+}
 export const assistantConfiguredForTask = (provider: AssistantProvider | undefined, task?: AssistantConverseOptions['task']): provider is AssistantProvider =>
   provider?.configuredForTask ? provider.configuredForTask(task) : !!provider?.configured;
 export class UnconfiguredAssistantProvider implements AssistantProvider {
@@ -83,6 +99,12 @@ export class BedrockAssistantProvider implements AssistantProvider {
         cacheReadTokens: result.usage?.cacheReadInputTokens ?? 0, cacheWriteTokens: result.usage?.cacheWriteInputTokens ?? 0};
       options?.onUsage?.(this.lastUsage);
       if (message?.role !== 'assistant' || !message.content?.length) throw assistantFailure();
+      // A nonempty content array is not a usable answer: whitespace-only text
+      // and leaked tool-call markup pass the shape check above but are not
+      // user-facing (#257). Tool-call messages are mid-turn work, not final
+      // answers, and pass untouched. Usage was already recorded above, so
+      // rejecting here keeps the turn's token telemetry.
+      if (!message.content.some(block => block.toolUse) && assistantFinalText(message) === undefined) throw assistantFailure();
       return message;
     } catch { // Never log prompts, conversation content, responses, or SDK errors.
       throw assistantFailure();

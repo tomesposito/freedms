@@ -9,7 +9,7 @@ import { runAssistant } from '../src/assistant.js';
 import { ApiError } from '../src/errors.js';
 import { tools } from '../src/mcp/tools.js';
 import { LocalAssistantProvider } from '../src/local-assistant.js';
-import type { AssistantProvider, AssistantMessage } from '../src/assistant-provider.js';
+import { BedrockAssistantProvider, type AssistantProvider, type AssistantMessage } from '../src/assistant-provider.js';
 const reply: AssistantMessage = {role: 'assistant', content: [{text: 'Done'}]};
 function calls(...names: string[]): AssistantMessage {
   return {role: 'assistant', content: names.map((name, i): NonNullable<AssistantMessage['content']>[number] => ({toolUse: {name, toolUseId: `call-${i}`, input: name === 'create_customer' ? {name: 'Test', phone: '', email: '', address: '', notes: '', consent: {status: 'unknown', timestamp: null, source: ''}} : {}}}))};
@@ -173,6 +173,65 @@ test('assistant never exposes an unpaid no-tool answer when the pool is exhauste
   // No action settled this turn, so the answer itself must be paid for; with an
   // empty pool the turn stops at the entitlement gate instead of answering free.
   assert.equal((await s.chat()).error.code, 'ASSISTANT_CREDITS_EXHAUSTED');
+});
+test('assistant rejects empty and tool-markup final answers before the answer charge, keeping usage telemetry (#257)', async () => {
+  for (const text of ['  \n ', '\n  }\n</parameter>\n</function>\n</tool_call>']) {
+    const s = await setup(new Fake([{role: 'assistant', content: [{text}]}])); await s.plan();
+    const result = await s.chat();
+    assert.equal(result.status, 502); assert.equal(result.error.code, 'ASSISTANT_PROVIDER_FAILED');
+    // No answer charge and no credit debit; the rejected turn's token usage is
+    // still recorded as telemetry (the Fake reports 10 in / 5 out per call).
+    const rows = await s.repo.assistantLedger('2026-01-01');
+    assert.equal(rows.reduce((sum, row) => sum + row.credits, 0), 0);
+    assert.ok(!rows.some(row => row.action === 'answer'));
+    assert.equal(rows.reduce((sum, row) => sum + row.inputTokens, 0), 10);
+    assert.equal(rows.reduce((sum, row) => sum + row.outputTokens, 0), 5);
+    assert.equal((await s.billing.pool(s.actor)).balanceCredits, 75);
+  }
+});
+test('assistant provider-rejected final answers keep Bedrock usage telemetry and settle no answer charge (#257)', async () => {
+  // The real Bedrock provider rejects these responses inside converse, after
+  // reporting usage; runAssistant must still record that usage and must not
+  // fall back to a stale lastUsage from an earlier round.
+  const transport = (messages: AssistantMessage[]) => ({send: async () => ({$metadata: {}, stopReason: 'end_turn',
+    usage: {inputTokens: 7, outputTokens: 3, totalTokens: 10}, metrics: {latencyMs: 1}, output: {message: messages[0]}})});
+  const markup: AssistantMessage = {role: 'assistant', content: [{text: '\n  }\n</parameter>\n</function>\n</tool_call>'}]};
+  const s = await setup(new BedrockAssistantProvider('nvidia.nemotron-super-3-120b', transport([markup]) as never)); await s.plan();
+  const result = await s.chat();
+  assert.equal(result.status, 502); assert.equal(result.error.code, 'ASSISTANT_PROVIDER_FAILED');
+  const rows = await s.repo.assistantLedger('2026-01-01');
+  assert.equal(rows.reduce((sum, row) => sum + row.credits, 0), 0);
+  assert.ok(!rows.some(row => row.action === 'answer'));
+  assert.equal(rows.reduce((sum, row) => sum + row.inputTokens, 0), 7);
+  assert.equal(rows.reduce((sum, row) => sum + row.outputTokens, 0), 3);
+  assert.equal((await s.billing.pool(s.actor)).balanceCredits, 75);
+
+  // After a settled read, the read charge stands, the rejected round's usage
+  // is added (not double-counted from the first round), and no answer charge.
+  const toolCall: AssistantMessage = {role: 'assistant', content: [{toolUse: {name: 'search_vehicles', toolUseId: 'call-1', input: {}}}]};
+  const script = [
+    {$metadata: {}, stopReason: 'tool_use', usage: {inputTokens: 10, outputTokens: 5, totalTokens: 15}, metrics: {latencyMs: 1}, output: {message: toolCall}},
+    {$metadata: {}, stopReason: 'end_turn', usage: {inputTokens: 20, outputTokens: 4, totalTokens: 24}, metrics: {latencyMs: 1}, output: {message: markup}},
+  ];
+  const s2 = await setup(new BedrockAssistantProvider('nvidia.nemotron-super-3-120b', {send: async () => script.shift()!} as never)); await s2.plan();
+  const result2 = await s2.chat();
+  assert.equal(result2.status, 502); assert.equal(result2.error.code, 'ASSISTANT_PROVIDER_FAILED');
+  const rows2 = await s2.repo.assistantLedger('2026-01-01');
+  assert.equal(rows2.reduce((sum, row) => sum + row.credits, 0), 1);
+  assert.ok(!rows2.some(row => row.action === 'answer'));
+  assert.equal(rows2.reduce((sum, row) => sum + row.inputTokens, 0), 30);
+  assert.equal(rows2.reduce((sum, row) => sum + row.outputTokens, 0), 9);
+  assert.equal((await s2.billing.pool(s2.actor)).balanceCredits, 74);
+});
+test('assistant markup final answer after a charged read keeps the read charge and adds no answer charge (#257)', async () => {
+  const markup: AssistantMessage = {role: 'assistant', content: [{text: '</parameter>\n</function>\n</tool_call>'}]};
+  const s = await setup(new Fake([calls('search_vehicles'), markup])); await s.plan();
+  const result = await s.chat();
+  assert.equal(result.status, 502); assert.equal(result.error.code, 'ASSISTANT_PROVIDER_FAILED');
+  const rows = await s.repo.assistantLedger('2026-01-01');
+  assert.equal(rows.reduce((sum, row) => sum + row.credits, 0), 1);
+  assert.ok(!rows.some(row => row.action === 'answer'));
+  assert.equal((await s.billing.pool(s.actor)).balanceCredits, 74);
 });
 test('assistant default 25-credit cap and custom caps stop before remaining actions execute', async () => {
   for (const cap of [25, 3]) {

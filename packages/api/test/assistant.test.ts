@@ -195,6 +195,31 @@ test('Nemotron keeps instructions, tool calls and usage without unsupported cach
   assert.deepEqual(await provider.converse(user, assistantToolSpecs), toolCall);
   assert.deepEqual(provider.lastUsage, {inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0});
 });
+test('provider rejects empty and tool-markup final answers but keeps the turn usage (#257)', async () => {
+  // The two invalid shapes observed live on 2026-12-05 (docs/evaluations/
+  // 2026-12-05-ergo/nemotron.json): a whitespace-only reply and a fragment of
+  // tool-call markup returned as text with no structured tool call.
+  for (const text of ['  \n\t ', '\n  }\n</parameter>\n</function>\n</tool_call>', 'Let me check.\n<tool_call><function=search_vehicles>']) {
+    const provider = new BedrockAssistantProvider('nvidia.nemotron-super-3-120b', {send: async () => ({$metadata: {}, stopReason: 'end_turn',
+      usage: {inputTokens: 7, outputTokens: 3, totalTokens: 10}, metrics: {latencyMs: 1}, output: {message: reply(text)}})});
+    await assert.rejects(provider.converse(user, assistantToolSpecs),
+      error => error instanceof Error && error.message.includes('could not complete') && error.message.includes('retry'));
+    assert.deepEqual(provider.lastUsage, {inputTokens: 7, outputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0}, 'usage survives the rejection');
+  }
+  // A normal text answer and a structured tool call still pass untouched, and
+  // lookalike words in prose are not markup: the tag name must be followed by
+  // a real markup delimiter.
+  const textProvider = new BedrockAssistantProvider('model', {send: async () => ({$metadata: {}, stopReason: 'end_turn',
+    usage: {inputTokens: 1, outputTokens: 1, totalTokens: 2}, metrics: {latencyMs: 1}, output: {message: reply('STOCK-98 is $10,000.')}})});
+  assert.deepEqual(await textProvider.converse(user, assistantToolSpecs), reply('STOCK-98 is $10,000.'));
+  const proseProvider = new BedrockAssistantProvider('model', {send: async () => ({$metadata: {}, stopReason: 'end_turn',
+    usage: {inputTokens: 1, outputTokens: 1, totalTokens: 2}, metrics: {latencyMs: 1}, output: {message: reply('The <function-test> checklist and <parameter:name> notes are ready.')}})});
+  assert.deepEqual(await proseProvider.converse(user, assistantToolSpecs), reply('The <function-test> checklist and <parameter:name> notes are ready.'));
+  const toolCall = call('search_vehicles', {search: 'STOCK-98'});
+  const callProvider = new BedrockAssistantProvider('model', {send: async () => ({$metadata: {}, stopReason: 'tool_use',
+    usage: {inputTokens: 1, outputTokens: 1, totalTokens: 2}, metrics: {latencyMs: 1}, output: {message: toolCall}})});
+  assert.deepEqual(await callProvider.converse(user, assistantToolSpecs), toolCall);
+});
 test('assistant endpoint refuses unauthenticated requests and defaults to machine-readable paywall without a free turn', async () => {
   const provider = new ScriptedProvider([]), s = await setup(provider, false);
   assert.equal((await s.handle({method: 'POST', path: '/assistant/chat', body: '{}'})).statusCode, 401);

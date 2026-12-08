@@ -2,7 +2,7 @@ import { parseAssistantContext, assistantContextMessage } from './assistant-skil
 import { AssistantBilling, ANSWER_PRICE, priceForTool, zeroUsage, type AssistantMeter } from './assistant-billing.js';
 import type { AuthClaims, Principal } from '@freedms/shared';
 import type { AssistantMessage, AssistantProvider, AssistantToolSpec } from './assistant-provider.js';
-import { assistantUnavailable, assistantFailure } from './assistant-provider.js';
+import { assistantUnavailable, assistantFailure, assistantFinalText } from './assistant-provider.js';
 import { ApiError } from './errors.js';
 import { parseBody, response, type ApiRequest, type ApiResponse } from './handler.js';
 import { invalid, object, onlyKeys } from './validation.js';
@@ -79,15 +79,26 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
       if (timeoutMs <= 0) return finish(timeLimit);
       let answer: AssistantMessage;
       try {
-        answer = await provider.converse(history, assistantToolSpecs, {timeoutMs});
+        // Capture usage through onUsage, not only lastUsage after success:
+        // a provider that rejects its own response (#257) or fails after
+        // producing usage still reports the round's tokens through the
+        // callback, and the finally block records them. lastUsage after a
+        // throw may hold an earlier round's tokens and must not be re-read.
+        answer = await provider.converse(history, assistantToolSpecs, {timeoutMs, onUsage: tokens => { usage = {...tokens}; }});
       } catch (error) {
         if (remainingWork() <= 0) return finish(timeLimit);
         throw error;
       }
-      usage = provider.lastUsage ? {...provider.lastUsage} : zeroUsage;
+      usage = provider.lastUsage ? {...provider.lastUsage} : usage;
       if (remainingWork() <= 0) return finish(timeLimit);
       const calls = answer.content?.flatMap(block => block.toolUse ? [block.toolUse] : []) ?? [];
       if (!calls.length) {
+        // #257: an empty or tool-markup final answer is not an answer. Reject
+        // it before any answer charge — the same retryable provider failure as
+        // a transport error. Token usage was captured above and the finally
+        // block still records it; charges for actions already settled stand.
+        const reply = assistantFinalText(answer);
+        if (reply === undefined) throw assistantFailure();
         // D-16 (2026-11-13): per-action pricing only. The final answer is charged
         // as a no-tool answer (1 credit) only when no action charge settled this
         // turn; after charged actions it is free. Never expose an answer that
@@ -98,7 +109,7 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
           const settlement = await charge('answer', ANSWER_PRICE, usage); usage = zeroUsage;
           if (settlement) return finish(settlement);
         }
-        return finish(answer.content?.map(block => block.text ?? '').join('\n') ?? '');
+        return finish(reply);
       }
       if (round === 10) return finish(stepLimit);
       if (calls.length > 20 || calls.some(call => !call.toolUseId || !call.name) || new Set(calls.map(call => call.toolUseId)).size !== calls.length) throw assistantFailure();

@@ -72,12 +72,26 @@ export async function runEvalPrompt(spec: EvalPrompt, modelId: string, provider:
   let credits = 0, providerCalls = 0;
   const stop = (price: {credits: number}) => credits + price.credits > DEFAULT_ASSISTANT_CREDIT_CAP ? 'The assistant hit the credit cap for this message.' : undefined;
   const meter: AssistantMeter = {stop, beforeWrite: async price => stop(price), charge: async (action, price, used = zeroUsage) => {actions.push({action, credits: price.credits, usage: {...used}}); credits += price.credits; return undefined;}, finish: async () => credits};
-  const measured: AssistantProvider = {configured: provider.configured, converse: async (...args) => {
+  const measured: AssistantProvider = {configured: provider.configured, converse: async (messages, toolSpecs, options) => {
     providerCalls++;
-    const message = await provider.converse(...args);
-    if (!provider.lastUsage) throw Error('Provider omitted token usage');
-    for (const key of Object.keys(usage) as (keyof typeof usage)[]) usage[key] += provider.lastUsage[key];
-    measured.lastUsage = {...provider.lastUsage};
+    // Capture the round's usage through onUsage so a response the provider
+    // itself rejects (#257) still counts toward the evaluation's cost totals
+    // instead of silently dropping its tokens; chain the caller's callback.
+    let captured: typeof zeroUsage | undefined;
+    const accumulate = (round: typeof zeroUsage) => {
+      for (const key of Object.keys(usage) as (keyof typeof usage)[]) usage[key] += round[key];
+      measured.lastUsage = {...round};
+    };
+    let message;
+    try {
+      message = await provider.converse(messages, toolSpecs, {...options, onUsage: tokens => { captured = {...tokens}; options?.onUsage?.(tokens); }});
+    } catch (error) {
+      if (captured) accumulate(captured);
+      throw error;
+    }
+    const round = captured ?? provider.lastUsage;
+    if (!round) throw Error('Provider omitted token usage');
+    accumulate(round);
     for (const block of message.content ?? []) if (block.toolUse) calls.push({name: block.toolUse.name ?? '', input: block.toolUse.input});
     return message;
   }};
