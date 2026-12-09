@@ -1,5 +1,5 @@
 import { captureKey, captureOwner, captureUuid } from './capture.js';
-import { addOwnershipMonths, equityServiceSignals, ownershipLead, ownershipSignals, saleDate, type DeclinedWorkEntry, type EquityMiningEntry, type CustomerTimelineEntry } from '@freedms/shared';
+import { addOwnershipMonths, ownershipLead, saleDate, type CustomerTimelineEntry } from '@freedms/shared';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { isOverdue, type Activity, type CrmEntity, type Customer, type CustomerInput, type Deal, type Lead, type LeadView, type OutboxEvent, type Principal } from '@freedms/shared';
 import type { CrmWrite, RepositoryFactory, TenantRepository } from './repository.js';
@@ -89,94 +89,7 @@ export async function crm(request: ApiRequest, principal: Principal, repo: Tenan
   const ctx = context(principal, now, request.agent); const query = request.query ?? {};
   if (path === '/equity-mining' && method === 'GET') {
     onlyKeys(query, ['search']); const search = text(query.search ?? '', 'Search', 200, true).toLowerCase();
-    const [deals, customers, leads, vehicles, repairOrders, appointments] = await Promise.all([repo.crmList('deal'), repo.crmList('customer'), repo.crmList('lead'), repo.list({}), repo.crmList('repair-order'), repo.crmList('service-appointment')]);
-    // Per-request indexes (#246): both loops below join through these maps
-    // instead of re-scanning the full arrays per deal / per recommendation.
-    // First occurrence wins, matching the old Array.find semantics.
-    const indexById = <T extends {id: string}>(rows: T[]) => { const map = new Map<string, T>(); for (const row of rows) if (!map.has(row.id)) map.set(row.id, row); return map; };
-    const customerById = indexById(customers), vehicleById = indexById(vehicles);
-    const entries: EquityMiningEntry[] = [];
-    let soldDeals = 0, oldestSaleMonths: number | null = null;
-    const sold = deals.filter(d => d.status === 'sold');
-    const soldByCustomer = new Map<string, typeof sold>();
-    for (const deal of sold) { const list = soldByCustomer.get(deal.customerId) ?? []; list.push(deal); soldByCustomer.set(deal.customerId, list); }
-    // Same order ownershipLead falls back to: most recent lead for the customer.
-    // The linked-lead lookup is indexed per customer, first occurrence within
-    // that customer — ownershipLead never matched another customer's lead.
-    const leadsByCustomer = new Map<string, Lead[]>();
-    const leadByIdByCustomer = new Map<string, Map<string, Lead>>();
-    for (const lead of leads) {
-      const list = leadsByCustomer.get(lead.customerId) ?? []; list.push(lead); leadsByCustomer.set(lead.customerId, list);
-      const byId = leadByIdByCustomer.get(lead.customerId) ?? new Map<string, Lead>();
-      if (!byId.has(lead.id)) byId.set(lead.id, lead);
-      leadByIdByCustomer.set(lead.customerId, byId);
-    }
-    for (const list of leadsByCustomer.values()) list.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
-    const indexedOwnershipLead = (deal: Deal): Lead | undefined => {
-      const linked = deal.leadId ? leadByIdByCustomer.get(deal.customerId)?.get(deal.leadId) : undefined;
-      return linked ?? leadsByCustomer.get(deal.customerId)?.[0];
-    };
-    // A visit is an RO's creation or an appointment's scheduled start; no-show and future appointments never happened.
-    const visitsByCustomer = new Map<string, {at: string; vehicleId: string | null}[]>();
-    const addVisit = (customerId: string, at: string, vehicleId: string | null) => { const list = visitsByCustomer.get(customerId) ?? []; list.push({at, vehicleId}); visitsByCustomer.set(customerId, list); };
-    for (const ro of repairOrders) addVisit(ro.customerId, ro.createdAt, ro.vehicleId);
-    for (const appt of appointments) if (appt.status !== 'no-show' && Date.parse(appt.scheduledStart) <= now.getTime()) addVisit(appt.customerId, appt.scheduledStart, appt.vehicleId);
-    for (const deal of sold) {
-      const customer = customerById.get(deal.customerId); if (!customer) continue;
-      const vehicle = vehicleById.get(deal.vehicleId), signals = ownershipSignals(deal, vehicle, now);
-      soldDeals++; oldestSaleMonths = oldestSaleMonths === null ? signals.monthsOwned : Math.max(oldestSaleMonths, signals.monthsOwned);
-      if (!customer.name.toLowerCase().includes(search)) continue;
-      const customerSold = soldByCustomer.get(customer.id) ?? [];
-      const svc = equityServiceSignals({saleDate: signals.saleDate, monthsOwned: signals.monthsOwned, vehicleAgeYears: signals.vehicleAgeYears,
-        vehicleId: deal.vehicleId, visits: visitsByCustomer.get(customer.id) ?? [], soldDealCount: customerSold.length,
-        anyTradeRecorded: customerSold.some(d => !!d.trade), now});
-      const reasons = [...signals.reasons, ...svc.reasons];
-      if (!reasons.length) continue;
-      entries.push({...signals, reasons, servicedRecently: svc.servicedRecently, goneQuiet: svc.goneQuiet, repeatBuyer: svc.repeatBuyer, service: svc.service,
-        customer: {id: customer.id, name: customer.name}, customerId: customer.id, dealId: deal.id,
-        leadId: indexedOwnershipLead(deal)?.id ?? null, vehicle: vehicle ? {id: vehicle.id, year: vehicle.year, make: vehicle.make, model: vehicle.model, stockNumber: vehicle.stockNumber} : null,
-        dealType: deal.type, tradeRecorded: !!deal.trade, tradeAllowance: deal.trade?.allowance ?? 0, tradePayoff: deal.trade?.payoff ?? 0,
-        saleNetEquityCents: (deal.trade?.allowance ?? 0) - (deal.trade?.payoff ?? 0), mileageBand: null, consent: {status: customer.consent.status}});
-    }
-    entries.sort((a, b) => b.monthsOwned - a.monthsOwned || a.customer.name.localeCompare(b.customer.name) || a.dealId.localeCompare(b.dealId));
-    // Declined work: recommendations still declined or pending at 90+ days, oldest first, capped at 50 with the true total stated.
-    const declinedAll: DeclinedWorkEntry[] = [];
-    // Per-customer derived values are computed once, not per recommendation:
-    // sold deals newest-sale first, and the lead the declined row links to.
-    const soldDescByCustomer = new Map<string, typeof sold>();
-    for (const [customerId, list] of soldByCustomer) soldDescByCustomer.set(customerId, [...list].sort((a, b) => saleDate(b).localeCompare(saleDate(a))));
-    const declinedLeadIdByCustomer = new Map<string, string | null>();
-    const declinedLeadId = (customerId: string): string | null => {
-      const cached = declinedLeadIdByCustomer.get(customerId); if (cached !== undefined) return cached;
-      const newestSold = soldDescByCustomer.get(customerId)?.[0];
-      const leadId = (newestSold ? indexedOwnershipLead(newestSold)?.id : undefined) ?? leadsByCustomer.get(customerId)?.[0]?.id ?? null;
-      declinedLeadIdByCustomer.set(customerId, leadId); return leadId;
-    };
-    for (const ro of repairOrders) {
-      const customer = customerById.get(ro.customerId); if (!customer) continue;
-      if (!customer.name.toLowerCase().includes(search)) continue;
-      for (const rec of ro.recommendations ?? []) {
-        if (rec.status !== 'declined' && rec.status !== 'pending') continue;
-        const decidedAt = rec.decidedAt ?? ro.createdAt;
-        const daysSince = Math.floor((now.getTime() - Date.parse(decidedAt)) / 86400000);
-        if (daysSince < 90) continue;
-        const leadId = declinedLeadId(customer.id);
-        declinedAll.push({repairOrderId: ro.id, recommendationId: rec.id, customer: {id: customer.id, name: customer.name}, customerId: customer.id,
-          leadId,
-          vehicleDescription: ro.vehicleDescription, description: rec.description, status: rec.status,
-          estimatedPriceCents: rec.estimatedPriceCents, repairOrderDate: ro.createdAt, daysSince, consent: {status: customer.consent.status}});
-      }
-    }
-    declinedAll.sort((a, b) => b.daysSince - a.daysSince || a.customer.name.localeCompare(b.customer.name) || a.repairOrderId.localeCompare(b.repairOrderId) || a.recommendationId.localeCompare(b.recommendationId));
-    const declinedWork = declinedAll.slice(0, 50);
-    // Counts are computed from the same entries the page renders; there is no second store of truth.
-    const counts = {opportunities: entries.length,
-      termEndingSoon: entries.filter(en => en.termEndingSoon).length,
-      termEnded: entries.filter(en => en.termMonths !== null && en.remainingPayments === 0).length,
-      tradeWindow: entries.filter(en => en.monthsOwned >= 35).length,
-      servicedRecently: entries.filter(en => en.servicedRecently).length,
-      goneQuiet: entries.filter(en => en.goneQuiet).length};
-    return response(200, {data: entries, counts, summary: {soldDeals, oldestSaleMonths}, declinedWork, declinedTotal: declinedAll.length});
+    return response(200, await repo.equityMining({search, now}));
   }
   if (path === '/ownership-cycle/generate' && method === 'POST') {
     onlyKeys(query, []); onlyKeys(parseBody(request.body), []);

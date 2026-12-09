@@ -65,10 +65,17 @@ export function ownershipLead(deal: Deal, leads: Lead[]): Lead | undefined {
   const candidates = leads.filter(l => l.customerId === deal.customerId);
   return candidates.find(l => l.id === deal.leadId) ?? candidates.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))[0];
 }
-export function ownershipSignals(deal: Deal, vehicle: Vehicle | undefined, now: Date) {
-  const sold = saleDate(deal), date = new Date(sold);
+function wholeOwnershipMonths(sold: string, now: Date) {
+  const date = new Date(sold);
   let monthsOwned = Math.max(0, (now.getUTCFullYear() - date.getUTCFullYear()) * 12 + now.getUTCMonth() - date.getUTCMonth());
   if (monthsOwned && Date.parse(addOwnershipMonths(sold, monthsOwned)) > now.getTime()) monthsOwned--;
+  return monthsOwned;
+}
+export function ownershipMonths(deal: Deal, now: Date) {
+  return wholeOwnershipMonths(saleDate(deal), now);
+}
+export function ownershipSignals(deal: Deal, vehicle: Vehicle | undefined, now: Date) {
+  const sold = saleDate(deal), monthsOwned = wholeOwnershipMonths(sold, now);
   // Age uses the current UTC year, not the sale year. No odometer is recorded.
   const vehicleAgeYears = vehicle ? Math.max(0, now.getUTCFullYear() - vehicle.year) : null;
   const p = deal.pencils.find(p => p.id === deal.workingPencilId);

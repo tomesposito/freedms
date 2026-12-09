@@ -1,3 +1,4 @@
+import { equityMining } from './equity-mining.js';
 import { assembleFeedRun, splitFeedRun, type FeedDestinationSnapshot } from './feed-snapshot.js';
 import type { MigrationImport } from '@freedms/shared';
 import { assertMigrationCommit, migrationHistoryEntry } from './repository.js';
@@ -14,7 +15,7 @@ import type { MfaRecord } from '@freedms/shared';
 import type { WebhookEndpoint, WebhookDelivery } from '@freedms/shared';
 import type { FeedConfig, FeedRun } from '@freedms/shared';
 import type { InventoryImport, AnalyticsRecord, QuickEntryUsage } from '@freedms/shared';
-import type { Customer, CrmEntity, Invite, Membership, OutboxEvent, Tenant, User, Vehicle } from '@freedms/shared';
+import type { Customer, CrmEntity, Deal, Lead, RepairOrder, ServiceAppointment, Invite, Membership, OutboxEvent, Tenant, User, Vehicle } from '@freedms/shared';
 import { assertBillingLink, type AssistantBillingLink, assertAssistantCommit, assertAssistantPlan, assertAssistantWaitlist, assertAssistantWaitlistRemoved, assertAssistantCycle, assertAssistantLedger, assertMcpGrant, assertIdea, assertMfa, assertWebhookEndpoint, assertFeedConfig, assertVehicleWrites, assertCrmWrites, assertEvent, assertScope, matches, commandSearchSelection, vehiclePage, leadPage, countLeads, serviceBoardKinds, serviceBoardSelection, salesReportSelection, forecastSelection, accountingBalanceSelection, type ForecastRows, type LeadPage, type RepositoryFactory, type TenantRepository } from './repository.js';
 import { ApiError, conflict, requireId, requireCycleStart } from './errors.js';
 const forecastKinds = new Set<CrmEntity['kind']>(['deal', 'service-appointment', 'part', 'parts-sale', 'repair-order']);
@@ -419,6 +420,14 @@ export class MemoryRepositories implements RepositoryFactory {
         if (s.leadPageCache.size > 4) s.leadPageCache.delete(s.leadPageCache.keys().next().value!);
         return structuredClone(page);
       },
+      equityMining: async query => structuredClone(await equityMining(query, {
+        deals: (s.crmByKind.get('deal')?.values() ?? []) as Iterable<Deal>,
+        leads: (s.crmByKind.get('lead')?.values() ?? []) as Iterable<Lead>,
+        repairOrders: (s.crmByKind.get('repair-order')?.values() ?? []) as Iterable<RepairOrder>,
+        appointments: (s.crmByKind.get('service-appointment')?.values() ?? []) as Iterable<ServiceAppointment>,
+        customer: async id => s.crmByKind.get('customer')?.get(id) as Customer | undefined,
+        vehicle: async id => s.vehicles.get(id),
+      })),
       crmList: async kind => structuredClone([...(s.crmByKind.get(kind)?.values() ?? [])]) as never,
       crmGet: async (kind, id) => structuredClone(s.crm.get(`${kind}#${requireId(id)}`)) as never,
       crmWrite: async (writes, vehicles = []) => {

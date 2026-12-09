@@ -1,3 +1,4 @@
+import type { equityMining, EquityQuery } from './equity-mining.js';
 import { requireId } from './errors.js';
 import { migrationBatchLimit, type MigrationImport, type MigrationHistory } from '@freedms/shared';
 import { createHash } from 'node:crypto';
@@ -110,6 +111,7 @@ export interface TenantRepository {
   commandSearch(search: string): Promise<CommandSearchRows>;
   leadSummary(): Promise<LeadReport>;
   leadListPage(query: LeadQuery): Promise<LeadPage>;
+  equityMining(query: EquityQuery): ReturnType<typeof equityMining>;
   crmList<K extends CrmEntity['kind']>(kind: K): Promise<Extract<CrmEntity, {kind: K}>[]>;
   crmGet<K extends CrmEntity['kind']>(kind: K, id: string): Promise<Extract<CrmEntity, {kind: K}> | undefined>;
   crmWrite(writes: CrmWrite[], vehicles?: VehicleWrite[]): Promise<void>;

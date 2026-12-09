@@ -1,6 +1,10 @@
+import {readFileSync} from 'node:fs';
+import {GetCommand, QueryCommand, type DynamoDBDocumentClient} from '@aws-sdk/lib-dynamodb';
+import {DynamoRepositories} from '../src/dynamo.js';
+import {crm} from '../src/crm.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addOwnershipMonths, equityServiceSignals, ownershipSignals, defaultSettings, defaultLeaseTerms, type CrmEntity, type Deal, type EquityMiningEntry, type Lead, type CustomerTimelineEntry, type RepairOrder, type ServiceAppointment } from '@freedms/shared';
+import { addOwnershipMonths, equityServiceSignals, ownershipSignals, defaultSettings, defaultLeaseTerms, type Vehicle, type CrmEntity, type Deal, type EquityMiningEntry, type Lead, type CustomerTimelineEntry, type RepairOrder, type ServiceAppointment } from '@freedms/shared';
 import { MemoryRepositories } from '../src/memory.js';
 import { LocalTokens } from '../src/auth.js';
 import { createHandler, type ApiRequest } from '../src/handler.js';
@@ -281,4 +285,87 @@ test('indexed joins return the exact payload for repeat customers with several d
   const searched = await call('A', 'GET', '/equity-mining', undefined, {search: 'Solo'});
   assert.deepEqual((searched.data as EquityMiningEntry[]).map(r => r.dealId), ['solo-deal']);
   assert.equal(searched.declinedTotal, 0); assert.equal(searched.summary.soldDeals, 3);
+});
+
+test('equity payload matches the stage-1 golden byte for byte', async () => {
+  const {repositories, save, deal, vehicle, lead} = await setup();
+  const date = '2021-06-01T12:00:00.000Z';
+  const customer = (await repositories.forTenant('A').crmGet('customer', lead.customerId))!;
+  for (const [tenantId, name] of [['A', 'Jamie'], ['B', 'Private']]) {
+    const repo = repositories.forTenant(tenantId);
+    await save({...customer, id: 'customer', tenantId, name, consent: {status: 'revoked', timestamp: date, source: 'test'}});
+    await save({...lead, id: 'linked', tenantId, customerId: 'customer', createdAt: date});
+    await save({...lead, id: 'latest', tenantId, customerId: 'customer'});
+    const v = {...vehicle, id: 'vehicle', tenantId, stockNumber: 'S2', vin: '1HGCM82633A004353'};
+    await repo.create(v, {id: 'new-vehicle', tenantId, actorId: 'userA', aggregateId: v.id, aggregateVersion: 1, type: 'vehicle.created', occurredAt: date, deliveryStatus: 'pending'});
+  }
+  const sold = await deal('old', {customerId: 'customer', vehicleId: 'vehicle', leadId: 'linked', history: [], updatedAt: date});
+  await save({...sold, tenantId: 'B'});
+  await deal('newer', {customerId: 'customer', vehicleId: 'vehicle', leadId: 'missing', history: [], updatedAt: '2024-01-01T12:00:00.000Z'});
+  await deal('working', {customerId: 'customer', status: 'working'});
+  await deal('orphan', {customerId: 'missing', vehicleId: 'missing'});
+  await save({id: 'visit', tenantId: 'A', version: 1, createdAt: date, updatedAt: date, kind: 'repair-order', customerId: 'customer', vehicleId: 'vehicle', vehicleDescription: '2016 Civic',
+    recommendations: Array.from({length: 54}, (_, i) => ({id: `rec-${i}`, description: 'Service', status: i % 2 ? 'pending' : 'declined', estimatedPriceCents: 12345}))
+  } as RepairOrder);
+  for (const [id, status, scheduledStart] of [['recent', 'scheduled', '2026-09-01T12:00:00.000Z'], ['future', 'scheduled', '2026-11-01T12:00:00.000Z'], ['missed', 'no-show', '2026-10-01T12:00:00.000Z']]) {
+    await save({id, tenantId: 'A', version: 1, createdAt: date, updatedAt: date, kind: 'service-appointment', customerId: 'customer', vehicleId: 'vehicle', status, scheduledStart} as ServiceAppointment);
+  }
+  // Use the same seeded records as offline Dynamo rows, with a cursor after
+  // every evaluated item, including items excluded by a filter.
+  const partitions = new Map<string, Map<string, CrmEntity | Vehicle>>();
+  for (const tenantId of ['A', 'B']) {
+    const repo = repositories.forTenant(tenantId);
+    const rows = new Map();
+    for (const kind of ['deal', 'customer', 'lead', 'repair-order', 'service-appointment'] as const) {
+      for (const row of await repo.crmList(kind)) rows.set(`${kind.toUpperCase()}#${row.id}`, row);
+    }
+    for (const row of await repo.list({})) rows.set(`VEHICLE#${row.id}`, row);
+    partitions.set(`TENANT#${tenantId}`, rows);
+  }
+  let expectedPK: string;
+  let filteredPages = 0;
+  const dynamo = new DynamoRepositories('table', {send: async (command: GetCommand | QueryCommand) => {
+    assert.equal(command.input.ConsistentRead, true);
+    if (command instanceof GetCommand) {
+      const {PK, SK} = command.input.Key!;
+      assert.equal(PK, expectedPK);
+      assert.match(SK, /^(CUSTOMER|VEHICLE)#/);
+      const data = partitions.get(PK)!.get(SK);
+      return data ? {Item: {data}} : {};
+    }
+    assert.ok(command instanceof QueryCommand);
+    assert.equal(command.input.KeyConditionExpression, 'PK = :pk AND begins_with(SK, :prefix)');
+    const {':pk': PK, ':prefix': prefix, ':status': status} = command.input.ExpressionAttributeValues!;
+    assert.equal(PK, expectedPK);
+    assert.ok(command.input.Limit && command.input.Limit <= 100);
+    assert.match(prefix, /^(DEAL|LEAD|REPAIR-ORDER|SERVICE-APPOINTMENT)#$/);
+    const rows = partitions.get(PK)!;
+    const keys = [...rows.keys()].filter(key => key.startsWith(prefix)).sort();
+    const offset = command.input.ExclusiveStartKey ? keys.indexOf(command.input.ExclusiveStartKey.SK) + 1 : 0;
+    if (command.input.ExclusiveStartKey) {
+      assert.equal(command.input.ExclusiveStartKey.PK, expectedPK);
+      assert.ok(offset > 0);
+    }
+    const SK = keys[offset];
+    if (!SK) return {};
+    const row = rows.get(SK)!;
+    const rowStatus = 'status' in row ? row.status : undefined;
+    const matches = !status || (status === 'sold' ? rowStatus === status : rowStatus !== status);
+    const fields = command.input.ProjectionExpression?.split(', ').map(path => command.input.ExpressionAttributeNames![path.split('.')[1]]);
+    const data = fields ? Object.fromEntries(fields.map(field => [field, (row as unknown as Record<string, unknown>)[field]])) : row;
+    if (!matches) filteredPages++;
+    return {Items: matches ? [{data}] : [], ...(offset + 1 < keys.length ? {LastEvaluatedKey: {PK, SK}} : {})};
+  }} as unknown as DynamoDBDocumentClient);
+  for (const [label, tenantId, search] of [['all', 'A', undefined], ['match', 'A', 'jAM'], ['miss', 'A', 'private'], ['other', 'B', undefined]] as const) {
+    const fixture = new URL(`./fixtures/equity-stage1-${label === 'match' ? 'all' : label}.json`, import.meta.url);
+    const body = readFileSync(fixture, 'utf8');
+    expectedPK = `TENANT#${tenantId}`;
+    for (const factory of [repositories, dynamo]) {
+      const result = await crm({method: 'GET', path: '/equity-mining', query: search ? {search} : undefined},
+        {tenantId, userId: `user${tenantId}`, role: 'staff'}, factory.forTenant(tenantId), now);
+      assert.equal(result.statusCode, 200);
+      assert.equal(result.body, body, `${factory.constructor.name}: ${label}`);
+    }
+  }
+  assert.ok(filteredPages > 0);
 });

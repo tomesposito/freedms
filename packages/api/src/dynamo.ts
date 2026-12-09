@@ -1,3 +1,4 @@
+import { equityMining, type EquityLead, type EquityRepairOrder, type EquityAppointment } from './equity-mining.js';
 import { assembleFeedRun, splitFeedRun, type FeedDestinationSnapshot } from './feed-snapshot.js';
 import type { MigrationImport, MigrationHistory } from '@freedms/shared';
 import { assertMigrationCommit, migrationHistoryEntry } from './repository.js';
@@ -15,7 +16,7 @@ import type { FeedConfig, FeedRun } from '@freedms/shared';
 import type { InventoryImport, AnalyticsRecord, QuickEntryUsage } from '@freedms/shared';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, ScanCommand, TransactWriteCommand, type TransactWriteCommandInput, type ScanCommandOutput } from '@aws-sdk/lib-dynamodb';
-import type { Customer, Lead, CrmEntity, User, Membership, OutboxEvent, Tenant, Vehicle, WebsiteSettings } from '@freedms/shared';
+import type { Customer, Deal, Lead, CrmEntity, User, Membership, OutboxEvent, Tenant, Vehicle, WebsiteSettings } from '@freedms/shared';
 import { assertBillingLink, type AssistantBillingLink, assertAssistantCommit, assertAssistantPlan, assertAssistantWaitlist, assertAssistantWaitlistRemoved, assertAssistantCycle, assertAssistantLedger, assertMcpGrant, assertIdea, assertMfa, assertWebhookEndpoint, assertFeedConfig, assertVehicleWrites, assertCrmWrites, assertEvent, assertScope, matches, commandSearchSelection, vehiclePage, leadPage, countLeads, serviceBoardKinds, serviceBoardSelection, salesReportSelection, forecastSelection, accountingBalanceSelection, type VehicleQuery, type LeadPage, type RepositoryFactory, type TenantRepository } from './repository.js';
 import { ApiError, conflict, requireId, requireCycleStart } from './errors.js';
 type AvailableRef = Pick<Vehicle, 'id' | 'createdAt'>;
@@ -925,6 +926,51 @@ export class DynamoRepositories implements RepositoryFactory {
         this.leadPageCache.set(key, page);
         if (this.leadPageCache.size > 4) this.leadPageCache.delete(this.leadPageCache.keys().next().value!);
         return structuredClone(page);
+      },
+      equityMining: query => {
+        const client = this.client, table = this.table;
+        // The primary keys have no status, customer, or date component.
+        // These queries still evaluate the tenant's matching kind prefixes.
+        async function* rows<T extends {tenantId: string}>(
+          prefix: string, fields: readonly (keyof T & string)[], status?: {operator: '=' | '<>'; value: string},
+        ) {
+          const names: Record<string, string> = {'#data': 'data'};
+          const projection = fields.map((field, i) => {
+            const alias = `#field${i}`;
+            names[alias] = field;
+            return `#data.${alias}`;
+          }).join(', ');
+          if (status) names['#status'] = 'status';
+          let cursor: Record<string, unknown> | undefined;
+          do {
+            const result = await client.send(new QueryCommand({TableName: table,
+              KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
+              ExpressionAttributeNames: names,
+              ExpressionAttributeValues: {':pk': PK, ':prefix': prefix, ...(status ? {':status': status.value} : {})},
+              ...(projection ? {ProjectionExpression: projection} : {}),
+              ...(status ? {FilterExpression: `#data.#status ${status.operator} :status`} : {}),
+              Limit: 100, ConsistentRead: true, ExclusiveStartKey: cursor}));
+            for (const item of result.Items ?? []) {
+              const row = item.data as T;
+              assertScope(tenantId, row);
+              yield row;
+            }
+            cursor = result.LastEvaluatedKey;
+          } while (cursor);
+        }
+        const scopedGet = async <T extends {tenantId: string}>(prefix: string, id: string) => {
+          const row = await get<T>(`${prefix}#${requireId(id)}`);
+          if (row) assertScope(tenantId, row);
+          return row;
+        };
+        return equityMining(query, {
+          deals: rows<Deal>('DEAL#', [], {operator: '=', value: 'sold'}),
+          leads: rows<EquityLead>('LEAD#', ['id', 'tenantId', 'customerId', 'createdAt']),
+          repairOrders: rows<EquityRepairOrder>('REPAIR-ORDER#', ['id', 'tenantId', 'customerId', 'createdAt', 'vehicleId', 'vehicleDescription', 'recommendations']),
+          appointments: rows<EquityAppointment>('SERVICE-APPOINTMENT#', ['tenantId', 'customerId', 'vehicleId', 'status', 'scheduledStart'], {operator: '<>', value: 'no-show'}),
+          customer: id => scopedGet<Customer>('CUSTOMER', id),
+          vehicle: id => scopedGet<Vehicle>('VEHICLE', id),
+        });
       },
       crmList: kind => listRows(`${kind.toUpperCase()}#`) as never,
       crmGet: (kind, id) => get<CrmEntity>(`${kind.toUpperCase()}#${requireId(id)}`) as never,
