@@ -279,6 +279,10 @@ the record on the Users screen.
 
 ![Inventory list with cover thumbnails and no-photo placeholders](docs/screenshots/inventory-list.png)
 
+**VIN scan** — the add-vehicle form scans the windshield or door-jamb barcode with the camera (BarcodeDetector on Android/desktop Chrome, a bundled ZXing reader on iOS). A read fills nothing until the dealer confirms it, and a read that fails the VIN check digit is rejected in the sheet while scanning continues. No camera or no permission falls back to photographing the plate and typing over it.
+
+![VIN scan sheet showing a read barcode and the confirm step](docs/screenshots/vin-scan-read.png)
+
 **Vehicle photos** — upload JPEG, PNG, or WebP files, add photos by URL, and set the cover. The cover leads the inventory list, dealer site, and Facebook feed.
 
 ![Vehicle detail with an uploaded cover photo and photo controls](docs/screenshots/vehicle-photos.png)

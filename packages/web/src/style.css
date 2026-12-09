@@ -440,3 +440,15 @@ body.assistant-dock-open #assistant-tray{transform:translateX(0);visibility:visi
 .capture-items textarea { width:100%; }
 a[data-offline-disabled] { opacity:.55; cursor:not-allowed; }
 @media(max-width:760px) { #capture-banner:not([hidden]) { margin-left:0; padding:10px 18px; } }
+
+/* VIN scanner sheet (#276): bottom-anchored camera sheet over the vehicle
+   form. The video is the viewfinder; the confirm block never shows until a
+   check-digit-valid read is in hand. */
+.vin-scan-overlay { position: fixed; inset: 0; z-index: 80; background: rgba(4, 17, 26, .55); display: flex; align-items: flex-end; justify-content: center; }
+.vin-scan-sheet { background: #fff; color: #12242f; width: 100%; max-width: 430px; max-height: 92dvh; overflow-y: auto; border-radius: 16px 16px 0 0; padding: 20px 20px calc(20px + env(safe-area-inset-bottom)); }
+.vin-scan-sheet h2 { margin: 0 0 12px; font-size: 1.05rem; }
+.vin-scan-video, .vin-scan-photo { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; background: #0B1F2C; border-radius: 10px; }
+.vin-scan-status { margin: 12px 0 0; }
+.vin-scan-value { font-size: 1.25rem; font-weight: 700; letter-spacing: .06em; overflow-wrap: anywhere; margin: 6px 0 10px; }
+.vin-scan-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+@media (min-width: 761px) { .vin-scan-overlay { align-items: center; } .vin-scan-sheet { border-radius: 16px; } }
