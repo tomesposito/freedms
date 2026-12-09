@@ -1,4 +1,4 @@
-import type { CaptureItem, CaptureStore } from './capture-queue';
+import type { CaptureRecord, CaptureStore } from './capture-queue';
 
 const storeName = 'items';
 
@@ -21,7 +21,7 @@ export function indexedCaptureStore(factory: IDBFactory): CaptureStore {
   return {
     async list() {
       const db = await open();
-      return new Promise<CaptureItem[]>((resolve, reject) => {
+      return new Promise<CaptureRecord[]>((resolve, reject) => {
         const transaction = db.transaction(storeName, 'readonly');
         const request = transaction.objectStore(storeName).getAll();
         transaction.oncomplete = () => resolve(request.result);

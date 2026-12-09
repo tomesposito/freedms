@@ -1,5 +1,6 @@
+import { requestCapture } from './capture-request';
 import { belongs, type CaptureAck, type CaptureItem, type CaptureTarget } from './capture-queue';
-import { bindCaptureQueue, bindNoteCapture, hasCaptureWork, localLeadTarget, noteCaptureHtml, offlineQueueHtml, paint as paintCapture, setCaptureSession, syncCapture, warnAndSignOut } from './capture-ui';
+import { bindCaptureQueue, bindNoteCapture, hasCaptureWork, localLeadTarget, noteCaptureHtml, offlineQueueHtml, paint as paintCapture, pauseCapture, resumeCapture, setCaptureSession, syncCapture, warnAndSignOut } from './capture-ui';
 import { hydrateStaffPhotos, inventoryPhoto, mountVehiclePhotos, vehiclePhotosCard } from './vehicle-photos';
 import { analyticsRoute } from './lot-analytics';
 import { reconBoardRoute } from './recon-board';
@@ -35,12 +36,12 @@ import { fiRoute } from './fi';
 import { feedRoute } from './feed';
 import { importRoute } from './import';
 import { migrationRoute } from './migration';
-import { bindDraftOutcome, quickEntryCard, bindQuickEntry, takeVehicleDraft, takeVehicleDraftPhoto, fillDraft, reviewNote, clearDrafts } from './quick-entry';
+import { bindDraftOutcome, quickEntryCard, bindQuickEntry, takeVehicleDraft, takeVehicleDraftPhoto, fillDraft, reviewNote, clearDrafts, paintQuickEntryConnection } from './quick-entry';
 import { reportsRoute } from './reports';
 import { jacketRoute } from './jacket';
 import { dealsRoute } from './desking';
 import { crmRoute } from './crm';
-import { vehicleStatuses, type ApiEnvelope, type DecodedVin, type ReconStep, type Session, type User, type VehicleInput, type VehicleView } from '@freedms/shared';
+import { vehicleStatuses, type ApiEnvelope, type DecodedVin, type LeadView, type ReconStep, type Session, type User, type VehicleInput, type VehicleView } from '@freedms/shared';
 import { cents, currency, escapeHtml as e } from './format';
 import { mountLogin } from './login';
 import { authFlow, cognito, storeTokens, freshToken, refreshSession, clearSession, finishSignIn, getToken, tokenPrincipal, tokenExpired, sessionEpoch, localMode, setToken, signIn, signOut, onSharedSessionChange } from './auth';
@@ -85,11 +86,12 @@ function cachedSession(): Session | undefined {
   } catch { /* The live session will repopulate these identity fields. */ }
 }
 
-function adoptSession(next: Session): void {
+function adoptSession(next: Session, paused = false): void {
   session = next;
   rememberSession();
   const epoch = sessionEpoch();
-  setCaptureSession(next, sendCapture, () => epoch === sessionEpoch() && identityMatches(next.principal));
+  const active = () => session === next && epoch === sessionEpoch() && identityMatches(next.principal);
+  setCaptureSession(next, item => sendCapture(item, active), active, paused);
 }
 
 function closeSession(): void {
@@ -100,26 +102,8 @@ function closeSession(): void {
   clearDrafts();
 }
 
-async function captureRequest<T>(owner: Session['principal'] | CaptureItem, path: string, body: object, method = 'POST'): Promise<T> {
-  const epoch = sessionEpoch();
-  const expires = (token: string | null) => !token || tokenExpired(token);
-  const paused = () => Object.assign(new Error('Sign in to sync work on this phone.'), {status: 401});
-  if (expires(getToken()) && !localMode) await refreshSession();
-  for (let attempt = 0; attempt < 2; attempt++) {
-    if (!navigator.onLine) throw new Error('Needs a connection — sync is online-only.');
-    const token = getToken(), principal = tokenPrincipal(token);
-    if (!principal || !belongs(owner, principal) || epoch !== sessionEpoch() || expires(token)) throw paused();
-    const response = await fetchWithRetry(`${base}${path}`, {method, headers: {
-      'content-type': 'application/json', authorization: `Bearer ${token}`,
-    }, ...(method === 'POST' ? {body: JSON.stringify(body)} : {}), signal: AbortSignal.timeout(30000)});
-    if (response.status === 401 && attempt === 0 && !localMode && await refreshSession()) continue;
-    if (response.status === 401) throw paused();
-    const result = await response.json() as ApiEnvelope<T>;
-    if ('error' in result) throw Object.assign(new Error(result.error.message), {status: response.status, code: result.error.code});
-    if (response.status !== (method === 'POST' ? 201 : 200)) throw new Error('The server has not confirmed this request yet.');
-    return result.data;
-  }
-  throw paused();
+function captureRequest<T>(owner: Session['principal'] | CaptureItem, path: string, body: object, method = 'POST', active?: () => boolean): Promise<T> {
+  return requestCapture(base, owner, path, body, method, active);
 }
 
 function notePath(target: CaptureTarget): string {
@@ -131,12 +115,18 @@ function noteBody(target: CaptureTarget, summary: string, timestamp: string) {
   return {summary, timestamp, ...(target.kind === 'vehicle' ? {} : {type: 'note', ...(target.kind === 'lead-capture' ? {targetIsCapture: true} : {})})};
 }
 
-async function sendCapture(item: CaptureItem): Promise<CaptureAck> {
+async function sendCapture(item: CaptureItem, active: () => boolean): Promise<CaptureAck> {
   const captureOwner = {tenantId: item.tenantId, userId: item.userId};
   const data = {captureId: item.captureId, captureOwner};
   return item.kind === 'lead'
-    ? captureRequest(item, '/leads', {...item.payload, ...data, capturedAt: item.capturedAt})
-    : captureRequest(item, notePath(item.target), {...noteBody(item.target, item.payload.summary, item.capturedAt), ...data});
+    ? captureRequest(item, '/leads', {...item.payload, ...data, capturedAt: item.capturedAt}, 'POST', active)
+    : captureRequest(item, notePath(item.target), {...noteBody(item.target, item.payload.summary, item.capturedAt), ...data}, 'POST', active);
+}
+
+function sendOnlineLead(owner: Session['principal'], payload: object) {
+  return captureRequest<{lead: LeadView; duplicateCustomerIds: string[]}>(owner, '/leads', {
+    ...payload, captureOwner: {tenantId: owner.tenantId, userId: owner.userId},
+  });
 }
 
 async function sendOnlineNote(target: CaptureTarget, summary: string): Promise<void> {
@@ -154,8 +144,8 @@ function signInForCapture(): void {
 }
 
 function onlineControls(): void {
-  for (const control of app.querySelectorAll<HTMLElement>('.app-main button, .app-main input[type=file], [data-recon-owner], .app-main a.button')) {
-    if (control.closest('[data-offline-action], #capture-items, .load-error') ||
+  for (const control of app.querySelectorAll<HTMLElement>('.app-main button, .app-main input[type=file], .app-main select, .app-main [data-setting], .app-main a.button')) {
+    if (control.closest('[data-offline-action], #capture-items, .load-error, #quick-entry') ||
       control.matches('#capture-sync, #capture-signin, #command-prompt, #retry-load') ||
       control.getAttribute('href') === '#/leads/new' ||
       control.matches('a.back')) continue;
@@ -176,6 +166,13 @@ function onlineControls(): void {
     }
   }
 }
+app.addEventListener('submit', event => {
+  const form = event.target as HTMLFormElement;
+  if (!navigator.onLine && form.closest('.app-main') && !form.closest('[data-offline-action], .load-error, #quick-entry')) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+}, true);
 app.addEventListener('click', event => {
   if ((event.target as Element).closest('a[data-offline-disabled]')) {
     event.preventDefault();
@@ -210,7 +207,7 @@ async function apiEnvelope<T>(path: string, method = 'GET', body?: unknown, retr
 async function handleSessionExpiry(): Promise<void> {
   const current = session;
   if (current && await hasCaptureWork()) {
-    if (session === current) void syncCapture('automatic');
+    if (session === current) pauseCapture();
   } else if (session === current) {
     clearSession();
   }
@@ -534,8 +531,7 @@ async function route(): Promise<void> {
     else if (parts[0] === 'feeds') await feedRoute({api, download, shell, flash, current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'});
     else if (parts[0] === 'accounting') await accountingRoute(parts, {api, shell, flash, current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'});
     else if (parts[0] === 'fi-products') await fiRoute({api, shell, flash, current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'});
-    else if (parts[0] === 'leads') await crmRoute(parts, {api, apiEnvelope, shell, flash, sendOnlineNote, current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'});
-    else if (parts[0] === 'equity') await crmRoute(parts, {api, apiEnvelope, shell, flash, sendOnlineNote, current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'});
+    else if (parts[0] === 'leads' || parts[0] === 'equity') await crmRoute(parts, {api, apiEnvelope, shell, flash, sendOnlineNote, sendOnlineLead: sendOnlineLead.bind(null, session.principal), current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'});
     else if (parts[0] === 'new') await form(undefined, sequence);
     else if (parts[0] === 'vehicles' && parts[1]) { if (parts[2] === 'edit') await form(parts[1], sequence); else await detail(parts[1], sequence); }
     else await list(sequence);
@@ -566,7 +562,8 @@ async function start(): Promise<void> {
       catch (error) {
         if (!saved || ((error as {status?: number}).status !== 401 && navigator.onLine)) throw error;
         if (navigator.onLine) {
-          adoptSession(saved);
+          if (!identityMatches(saved.principal)) return;
+          adoptSession(saved, true);
           if (!(await hasCaptureWork())) { closeSession(); clearSession(); await login(); return; }
           history.replaceState(null, '', '#/capture');
           await route();
@@ -588,6 +585,7 @@ onSharedSessionChange(kind => {
   if (mcpOAuth || !session) return;
   if (kind === 'signed-out') { closeSession(); void login(); }
   else if (kind === 'account-changed') { closeSession(); void start(); }
+  else if (identityMatches(session.principal) && !tokenExpired(getToken() ?? '')) resumeCapture();
 });
 window.addEventListener('hashchange', () => { if (!mcpOAuth) void route(); });
 if (mcpOAuth) void import('./mcp-oauth').then(({mountMcpOAuth}) => mountMcpOAuth(app, cognito));
@@ -606,12 +604,12 @@ function refreshCapturePolicy(): void {
     current.offlineCaptureEnabled = next.offlineCaptureEnabled;
     rememberSession();
     paintCapture();
-  }).catch(() => {});
+  }).catch(error => { if (session === current && (error as {status?: number}).status === 401) pauseCapture(); });
 }
 window.addEventListener('online', () => {
-  onlineControls(); paintCapture(); void syncCapture('automatic'); refreshCapturePolicy();
+  onlineControls(); paintQuickEntryConnection(); paintCapture(); void syncCapture('automatic'); refreshCapturePolicy();
 });
-window.addEventListener('offline', () => { onlineControls(); paintCapture(); });
+window.addEventListener('offline', () => { onlineControls(); paintQuickEntryConnection(); paintCapture(); });
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) { void syncCapture('automatic'); refreshCapturePolicy(); }
 });

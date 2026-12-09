@@ -1,5 +1,5 @@
 import type { Session } from '@freedms/shared';
-import { captureBanner, captureOff, CaptureQueue, type CaptureAck, type CaptureDraft, type CaptureItem, type CaptureTarget } from './capture-queue';
+import { captureBanner, captureOff, nextCaptureAttempt, CaptureQueue, type CaptureAck, type CaptureDraft, type CaptureItem, type CaptureReceipt, type CaptureStore, type CaptureTarget } from './capture-queue';
 import { indexedCaptureStore } from './capture-store';
 import { escapeHtml as e } from './format';
 
@@ -7,7 +7,7 @@ export const leadSavedOnPhone = "Saved on this phone. It will appear in Leads wh
 let session: Session | undefined;
 let queue: CaptureQueue | undefined;
 let items: CaptureItem[] = [];
-let receipts: {leadId: string; duplicates: number}[] = [];
+let receipts: CaptureReceipt[] = [];
 let syncedUntil = 0;
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
 let storageError = '';
@@ -20,7 +20,7 @@ let syncAfterCapture = false;
 
 type Send = (item: CaptureItem) => Promise<CaptureAck>;
 
-export function setCaptureSession(next: Session | undefined, send?: Send, active?: () => boolean): void {
+export function setCaptureSession(next: Session | undefined, send?: Send, active?: () => boolean, paused = false, store?: CaptureStore): void {
   session = next;
   queue = undefined;
   items = [];
@@ -35,22 +35,35 @@ export function setCaptureSession(next: Session | undefined, send?: Send, active
     changes = new BroadcastChannel('freedms-capture');
     changes.onmessage = () => { void update(); };
   }
-  if (typeof indexedDB === 'undefined') { storageError = 'This browser cannot save work on this phone.'; paint(); return; }
-  const current: CaptureQueue = new CaptureQueue(indexedCaptureStore(indexedDB), next.principal, send, () => {
+  if (!store && typeof indexedDB === 'undefined') { storageError = 'This browser cannot save work on this phone.'; paint(); return; }
+  const current: CaptureQueue = new CaptureQueue(store ?? indexedCaptureStore(indexedDB), next.principal, send, () => {
     changes?.postMessage('changed');
     void update();
-  }, (item, ack) => {
+  }, item => {
     if (queue !== current) return;
     syncedUntil = Date.now() + 3500;
-    if (ack.lead) receipts.push({leadId: ack.lead.id, duplicates: ack.duplicateCustomerIds?.length ?? 0});
     const note = document.querySelector<HTMLFormElement>('#capture-note');
     if (item.kind === 'note' && note?.dataset.target === `${item.target.kind}:${item.target.id}`) {
       note.querySelector('[data-capture-status]')!.textContent = 'Note synced.';
     }
   }, () => queue === current && active());
+  if (paused) current.pause();
   queue = current;
   void update();
-  void syncCapture('open');
+  if (!paused) void syncCapture('open');
+}
+
+export function pauseCapture(): void {
+  queue?.pause();
+  paint();
+  void update();
+}
+
+export function resumeCapture(): void {
+  if (!queue?.signInNeeded || !queue.isActive) return;
+  queue.resume();
+  paint();
+  void syncCapture('automatic');
 }
 
 export async function hasCaptureWork(): Promise<boolean> {
@@ -64,10 +77,12 @@ export function offlineCaptureEnabled(): boolean { return session?.offlineCaptur
 async function update(): Promise<void> {
   const current = queue, before = ++updates;
   if (!current) return;
+  let deadline = Infinity;
   try {
-    const next = await current.list();
+    const next = await current.snapshot();
+    deadline = await nextCaptureAttempt(next.items);
     if (current !== queue || before !== updates) return;
-    items = next;
+    ({items, receipts} = next);
     storageError = '';
   } catch {
     if (current !== queue || before !== updates) return;
@@ -75,12 +90,10 @@ async function update(): Promise<void> {
   }
   paint();
   clearTimeout(retryTimer);
-  if (!navigator.onLine || current.syncing || current.signInNeeded || document.hidden) return;
-  const time = Math.min(...items.filter(item => item.state !== 'attention' && item.nextAttempt > Date.now()).map(item => item.nextAttempt));
-  // Skip a blocked item's old retry deadline once it is due. The head of its
-  // target will wake the queue when it becomes eligible.
-  const wake = Math.min(time, syncedUntil > Date.now() ? syncedUntil : Infinity);
-  if (Number.isFinite(wake)) retryTimer = setTimeout(() => { paint(); void syncCapture('automatic'); }, Math.max(0, wake - Date.now()));
+  if (!navigator.onLine || !current.isActive || current.syncing || current.signInNeeded || document.hidden) return;
+  const now = Date.now();
+  const wake = Math.min(deadline, syncedUntil > now ? syncedUntil : Infinity);
+  if (Number.isFinite(wake)) retryTimer = setTimeout(() => { paint(); void syncCapture('automatic'); }, Math.max(0, wake - now));
 }
 
 export async function syncCapture(trigger: 'open' | 'manual' | 'automatic'): Promise<void> {
@@ -100,14 +113,14 @@ export async function syncCapture(trigger: 'open' | 'manual' | 'automatic'): Pro
   }
 }
 
-export async function captureWork(draft: CaptureDraft, firstNote?: string): Promise<void> {
+export async function captureWork(draft: CaptureDraft, firstNote?: string, captureId?: string): Promise<void> {
   if (!offlineCaptureEnabled()) throw new Error(captureOff);
   if (!queue) throw new Error('Work cannot be saved on this phone right now.');
   if (!persistenceRequested) {
     persistenceRequested = true;
     void navigator.storage?.persist?.().catch(() => {});
   }
-  try { await queue.add(draft, firstNote); }
+  try { await queue.add(draft, firstNote, captureId); }
   catch (error) {
     if (error instanceof DOMException) throw new Error('This phone could not save the work. Free some space and try again.');
     throw error;
@@ -142,9 +155,9 @@ export function bindCaptureQueue(signIn: () => void): void {
   document.querySelector('#capture-sync')?.addEventListener('click', () => { void syncCapture('manual'); });
   document.querySelector('#capture-signin')?.addEventListener('click', signIn);
   document.querySelector('#capture-items')?.addEventListener('click', event => {
-    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-discard]');
-    if (!button || !window.confirm('Discard this work from this phone?')) return;
-    void queue?.discard(button.dataset.discard!).catch(() => { storageError = 'This work could not be discarded. Try again.'; paint(); });
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-discard], button[data-dismiss-receipt]');
+    if (!button || (button.dataset.discard && !window.confirm('Discard this work from this phone?'))) return;
+    void queue?.discard((button.dataset.discard ?? button.dataset.dismissReceipt)!).catch(() => { storageError = 'This work could not be discarded. Try again.'; paint(); });
   });
   paint();
   void update();
@@ -198,7 +211,7 @@ export function paint(): void {
   const banner = document.querySelector<HTMLAnchorElement>('#capture-banner');
   if (banner) {
     banner.textContent = storageError || captureBanner(online, enabled, items, !!queue?.syncing, syncedUntil > Date.now(), !!queue?.signInNeeded)
-      || (receipts.some(receipt => receipt.duplicates > 0) ? 'Possible duplicate customer. Review synced leads.' : '');
+      || (receipts.some(receipt => receipt.duplicates > 0) ? 'Possible duplicate customer. Review synced leads.' : receipts.length ? 'View synced leads.' : '');
     banner.hidden = !session || !banner.textContent;
     banner.classList.toggle('capture-synced', banner.textContent === 'All synced.');
     banner.classList.toggle('capture-attention', items.some(item => item.state === 'attention'));
@@ -209,7 +222,7 @@ export function paint(): void {
   if (body) {
     const html = `${!enabled ? `<p>${captureOff}</p>` : ''}${storageError ? `<p role="alert">${e(storageError)}</p>` : ''}
       ${items.length ? `<ul class="capture-items">${items.map(captureItemHtml).join('')}</ul>` : '<p>No work is waiting on this phone.</p>'}
-      ${receipts.length ? `<h2>Synced leads</h2><ul>${receipts.map(receipt => `<li><a href="#/leads/${e(receipt.leadId)}">View synced lead</a>${receipt.duplicates ? ' · Possible duplicate customer. Review before contacting them.' : ''}</li>`).join('')}</ul>` : ''}`;
+      ${receipts.length ? `<h2>Synced leads</h2><ul>${receipts.map(receipt => `<li><a href="#/leads/${e(receipt.leadId)}">View synced lead</a>${receipt.duplicates ? ' · Possible duplicate customer. Review before contacting them.' : ''} <button type="button" data-dismiss-receipt="${e(receipt.captureId)}">Dismiss</button></li>`).join('')}</ul>` : ''}`;
     if (body.dataset.rendered !== html) { body.innerHTML = html; body.dataset.rendered = html; }
   }
   const sync = document.querySelector<HTMLButtonElement>('#capture-sync');

@@ -1,14 +1,20 @@
-import { test } from 'node:test';
+import { createHash } from 'node:crypto';
+import type { Session } from '@freedms/shared';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { captureBanner, captureCapacity, CaptureQueue, type CaptureDraft, type CaptureItem, type CaptureStore } from '../src/capture-queue.js';
-import { captureItemHtml, signOutWarning, warnAndSignOut } from '../src/capture-ui.js';
+import { captureBanner, captureCapacity, CaptureQueue, nextCaptureAttempt, type CaptureDraft, type CaptureItem, type CaptureRecord, type CaptureStore } from '../src/capture-queue.js';
+import { captureItemHtml, captureWork, hasCaptureWork, resumeCapture, setCaptureSession, signOutWarning, syncCapture, warnAndSignOut } from '../src/capture-ui.js';
+import { fetchWithRetry } from '../src/api-client.js';
+import { requestCapture } from '../src/capture-request.js';
+import { EPOCH_KEY, setToken } from '../src/auth.js';
+import { bindQuickEntry, paintQuickEntryConnection } from '../src/quick-entry.js';
 import { trayHtml } from '../src/assistant.js';
 
 const owner = {tenantId: 'demo', userId: 'sales'};
 const note = (id: string, summary = id): CaptureDraft => ({kind: 'note', label: id,
   target: {kind: 'vehicle', id, label: id}, payload: {summary}});
 function memoryStore(): CaptureStore {
-  const records = new Map<string, CaptureItem>();
+  const records = new Map<string, CaptureRecord>();
   const list = () => structuredClone([...records.values()]);
   return {
     list: async () => list(),
@@ -133,7 +139,7 @@ test('banner states, capture-off copy, sign-out warning, and offline assistant l
   const store = memoryStore();
   const queue = new CaptureQueue(store, owner, async item => ({captureId: item.captureId}), () => {}, () => {}, () => true);
   await queue.add(note('A'));
-  const [item] = await store.list();
+  const [item] = await queue.list();
   assert.equal(captureBanner(false, true, [item], false, false, false), "You're offline. New work is saved on this phone and will sync. 1 waiting");
   assert.equal(captureBanner(true, true, [item], true, false, false), 'Back online. Syncing 1 items…');
   assert.equal(captureBanner(true, true, [], false, true, false), 'All synced.');
@@ -144,14 +150,11 @@ test('banner states, capture-off copy, sign-out warning, and offline assistant l
   assert.equal(signOutWarning(2), "2 items on this phone haven't synced — they'll stay here and sync when you sign in again");
   assert.match(trayHtml('offline'), /the assistant is online-only/);
   assert.match(trayHtml('offline'), /type="submit" disabled/);
-  let signedOut = 0;
-  await Promise.all([warnAndSignOut(() => { signedOut++; }), warnAndSignOut(() => { signedOut++; })]);
-  assert.equal(signedOut, 1);
 });
 
 test('IndexedDB wrapper opens the capture database, awaits commit, and rolls back a rejected edit', async () => {
   const {indexedCaptureStore} = await import('../src/capture-store.js');
-  const records = new Map<string, CaptureItem>();
+  const records = new Map<string, CaptureRecord>();
   let opens = 0, committed = 0;
   const database = {
     createObjectStore(name: string, options: object) {
@@ -181,7 +184,7 @@ test('IndexedDB wrapper opens the capture database, awaits commit, and rolls bac
               });
               return request;
             },
-            put: (item: CaptureItem) => pending.set(item.captureId, item),
+            put: (item: CaptureRecord) => pending.set(item.captureId, item),
             delete: (id: string) => pending.delete(id),
           };
         },
@@ -204,10 +207,221 @@ test('IndexedDB wrapper opens the capture database, awaits commit, and rolls bac
   assert.equal(committed, 1);
   const reopened = indexedCaptureStore(factory);
   const [item] = await reopened.list();
+  assert.ok(item.kind === 'note');
   assert.equal(item.payload.summary, 'A');
   await assert.rejects(reopened.edit(() => { throw new Error('Queue full'); }), /Queue full/);
   assert.equal(committed, 1);
   assert.deepEqual(await reopened.list(), [item]);
   await q.sync('manual');
   assert.deepEqual(await reopened.list(), []);
+});
+
+function captureBrowser(t: TestContext) {
+  const network = {onLine: false};
+  const banner = {textContent: '', hidden: true, classList: {toggle() {}}};
+  const alerts: string[] = [];
+  const storage = new Map<string, string>();
+  const globals = {
+    navigator: network,
+    document: {hidden: false, querySelector: (selector: string) => selector === '#capture-banner' ? banner : null},
+    window: {alert: (message: string) => alerts.push(message)},
+    BroadcastChannel: undefined,
+    localStorage: {getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key)},
+  };
+  for (const [key, value] of Object.entries(globals)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, {configurable: true, value});
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, key, previous);
+      else Reflect.deleteProperty(globalThis, key);
+    });
+  }
+  return {network, alerts, banner, storage};
+}
+
+function captureSession(identity = owner, offlineCaptureEnabled = true): Session {
+  return {principal: {...identity, role: 'staff'}, user: null, mfaEnabled: false, offlineCaptureEnabled};
+}
+
+test('sign-out warns once, preserves captured work, and seals it from the next account', async t => {
+  const {alerts} = captureBrowser(t);
+  const store = memoryStore();
+  const send = async () => { throw new Error('Unexpected send'); };
+  setCaptureSession(captureSession(), send, () => true, false, store);
+  await captureWork(note('A'));
+  let signedOut = 0;
+  const signOut = () => { signedOut++; setCaptureSession(undefined); };
+  await Promise.all([warnAndSignOut(signOut), warnAndSignOut(signOut)]);
+  assert.deepEqual(alerts, [signOutWarning(1)]);
+  assert.equal(signedOut, 1);
+  assert.equal((await store.list()).length, 1);
+  setCaptureSession(captureSession({...owner, userId: 'other'}), send, () => true, false, store);
+  assert.equal(await hasCaptureWork(), false);
+  setCaptureSession(captureSession(), send, () => true, false, store);
+  assert.equal(await hasCaptureWork(), true);
+  setCaptureSession(undefined);
+});
+
+test('capture-off blocks new work while the existing queue drains', async t => {
+  const {network} = captureBrowser(t);
+  const store = memoryStore();
+  const delivered: string[] = [];
+  const send = async (item: CaptureItem) => {
+    delivered.push(item.label);
+    return {captureId: item.captureId};
+  };
+  const session = captureSession();
+  setCaptureSession(session, send, () => true, false, store);
+  await captureWork(note('Existing'));
+  session.offlineCaptureEnabled = false;
+  await assert.rejects(captureWork(note('New')), /Offline capture is off/);
+  network.onLine = true;
+  await syncCapture('automatic');
+  assert.deepEqual(delivered, ['Existing']);
+  assert.deepEqual(await store.list(), []);
+  setCaptureSession(undefined);
+});
+
+test('an expired startup session prompts with all work in backoff and resumes after refresh', async t => {
+  const {network, banner} = captureBrowser(t);
+  const store = memoryStore();
+  setCaptureSession(captureSession(), async () => { throw new Error('Connection dropped'); }, () => true, false, store);
+  await captureWork(note('A'));
+  network.onLine = true;
+  await syncCapture('automatic');
+  const send = async (item: CaptureItem) => ({captureId: item.captureId});
+  setCaptureSession(captureSession(), send, () => true, true, store);
+  await syncCapture('manual');
+  assert.match(banner.textContent, /Sign in to sync/);
+  assert.equal((await store.list()).length, 1);
+  resumeCapture();
+  // Allow the automatic run to skip the item still in backoff.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.doesNotMatch(banner.textContent, /Sign in to sync/);
+  await syncCapture('manual');
+  assert.deepEqual(await store.list(), []);
+  setCaptureSession(undefined);
+});
+
+const sessionToken = (userId: string, tenantId = owner.tenantId) =>
+  `x.${Buffer.from(JSON.stringify({sub: userId, 'custom:tenant_id': tenantId, exp: Date.now() / 1000 + 3600})).toString('base64url')}.x`;
+
+test('a queued POST waiting for a slot cannot send after the epoch or owner changes', async t => {
+  const {network, storage} = captureBrowser(t);
+  network.onLine = true;
+  for (const change of [
+    () => storage.set(EPOCH_KEY, '1'),
+    () => setToken(sessionToken('other')),
+    () => setToken(sessionToken(owner.userId, 'other-tenant')),
+  ]) {
+    setToken(sessionToken(owner.userId));
+    const epoch = storage.get(EPOCH_KEY);
+    const store = memoryStore();
+    const queue = new CaptureQueue(store, owner, item =>
+      requestCapture('/api', item, '/vehicles/A/notes', {}, 'POST', () => storage.get(EPOCH_KEY) === epoch),
+    () => {}, () => {}, () => true);
+    await queue.add(note('A'));
+    let release!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    const holder = async () => { await waiting; return new Response(); };
+    const slots = [fetchWithRetry('/held', {}, {fetch: holder}), fetchWithRetry('/held', {}, {fetch: holder})];
+    const realFetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected POST'); });
+    try {
+      const sync = queue.sync('manual');
+      await new Promise(resolve => setImmediate(resolve));
+      const [item] = await queue.list();
+      assert.equal(item.state, 'syncing');
+      change();
+      release();
+      await Promise.all([...slots, sync]);
+      assert.equal(realFetch.mock.callCount(), 0);
+      assert.equal((await queue.list())[0].attempts, 0);
+      assert.equal(queue.signInNeeded, true);
+    } finally { release(); realFetch.mock.restore(); }
+  }
+});
+
+test('a transient response is not retried after the session epoch changes', async t => {
+  const {network, storage} = captureBrowser(t);
+  network.onLine = true;
+  setToken(sessionToken(owner.userId));
+  const request = t.mock.method(globalThis, 'fetch', async () => {
+    storage.set(EPOCH_KEY, '1');
+    return new Response(null, {status: 503, headers: {'Retry-After': '0'}});
+  });
+  await assert.rejects(requestCapture('/api', owner, '/notes', {}), {status: 401});
+  assert.equal(request.mock.callCount(), 1);
+});
+
+test('a backed-off capture-ID note blocks later notes on the resolved lead and keeps its due deadline', async () => {
+  let now = 1000;
+  const store = memoryStore();
+  const captureId = crypto.randomUUID();
+  const leadId = createHash('sha256').update(JSON.stringify([owner.tenantId, owner.userId, captureId])).digest('hex');
+  const sent: string[] = [];
+  const queue = new CaptureQueue(store, owner, async item => {
+    sent.push(item.label);
+    if (item.kind === 'lead') return {captureId: item.captureId, lead: {id: leadId}, duplicateCustomerIds: ['match']};
+    if (item.target.kind === 'lead-capture' && now === 1000) throw new Error('Offline');
+    return {captureId: item.captureId};
+  }, () => {}, () => {}, () => true, () => now);
+  await queue.add({kind: 'lead', target: null, payload: {private: 'Customer fields'}, label: 'Lead'}, 'First', captureId);
+  await queue.sync('automatic');
+  await queue.add({kind: 'note', target: {kind: 'lead', id: leadId, label: 'Lead'}, payload: {summary: 'Second'}, label: 'Second'});
+  await queue.sync('automatic');
+  assert.deepEqual(sent, ['Lead', 'Lead']);
+  const [first] = await queue.list();
+  now = first.nextAttempt + 1;
+  assert.equal(await nextCaptureAttempt(await queue.list()), first.nextAttempt);
+  await queue.sync('automatic');
+  assert.deepEqual(sent, ['Lead', 'Lead', 'Lead', 'Second']);
+  const reopen = (identity = owner) => new CaptureQueue(store, identity, async () => { throw new Error('Unexpected send'); },
+    () => {}, () => {}, () => true);
+  assert.deepEqual(await reopen().snapshot(), {items: [], receipts: [{...owner, kind: 'receipt', captureId, leadId, duplicates: 1}]});
+  const outsider = reopen({...owner, tenantId: 'other'});
+  assert.deepEqual(await outsider.snapshot(), {items: [], receipts: []});
+  await outsider.discard(captureId);
+  assert.equal((await reopen().snapshot()).receipts.length, 1);
+  await reopen().discard(captureId);
+  assert.deepEqual(await store.list(), []);
+});
+
+test('Quick Entry switches to plain offline copy while open and never sends offline', async t => {
+  const {network} = captureBrowser(t);
+  const message = {textContent: ''};
+  const textarea = {disabled: true, value: 'Customer details'};
+  const button = {disabled: true};
+  let submit!: (event: {preventDefault: () => void}) => void;
+  const form = {
+    querySelector: (selector: string) => selector === 'textarea' ? textarea : button,
+    addEventListener: (_event: string, listener: typeof submit) => { submit = listener; },
+  };
+  const panel = {isConnected: true, innerHTML: '', querySelector: (selector: string) => {
+    if (selector === 'form') return form;
+    if (selector === '[role=status]') return message;
+    return null;
+  }};
+  t.mock.method(document, 'querySelector', () => panel);
+  const calls: string[] = [];
+  await bindQuickEntry('lead', async <T>(path: string) => {
+    calls.push(path);
+    return {configured: true, vision: false} as T;
+  }, () => panel.isConnected);
+  assert.match(message.textContent, /Needs a connection/);
+  assert.deepEqual(calls, []);
+  network.onLine = true;
+  paintQuickEntryConnection();
+  await Promise.resolve();
+  assert.match(message.textContent, /Create a draft/);
+  assert.equal(button.disabled, false);
+  network.onLine = false;
+  paintQuickEntryConnection();
+  assert.match(message.textContent, /Needs a connection/);
+  assert.equal(button.disabled, true);
+  assert.equal(textarea.disabled, true);
+  submit({preventDefault() {}});
+  assert.deepEqual(calls, ['/quick-entry/status']);
+  panel.isConnected = false;
 });

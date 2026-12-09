@@ -8,9 +8,14 @@ export type CaptureItem = CaptureDraft & CaptureOwner & {
   state: 'waiting' | 'syncing' | 'attention'; attempts: number; nextAttempt: number;
   lastError?: string; lease?: string;
 };
+export type CaptureReceipt = CaptureOwner & {
+  kind: 'receipt'; captureId: string; leadId: string; duplicates: number;
+};
+export type CaptureRecord = CaptureItem | CaptureReceipt;
+
 export interface CaptureStore {
-  list(): Promise<CaptureItem[]>;
-  edit<T>(change: (items: CaptureItem[]) => {result: T; put?: CaptureItem[]; remove?: string[]}): Promise<T>;
+  list(): Promise<CaptureRecord[]>;
+  edit<T>(change: (items: CaptureRecord[]) => {result: T; put?: CaptureRecord[]; remove?: string[]}): Promise<T>;
 }
 export interface CaptureAck { captureId: string; lead?: {id: string}; duplicateCustomerIds?: string[] }
 export const captureOff = 'Offline capture is off for this workspace.';
@@ -29,9 +34,36 @@ export function captureCapacity(items: CaptureItem[], additional: CaptureItem[])
   }
 }
 
-function targetKey(item: CaptureItem): string {
-  if (item.kind === 'lead' && !item.target) return `lead-capture:${item.captureId}`;
-  return `${item.target!.kind}:${item.target!.id}`;
+async function targetKey(item: CaptureItem): Promise<string> {
+  if (item.target?.kind === 'vehicle') return `vehicle:${item.target.id}`;
+  if (item.target?.kind === 'lead') return `lead:${item.target.id}`;
+  // Match the server's captureKey, including for previously stored notes
+  // whose parent lead was acknowledged before this version of the app.
+  const captureId = item.target?.id ?? item.captureId;
+  const source = new TextEncoder().encode(JSON.stringify([item.tenantId, item.userId, captureId]));
+  const hash = await crypto.subtle.digest('SHA-256', source);
+  const id = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+  return `lead:${id}`;
+}
+
+async function eligibleHeads(items: CaptureItem[]): Promise<Map<string, CaptureItem>> {
+  const keys = await Promise.all(items.map(targetKey));
+  const heads = new Map<string, CaptureItem>();
+  const parents = new Set(items.filter(item => item.kind === 'lead').map(item => item.captureId));
+  items.forEach((item, index) => {
+    const key = keys[index];
+    if (heads.has(key)) return;
+    heads.set(key, item);
+  });
+  for (const [key, item] of heads) {
+    if (item.target?.kind === 'lead-capture' && parents.has(item.target.id)) heads.delete(key);
+  }
+  return heads;
+}
+
+export async function nextCaptureAttempt(items: CaptureItem[]): Promise<number> {
+  const heads = await eligibleHeads(items);
+  return Math.min(...Array.from(heads.values(), item => item.state === 'attention' ? Infinity : item.nextAttempt));
 }
 
 export class CaptureQueue {
@@ -46,17 +78,29 @@ export class CaptureQueue {
 
   get syncing() { return this.running; }
   get signInNeeded() { return this.paused; }
+  get isActive() { return this.active(); }
+
+  pause(): void { this.paused = true; }
+  resume(): void { this.paused = false; }
+
+  async snapshot(): Promise<{items: CaptureItem[]; receipts: CaptureReceipt[]}> {
+    const records = await this.store.list();
+    return {
+      items: this.own(records),
+      receipts: records.filter((record): record is CaptureReceipt => record.kind === 'receipt' && belongs(record, this.owner)),
+    };
+  }
 
   async list(): Promise<CaptureItem[]> {
     return this.own(await this.store.list());
   }
 
-  private own(items: CaptureItem[]): CaptureItem[] {
-    return items.filter(item => belongs(item, this.owner)).sort((a, b) => a.order - b.order);
+  private own(items: CaptureRecord[]): CaptureItem[] {
+    return items.filter((item): item is CaptureItem => item.kind !== 'receipt' && belongs(item, this.owner)).sort((a, b) => a.order - b.order);
   }
 
-  async add(draft: CaptureDraft, initialNote?: string): Promise<void> {
-    const capturedAt = new Date(this.now()).toISOString(), captureId = crypto.randomUUID();
+  async add(draft: CaptureDraft, initialNote?: string, captureId: string = crypto.randomUUID()): Promise<void> {
+    const capturedAt = new Date(this.now()).toISOString();
     const drafts: (CaptureDraft & {captureId: string})[] = [{...draft, captureId}];
     if (draft.kind === 'lead' && initialNote) drafts.push({
       kind: 'note', label: draft.label, payload: {summary: initialNote}, captureId: crypto.randomUUID(),
@@ -64,14 +108,16 @@ export class CaptureQueue {
     });
     await this.store.edit(items => {
       if (!this.active()) throw new Error('Sign in again before saving work on this phone.');
-      const lastOrder = items.reduce((last, item) => Math.max(last, item.order), 0);
+      if (items.some(item => item.captureId === captureId)) throw new Error('This work is already on this phone.');
+      const pending = items.filter((item): item is CaptureItem => item.kind !== 'receipt');
+      const lastOrder = pending.reduce((last, item) => Math.max(last, item.order), 0);
       const put = drafts.map((entry, index): CaptureItem => {
         const item: CaptureItem = {...entry, ...this.owner, capturedAt, order: lastOrder + index + 1,
           state: 'waiting', attempts: 0, nextAttempt: 0, bytes: 0};
         item.bytes = new TextEncoder().encode(JSON.stringify(item)).byteLength;
         return item;
       });
-      captureCapacity(items, put);
+      captureCapacity(pending, put);
       return {result: undefined, put};
     });
     this.changed();
@@ -79,8 +125,9 @@ export class CaptureQueue {
 
   async discard(captureId: string): Promise<void> {
     await this.store.edit(items => {
-      const item = this.own(items).find(candidate => candidate.captureId === captureId);
-      if (!this.active() || !item || item.state === 'syncing') return {result: undefined};
+      const item = items.find(candidate => candidate.captureId === captureId && belongs(candidate, this.owner));
+      if (!this.active() || !item || (item.kind !== 'receipt' && item.state === 'syncing')) return {result: undefined};
+      if (item.kind === 'receipt') return {result: undefined, remove: [captureId]};
       // Keep dependent notes available for copying, even after the lead is discarded.
       const put = this.own(items).filter(candidate => candidate.target?.kind === 'lead-capture' &&
         candidate.target.id === captureId).map(candidate => ({
@@ -102,18 +149,14 @@ export class CaptureQueue {
       const inflight = new Map<string, Promise<void>>();
       const failures: unknown[] = [];
       while (remaining.size || inflight.size) {
-        const heads = new Map<string, CaptureItem>();
-        const items = await this.list();
-        for (const item of items) if (!heads.has(targetKey(item))) heads.set(targetKey(item), item);
-        const ready = [...heads.values()].filter(item => {
-          if (failures.length || this.paused || !this.active() || inflight.has(targetKey(item)) || !remaining.has(item.captureId) || item.state === 'attention') return false;
-          if (item.target?.kind === 'lead-capture' && items.some(parent => parent.kind === 'lead' && parent.captureId === item.target?.id)) return false;
+        const heads = await eligibleHeads(await this.list());
+        const ready = [...heads].filter(([key, item]) => {
+          if (failures.length || this.paused || !this.active() || inflight.has(key) || !remaining.has(item.captureId) || item.state === 'attention') return false;
           if (item.state === 'syncing') return item.nextAttempt <= this.now();
           return trigger === 'manual' || item.nextAttempt <= this.now() ||
             (trigger === 'open' && item.attempts > retryDelays.length);
         });
-        for (const item of ready) {
-          const key = targetKey(item);
+        for (const [key, item] of ready) {
           remaining.delete(item.captureId);
           inflight.set(key, this.deliver(item).catch(error => { failures.push(error); }).finally(() => { inflight.delete(key); }));
         }
@@ -151,7 +194,7 @@ export class CaptureQueue {
       const delay = retryDelays[attempts - 1];
       const nextAttempt = signIn ? 0 : delay === undefined ? Infinity : this.now() + delay;
       await this.store.edit(items => {
-        if (!items.some(candidate => candidate.captureId === item.captureId && candidate.lease === lease)) return {result: undefined};
+        if (!items.some(candidate => candidate.kind !== 'receipt' && candidate.captureId === item.captureId && candidate.lease === lease)) return {result: undefined};
         const put: CaptureItem[] = [{...item, state: attention ? 'attention' : 'waiting', attempts, lastError: reason, nextAttempt}];
         if (attention && item.kind === 'lead') {
           put.push(...this.own(items).filter(candidate => candidate.target?.kind === 'lead-capture' && candidate.target.id === item.captureId)
@@ -162,8 +205,14 @@ export class CaptureQueue {
       this.changed();
       return;
     }
-    const removed = await this.store.edit(items => items.some(candidate => candidate.captureId === item.captureId)
-      ? {result: true, remove: [item.captureId]} : {result: false});
+    const removed = await this.store.edit(items => {
+      if (!this.own(items).some(candidate => candidate.captureId === item.captureId && candidate.lease === lease)) return {result: false};
+      if (item.kind === 'lead' && ack.lead) return {result: true, put: [{
+        kind: 'receipt', ...this.owner, captureId: item.captureId, leadId: ack.lead.id,
+        duplicates: ack.duplicateCustomerIds?.length ?? 0,
+      }]};
+      return {result: true, remove: [item.captureId]};
+    });
     if (removed) this.acknowledged(item, ack);
     this.changed();
   }

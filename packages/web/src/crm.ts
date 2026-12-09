@@ -11,7 +11,7 @@ import { quickEntryCard, bindQuickEntry, takeLeadDraft, fillDraft, reviewNote } 
 import { communicationTypes, isOverdue, leadSources, leadStages, type Customer, type CustomerInput, type LeadView, type User, type VehicleView } from '@freedms/shared';
 import { escapeHtml as e, currency } from './format';
 type Api = <T>(path: string, method?: string, body?: unknown) => Promise<T>;
-interface UI { sendOnlineNote: (target: CaptureTarget, summary: string) => Promise<void>; api: Api; apiEnvelope: <T>(path: string) => Promise<{data: T; total?: number}>; shell: (content: string) => void; flash: (error: unknown) => void; current: () => boolean; refresh: () => void; admin: boolean }
+interface UI { sendOnlineLead: (payload: object) => Promise<{lead: LeadView; duplicateCustomerIds: string[]}>; sendOnlineNote: (target: CaptureTarget, summary: string) => Promise<void>; api: Api; apiEnvelope: <T>(path: string) => Promise<{data: T; total?: number}>; shell: (content: string) => void; flash: (error: unknown) => void; current: () => boolean; refresh: () => void; admin: boolean }
 const options = (values: readonly string[], selected = '') => values.map(v => `<option value="${e(v)}" ${selected === v ? 'selected' : ''}>${e(v)}</option>`).join('');
 const input = (label: string, name: string, value = '', attrs = '') => `<label>${label}<input name="${name}" value="${e(value)}" ${attrs}></label>`;
 const select = (label: string, name: string, content: string) => `<label>${label}<select name="${name}">${content}</select></label>`;
@@ -40,19 +40,21 @@ export async function crmRoute(parts: string[], ui: UI): Promise<void> {
       : [[], [], []] as const;
     if (!ui.current()) return;
     const draft = takeLeadDraft();
+    const captureId = crypto.randomUUID();
     ui.shell(`<a class="back" href="#/leads">← Leads</a><h1>Add lead</h1>${draft ? reviewNote : ''}<form id="lead-form" data-offline-action><section class="card"><h2>Customer</h2>${select('Choose customer', 'customerId', '<option value="">Create a new customer</option>' + customers.map(c => `<option value="${c.id}">${e(`${c.name} · ${c.email || c.phone}`)}</option>`).join(''))}<fieldset id="new-customer">${customerFields()}</fieldset></section><section class="card"><h2>Lead details</h2><div class="form-grid">${select('Source', 'source', options(leadSources))}${input('Vehicle description / interest', 'vehicleDescription', '', 'maxlength="1000"')}${input('Source details', 'sourceDetail', '', 'maxlength="500"')}${select('Assigned to', 'assigneeId', userOptions(users))}${select('Vehicle of interest', 'vehicleId', vehicleOptions(vehicles))}</div><label ${offlineCaptureEnabled() ? '' : 'hidden'}>First lead note<textarea name="firstNote" maxlength="2000"></textarea></label></section><div class="form-actions"><a class="button" href="#/leads">Cancel</a><button class="primary">Save lead</button></div></form>`);
-    if (draft) fillDraft(document.querySelector<HTMLFormElement>('#lead-form')!, {...draft.customer, vehicleDescription: draft.vehicleDescription ?? '', source: draft.source ?? 'walk-in', sourceDetail: draft.sourceDetail ?? ''});
+    const form = document.querySelector<HTMLFormElement>('#lead-form')!;
+    if (draft) fillDraft(form, {...draft.customer, vehicleDescription: draft.vehicleDescription ?? '', source: draft.source ?? 'walk-in', sourceDetail: draft.sourceDetail ?? ''});
     document.querySelector<HTMLSelectElement>('[name=customerId]')!.addEventListener('change', event => { const fieldset = document.querySelector<HTMLFieldSetElement>('#new-customer')!; fieldset.disabled = !!(event.target as HTMLSelectElement).value; fieldset.hidden = fieldset.disabled; });
     const draftSaved = draft ? bindDraftOutcome(document.querySelector<HTMLFormElement>('#lead-form')!, 'lead', ui.api) : () => {};
     bind(ui, 'lead-form', async d => {
       const customer = customerData(d);
       const summary = String(d.get('firstNote') ?? '').trim();
       const customerId = d.get('customerId');
-      const vehicleId = String(d.get('vehicleId') || '');
+      const vehicleId = form.querySelector<HTMLSelectElement>('[name=vehicleId]')!.value;
       const vehicle = vehicles.find(candidate => candidate.id === vehicleId);
       const payload = {...(customerId ? {customerId} : {customer}), source: d.get('source'),
         sourceDetail: d.get('sourceDetail'), vehicleDescription: d.get('vehicleDescription'),
-        assigneeId: d.get('assigneeId') || null, vehicleId: vehicleId || null};
+        captureId, assigneeId: form.querySelector<HTMLSelectElement>('[name=assigneeId]')!.value || null, vehicleId: vehicleId || null};
       if (!navigator.onLine || summary) {
         if (!customerId && (!customer.name.trim() || (!customer.phone.trim() && !customer.email.trim()))) {
           throw new Error('Enter the customer’s name and a phone number or email.');
@@ -62,11 +64,11 @@ export async function crmRoute(parts: string[], ui: UI): Promise<void> {
         }
         const label = customerId ? customers.find(candidate => candidate.id === customerId)?.name ?? 'Existing customer' : customer.name.trim();
         await captureWork({kind: 'lead', payload, label, target: vehicle
-          ? {kind: 'vehicle', id: vehicle.id, label: `${vehicle.year} ${vehicle.make} ${vehicle.model} · ${vehicle.stockNumber}`} : null}, summary);
+          ? {kind: 'vehicle', id: vehicle.id, label: `${vehicle.year} ${vehicle.make} ${vehicle.model} · ${vehicle.stockNumber}`} : null}, summary, captureId);
         if (ui.current()) ui.shell(`<h1>Lead captured</h1><p role="status">${leadSavedOnPhone}</p><div class="form-actions"><a class="button" href="#/capture">Work on this phone</a><a class="button" href="#/leads">Back to leads</a></div>`);
         return;
       }
-      const result = await ui.api<{lead: LeadView; duplicateCustomerIds: string[]}>('/leads', 'POST', payload);
+      const result = await ui.sendOnlineLead(payload);
       if (!ui.current()) return;
       draftSaved();
       warning = result.duplicateCustomerIds.length ? `Customer saved. ${result.duplicateCustomerIds.length} existing customer(s) share this phone or email. Review the customer before further outreach.` : '';
