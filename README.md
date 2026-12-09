@@ -210,6 +210,13 @@ to see the remaining columns.
 
 ![Parts catalog on a phone](docs/screenshots/parts-mobile.png)
 
+**Offline capture** — when the connection drops, lead starts and notes are
+saved on the phone into a durable queue and sync when it returns. The queue
+list names the workspace and user, shows what is still waiting, and surfaces
+anything that needs review instead of dropping it.
+
+![Work on this phone: the offline capture queue with a lead waiting to sync](docs/screenshots/offline-capture-queue.png)
+
 The offline regression tour runs from the repo root:
 `node --import tsx packages/web/test/mobile-tour.mjs`. It follows the existing
 `auth-tour.mjs` browser setup (`PLAYWRIGHT_ROOT` and `CHROMIUM_PATH` overrides),
