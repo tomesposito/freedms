@@ -43,6 +43,7 @@ import { cents, currency, escapeHtml as e } from './format';
 import { mountLogin } from './login';
 import { authFlow, cognito, storeTokens, freshToken, refreshSession, clearSession, finishSignIn, getToken, localMode, setToken, signIn, signOut, onSharedSessionChange } from './auth';
 import { registerServiceWorker } from './pwa';
+import { initInstallOffer, mountInstallOffer } from './install';
 import './style.css';
 // Installable app shell (#206): register the service worker in production
 // builds only, so local development is never served a cached shell. The
@@ -50,6 +51,9 @@ import './style.css';
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => { void registerServiceWorker(navigator.serviceWorker)?.catch(() => {}); });
 }
+// Install offer (#269): start listening for beforeinstallprompt immediately —
+// the browser may fire it before the first shell render.
+initInstallOffer();
 const app = document.querySelector<HTMLDivElement>('#app')!;
 const base = (import.meta.env.VITE_API_URL || '/api').replace(/\/$/, '');
 let session: Session;
@@ -96,10 +100,12 @@ function shell(content: string): void {
       <nav aria-label="Main navigation">
         ${sidebarNavigation(session?.principal.role === 'admin', session?.canManagePilotRequests)}
       </nav>
+      <div id="install-slot" class="install-slot"></div>
       <div class="sidebar-footer">${sidebarUserHtml(session?.user)}${localMode ? '<span class="local-label">Local workspace</span>' : ''}<button id="signout" class="quiet" title="Sign out" aria-label="Sign out">${icon('<path d="M9 3H3v18h6m6-14 5 5-5 5m-7-5h12"/>')}<span class="nav-text">Sign out</span></button></div>
     </div>
   </aside>${commandBarHtml(`<button type="button" id="sidebar-toggle" class="quiet" aria-expanded="${!slim}" aria-label="${slim ? 'Expand sidebar' : 'Collapse sidebar'}" title="${slim ? 'Expand sidebar' : 'Collapse sidebar'}">${sidebarToggleIcon(slim)}</button>`)}<main class="app-main"><div id="message" class="error" role="alert" tabindex="-1" hidden></div>${content}</main>`;
   mountCommandBar(app, api);
+  mountInstallOffer(app);
   mountAssistant(app.querySelector<HTMLElement>('.command-assistant')!, api, `${session?.principal.tenantId}:${session?.principal.userId}`);
   app.querySelectorAll<HTMLAnchorElement>('.sidebar nav a').forEach(anchor => {
     if (anchor.getAttribute('href') === `#/${active}`) anchor.setAttribute('aria-current', 'page');

@@ -4,11 +4,20 @@ import { readFileSync, existsSync } from 'node:fs';
 import {
   PWA_CACHE_NAME,
   PWA_CACHE_VERSION,
+  PWA_INSTALL_DISMISSED_KEY,
   PWA_OFFLINE_URL,
   PWA_SERVICE_WORKER_URL,
+  InstallPromptCapture,
   classifyPwaRequest,
+  detectInstallPlatform,
+  installOfferMode,
+  isIosSafari,
+  isStandaloneDisplay,
+  readInstallDismissed,
   registerServiceWorker,
+  writeInstallDismissed,
 } from '../src/pwa.js';
+import { installOfferHtml, iosInstallGuideHtml } from '../src/install.js';
 
 const webRoot = new URL('../', import.meta.url);
 const publicFile = (name: string) => new URL(`public/${name}`, webRoot);
@@ -110,4 +119,94 @@ test('the shipped service worker implements the tested cache policy', () => {
   const offline = readPublic(PWA_OFFLINE_URL.replace(/^\//, ''));
   assert.match(offline, /not connected/i);
   assert.doesNotMatch(offline, /<script[^>]+src=/, 'offline page loads no app code or data');
+});
+
+const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const IPHONE_SAFARI_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+const IPHONE_CHROME_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/120.0.6099.119 Mobile/15E148 Safari/604.1';
+const IPHONE_WEBVIEW_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 [FBAN/FBIOS;FBAV/441.0.0.27.111;]';
+const IPAD_DESKTOP_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15';
+const FIREFOX_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0';
+
+test('install platform detection separates iOS, Chromium and the rest', () => {
+  assert.equal(detectInstallPlatform(CHROME_UA), 'chromium');
+  assert.equal(detectInstallPlatform(IPHONE_SAFARI_UA), 'ios');
+  // iPadOS asks for desktop sites: the Macintosh UA only reads as iOS with touch.
+  assert.equal(detectInstallPlatform(IPAD_DESKTOP_UA, 5), 'ios');
+  assert.equal(detectInstallPlatform(IPAD_DESKTOP_UA, 0), 'other');
+  assert.equal(detectInstallPlatform(FIREFOX_UA), 'other');
+});
+
+test('only real iOS Safari gets the guide: not iOS Chrome, not in-app webviews', () => {
+  assert.equal(isIosSafari(IPHONE_SAFARI_UA), true);
+  assert.equal(isIosSafari(IPHONE_CHROME_UA), false);
+  assert.equal(isIosSafari(IPHONE_WEBVIEW_UA), false);
+  assert.equal(isIosSafari(CHROME_UA), false);
+});
+
+test('standalone detection accepts the media query or the legacy iOS flag', () => {
+  assert.equal(isStandaloneDisplay({displayModeStandalone: true}), true);
+  assert.equal(isStandaloneDisplay({displayModeStandalone: false, navigatorStandalone: true}), true);
+  assert.equal(isStandaloneDisplay({displayModeStandalone: false, navigatorStandalone: false}), false);
+  assert.equal(isStandaloneDisplay({displayModeStandalone: false}), false);
+});
+
+test('install offer visibility: prompt wins, standalone and dismissal always hide', () => {
+  const base = {standalone: false, dismissed: false, promptAvailable: false, platform: 'chromium' as const, iosSafari: false};
+  assert.equal(installOfferMode({...base, promptAvailable: true}), 'install');
+  assert.equal(installOfferMode({...base, promptAvailable: true, standalone: true}), 'hidden', 'installed users never see the offer');
+  assert.equal(installOfferMode({...base, promptAvailable: true, dismissed: true}), 'hidden', 'a remembered dismissal hides the offer');
+  assert.equal(installOfferMode({...base, platform: 'ios', iosSafari: true}), 'ios-guide');
+  assert.equal(installOfferMode({...base, platform: 'ios', iosSafari: false}), 'hidden', 'iOS webviews and other iOS browsers get no Safari guide');
+  assert.equal(installOfferMode({...base, platform: 'ios', iosSafari: true, standalone: true}), 'hidden');
+  assert.equal(installOfferMode(base), 'hidden', 'no prompt event and not iOS Safari: nothing to offer');
+  assert.equal(installOfferMode({...base, platform: 'other'}), 'hidden');
+});
+
+test('install dismissal is remembered through the store and nothing else is written', () => {
+  const entries = new Map<string, string>();
+  const store = {getItem: (key: string) => entries.get(key) ?? null, setItem: (key: string, value: string) => { entries.set(key, value); }};
+  assert.equal(readInstallDismissed(store), false);
+  writeInstallDismissed(store);
+  assert.equal(readInstallDismissed(store), true);
+  assert.deepEqual([...entries.keys()], [PWA_INSTALL_DISMISSED_KEY]);
+  assert.equal(readInstallDismissed(undefined), false, 'no storage means no remembered dismissal, never a crash');
+});
+
+test('the captured install prompt is single-use and appinstalled clears it', async () => {
+  const capture = new InstallPromptCapture();
+  assert.equal(capture.available, false);
+  assert.equal(await capture.promptInstall(), 'unavailable');
+  let prevented = 0;
+  let prompted = 0;
+  capture.capture({
+    preventDefault: () => { prevented += 1; },
+    prompt: () => { prompted += 1; },
+    userChoice: Promise.resolve({outcome: 'accepted' as const}),
+  });
+  assert.equal(prevented, 1, 'capture defers the browser mini-infobar');
+  assert.equal(capture.available, true);
+  assert.equal(await capture.promptInstall(), 'accepted');
+  assert.equal(prompted, 1);
+  assert.equal(capture.available, false, 'the deferred event is consumed by prompting');
+  capture.capture({preventDefault: () => {}, prompt: () => {}, userChoice: Promise.resolve({outcome: 'dismissed' as const})});
+  capture.clear();
+  assert.equal(capture.available, false, 'appinstalled clears any pending prompt');
+});
+
+test('install offer markup labels each platform honestly', () => {
+  const chromium = installOfferHtml('install');
+  assert.match(chromium, /Install freeDMS/);
+  assert.match(chromium, /data-install-action/);
+  assert.match(chromium, /data-install-dismiss/, 'the offer is dismissible');
+  const ios = installOfferHtml('ios-guide');
+  assert.match(ios, /Add to Home Screen/);
+  assert.doesNotMatch(ios, /Install freeDMS/, 'the iOS button never pretends it can install');
+  assert.equal(installOfferHtml('hidden'), '');
+  const guide = iosInstallGuideHtml();
+  assert.match(guide, /role="dialog"/);
+  assert.match(guide, /Share/);
+  assert.match(guide, /Add to Home Screen/);
+  assert.match(guide, /install-guide-target/, 'the guide highlights the Add to Home Screen row');
+  assert.match(guide, /data-install-guide-close/);
 });

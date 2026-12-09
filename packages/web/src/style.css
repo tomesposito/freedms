@@ -199,6 +199,26 @@ button, .button { transition: background-color .15s, border-color .15s; }
 .sidebar .brand-mark { display: none; }
 .sidebar svg { flex-shrink: 0; }
 .sidebar-footer button { display: inline-flex; align-items: center; gap: 8px; }
+/* Install offer (#269): a small row under the nav, above the footer. Hidden
+   entirely (empty slot) unless the browser says an install or the iOS guide
+   applies. The guide sheet is a bottom-anchored card pointing at Safari's
+   bottom toolbar. */
+.install-slot { flex-shrink: 0; padding: 0 12px; }
+.install-slot:empty { display: none; }
+.install-cta { display: flex; align-items: center; gap: 4px; border-top: 1px solid #293E50; padding: 10px 0 2px; }
+.install-button { display: inline-flex; align-items: center; gap: 10px; flex: 1; padding: 8px 12px; border-radius: 6px; color: #d9e3e9; font-size: .9rem; font-weight: 500; text-align: left; }
+.install-dismiss { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 6px; color: #9aadb9; }
+.install-dismiss svg { width: 14px; height: 14px; }
+.install-guide-backdrop { position: fixed; inset: 0; z-index: 70; background: rgba(4, 17, 26, .55); display: flex; align-items: flex-end; justify-content: center; }
+.install-guide { position: relative; background: #fff; color: #12242f; width: 100%; max-width: 430px; border-radius: 16px 16px 0 0; padding: 22px 22px 30px; }
+.install-guide h2 { margin: 0 32px 14px 0; font-size: 1.05rem; }
+.install-guide-close { position: absolute; top: 12px; right: 12px; display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; border-radius: 50%; background: #eef3f6; color: #33475b; }
+.install-guide-close svg { width: 18px; height: 18px; }
+.install-guide-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.install-guide-steps li { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; background: #f4f7f9; }
+.install-guide-steps li svg { width: 22px; height: 22px; flex-shrink: 0; color: #0B1F2C; }
+.install-guide-steps li.install-guide-target { background: #FFF3E4; outline: 2px solid #FFB27A; }
+.install-guide-pointer { width: 0; height: 0; margin: 14px auto 0; border-left: 12px solid transparent; border-right: 12px solid transparent; border-top: 14px solid #FF8A3D; }
 #sidebar-toggle { display: none; }
 @media (min-width: 761px) {
   .sidebar:not(.is-slim) .sidebar-heading { padding-top: 20px; }
@@ -221,6 +241,10 @@ button, .button { transition: background-color .15s, border-color .15s; }
   .sidebar.is-slim nav a { justify-content: center; padding: 10px 0; }
   .sidebar.is-slim .nav-group + .nav-group { border-top: 1px solid #293E50; padding-top: 10px; margin-top: 10px; }
   .sidebar.is-slim .sidebar-footer { flex-direction: column; padding: 12px 6px; }
+  .sidebar.is-slim .install-slot { padding: 0 6px; }
+  .sidebar.is-slim .install-cta { flex-direction: column; }
+  .sidebar.is-slim .install-button { justify-content: center; width: 44px; min-height: 44px; padding: 10px; }
+  .sidebar.is-slim .install-dismiss { display: none; }
   .sidebar.is-slim .sidebar-user { justify-content: center; }
   .sidebar.is-slim .sidebar-footer button { justify-content: center; width: 44px; min-height: 44px; padding: 10px; }
 }

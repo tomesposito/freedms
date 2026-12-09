@@ -54,3 +54,108 @@ export function registerServiceWorker(container: ServiceWorkerContainerLike | un
   if (!container) return undefined;
   return container.register(PWA_SERVICE_WORKER_URL, {scope: '/'});
 }
+
+// In-app install offer (issue #269). The decision logic lives here as pure
+// functions over injected environment facts, in the same style as the cache
+// policy above, so tests pin the visibility rules without a browser:
+// - Chromium fires beforeinstallprompt; the captured event makes the offer
+//   a real one-tap install ("Install freeDMS").
+// - iOS Safari has no install API, so the offer is an honestly labeled
+//   "Add to Home Screen" button that opens a short visual guide sheet.
+// - The offer never shows when the app is already installed (standalone),
+//   after the dealer dismisses it (remembered in localStorage — UI state,
+//   not tenant data), or inside an in-app webview that cannot install.
+
+export const PWA_INSTALL_DISMISSED_KEY = 'freedms-install-dismissed';
+
+export interface KeyValueStoreLike {
+  getItem: (key: string) => string | null;
+  setItem: (key: string, value: string) => void;
+}
+
+function browserStore(): KeyValueStoreLike | undefined {
+  try { return globalThis.localStorage; } catch { return undefined; }
+}
+
+export function readInstallDismissed(store: KeyValueStoreLike | undefined = browserStore()): boolean {
+  try { return store?.getItem(PWA_INSTALL_DISMISSED_KEY) === 'yes'; } catch { return false; }
+}
+
+export function writeInstallDismissed(store: KeyValueStoreLike | undefined = browserStore()): void {
+  try { store?.setItem(PWA_INSTALL_DISMISSED_KEY, 'yes'); } catch { /* The offer still hides for this session when storage is unavailable. */ }
+}
+
+export type InstallPlatform = 'ios' | 'chromium' | 'other';
+
+// iPadOS 13+ reports a desktop Macintosh user agent; touch points give it away.
+export function detectInstallPlatform(userAgent: string, maxTouchPoints = 0): InstallPlatform {
+  if (/iPhone|iPad|iPod/.test(userAgent) || (/Macintosh/.test(userAgent) && maxTouchPoints > 1)) return 'ios';
+  if (/Chrome\/|Chromium\/|Edg\//.test(userAgent)) return 'chromium';
+  return 'other';
+}
+
+const IOS_WEBVIEW_MARKERS = ['FBAN', 'FBAV', 'Instagram', 'Line/', 'MicroMessenger', 'Twitter for iPhone', 'Snapchat'];
+
+// True only for real iOS Safari: third-party iOS browsers (CriOS/FxiOS/EdgiOS)
+// put the Share action elsewhere, and in-app webviews cannot install at all,
+// so neither gets the Safari-anchored guide.
+export function isIosSafari(userAgent: string): boolean {
+  if (detectInstallPlatform(userAgent) !== 'ios') return false;
+  if (/CriOS|FxiOS|EdgiOS|OPiOS/.test(userAgent)) return false;
+  if (IOS_WEBVIEW_MARKERS.some(marker => userAgent.includes(marker))) return false;
+  return userAgent.includes('Safari');
+}
+
+// Installed means either signal: the display-mode media query (Chromium,
+// modern iOS) or the legacy navigator.standalone flag (older iOS).
+export function isStandaloneDisplay(input: {displayModeStandalone: boolean; navigatorStandalone?: boolean}): boolean {
+  return input.displayModeStandalone || input.navigatorStandalone === true;
+}
+
+export type InstallOfferMode = 'install' | 'ios-guide' | 'hidden';
+
+export interface InstallVisibilityFacts {
+  standalone: boolean;
+  dismissed: boolean;
+  promptAvailable: boolean;
+  platform: InstallPlatform;
+  iosSafari: boolean;
+}
+
+export function installOfferMode(facts: InstallVisibilityFacts): InstallOfferMode {
+  if (facts.standalone || facts.dismissed) return 'hidden';
+  if (facts.promptAvailable) return 'install';
+  if (facts.platform === 'ios' && facts.iosSafari) return 'ios-guide';
+  return 'hidden';
+}
+
+export interface BeforeInstallPromptEventLike {
+  preventDefault: () => void;
+  prompt: () => Promise<void> | void;
+  userChoice: Promise<{outcome: 'accepted' | 'dismissed'}>;
+}
+
+// Holds the deferred beforeinstallprompt event between the browser firing
+// it (possibly before the app shell renders) and the dealer tapping Install.
+// The event is single-use: prompting consumes it, and appinstalled clears it.
+export class InstallPromptCapture {
+  private deferred: BeforeInstallPromptEventLike | null = null;
+
+  capture(event: BeforeInstallPromptEventLike): void {
+    event.preventDefault();
+    this.deferred = event;
+  }
+
+  get available(): boolean { return this.deferred !== null; }
+
+  clear(): void { this.deferred = null; }
+
+  async promptInstall(): Promise<'accepted' | 'dismissed' | 'unavailable'> {
+    const event = this.deferred;
+    if (!event) return 'unavailable';
+    this.deferred = null;
+    await event.prompt();
+    const choice = await event.userChoice;
+    return choice.outcome;
+  }
+}
