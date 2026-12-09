@@ -194,6 +194,15 @@ test('the captured install prompt is single-use and appinstalled clears it', asy
   assert.equal(capture.available, false, 'appinstalled clears any pending prompt');
 });
 
+test('mobile form controls render at 16px so iOS does not zoom on focus, and the viewport keeps pinch zoom', () => {
+  const css = readFileSync(new URL('src/style.css', webRoot), 'utf8');
+  const mobileBlocks = [...css.matchAll(/@media\(max-width:760px\)\{[^@]*?(?=@media|\n\n|$)/g)].map(match => match[0]);
+  assert.ok(mobileBlocks.some(block => /input,select,textarea\{font-size:16px\}/.test(block)), 'a max-width:760px block sets input, select and textarea to 16px');
+  const html = readFileSync(new URL('index.html', webRoot), 'utf8');
+  const viewport = html.match(/<meta name="viewport" content="([^"]*)">/)![1];
+  assert.doesNotMatch(viewport, /maximum-scale|user-scalable/, 'pinch zoom stays available');
+});
+
 test('install offer markup labels each platform honestly', () => {
   const chromium = installOfferHtml('install');
   assert.match(chromium, /Install freeDMS/);
