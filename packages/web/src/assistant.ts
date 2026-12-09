@@ -102,10 +102,44 @@ let root: HTMLElement, cluster: HTMLElement, trigger: HTMLButtonElement, api: Ap
 let photoScope: PhotoPrepScope | undefined;
 const entrypoints = new Map<HTMLElement, {id: string; request: number}>();
 let skills: AssistantSkill[] = [], skillContext: AssistantContext | null = null, skillsRequest = 0, skillsError = '';
+// iOS PWA viewport handling (#275): the tray is sized against the visual
+// viewport, the background is locked with a fixed body (overflow:hidden alone
+// is not honored by iOS standalone PWAs), and scroll-to-latest re-pins after
+// layout settles and on viewport changes (keyboard open/close).
+let scrollLockY: number | null = null, pinLatest = false;
+function isMobileTray(): boolean { return typeof window !== 'undefined' && window.matchMedia('(max-width: 760px)').matches; }
+function syncTrayViewport(): void {
+  const vv = window.visualViewport;
+  if (!vv) return;
+  document.documentElement.style.setProperty('--assistant-vv-height', `${vv.height}px`);
+  document.documentElement.style.setProperty('--assistant-vv-top', `${vv.offsetTop}px`);
+}
+function releaseScrollLock(): void {
+  if (scrollLockY === null) return;
+  const y = scrollLockY; scrollLockY = null;
+  document.body.classList.remove('assistant-scroll-locked');
+  document.body.style.top = '';
+  window.scrollTo(0, y);
+}
+function applyScrollLock(): void {
+  if (open && isMobileTray()) {
+    if (scrollLockY === null) {
+      scrollLockY = window.scrollY;
+      document.body.classList.add('assistant-scroll-locked');
+      document.body.style.top = `-${scrollLockY}px`;
+    }
+    syncTrayViewport();
+  } else releaseScrollLock();
+}
+function pinToLatest(body: HTMLElement): void {
+  body.scrollTop = body.scrollHeight;
+  requestAnimationFrame(() => { body.scrollTop = body.scrollHeight; });
+}
 export function resetAssistant(): void {
   photoScope = undefined; entrypoints.clear();
   generation++; poolRequest++; skillsRequest++; skills = []; skillContext = null; skillsError = ''; owner = ''; open = false; turns = []; pool = undefined;
   state = 'loading'; unconfigured = false; busy = false; draft = '';
+  releaseScrollLock();
   document.body.classList.remove('assistant-dock-open');
   const panel = root?.querySelector<HTMLElement>('#assistant-tray');
   if (panel) panel.inert = true;
@@ -120,7 +154,7 @@ function paint(focus = false, preserveScroll = false): void {
   if (state === 'disabled') {
     photoScope = undefined;
     for (const entry of entrypoints.keys()) entry.replaceChildren();
-    open = false; document.body.classList.remove('assistant-dock-open');
+    open = false; releaseScrollLock(); document.body.classList.remove('assistant-dock-open');
     root.replaceChildren(); cluster.replaceChildren(); return;
   }
   if (!panel) { buildShell(); panel = root.querySelector<HTMLElement>('#assistant-tray')!; }
@@ -137,6 +171,7 @@ function paint(focus = false, preserveScroll = false): void {
   hydrateStaffPhotos(panel);
   if (skillsError) { const note = document.createElement('p'); note.className = 'assistant-error'; note.textContent = skillsError; panel.querySelector('.assistant-body')?.prepend(note); }
   document.body.classList.toggle('assistant-dock-open', open);
+  applyScrollLock();
   panel.inert = !open;
   if (open && (focus || hadFocus || hadCloseFocus)) {
     const next = panel.querySelector<HTMLTextAreaElement>('#assistant-input')!;
@@ -163,8 +198,9 @@ function paint(focus = false, preserveScroll = false): void {
     button.addEventListener('click', () => { void runSkill(turn.skill!, turn, selected()); });
   });
   const body = panel.querySelector('.assistant-body')!;
-  if (preserveScroll) body.scrollTop = oldScroll;
-  else if (busy || turns.length || prep) body.scrollTop = body.scrollHeight;
+  body.addEventListener('scroll', () => { pinLatest = body.scrollHeight - body.scrollTop - body.clientHeight < 120; });
+  if (preserveScroll) { body.scrollTop = oldScroll; pinLatest = body.scrollHeight - body.scrollTop - body.clientHeight < 120; }
+  else if (busy || turns.length || prep) { pinLatest = true; pinToLatest(body); }
 }
 function close(): void { open = false; paint(); trigger?.focus(); }
 async function refreshPool(): Promise<void> {
@@ -449,4 +485,15 @@ if (typeof window !== 'undefined') {
   const refreshConnection = () => { if (root?.isConnected) void refreshPool(); };
   window.addEventListener('online', refreshConnection);
   window.addEventListener('offline', refreshConnection);
+  // Keyboard open/close and rotation resize the visual viewport: keep the
+  // tray filling the visible area and keep the latest message pinned when
+  // the reader was already at the bottom.
+  const onViewportChange = () => {
+    if (!root?.isConnected || !open) return;
+    applyScrollLock();
+    if (pinLatest) { const body = root.querySelector('.assistant-body'); if (body) pinToLatest(body); }
+  };
+  window.visualViewport?.addEventListener('resize', onViewportChange);
+  window.visualViewport?.addEventListener('scroll', onViewportChange);
+  window.addEventListener('resize', onViewportChange);
 }

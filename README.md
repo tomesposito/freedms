@@ -124,6 +124,11 @@ share the branded Menu header and the assistant opens as a full-width overlay.
 
 ![Command bar with AI assistant conversation and credit receipt](docs/screenshots/ai-assistant.png)
 
+On a phone the tray fills the visible screen — keyboard open or closed — and
+the page behind it stays put.
+
+![AI assistant tray filling a phone screen](docs/screenshots/ai-assistant-mobile.png)
+
 Run `node --import tsx packages/web/test/assistant-tour.mjs` for the empty,
 conversation, paywall, disabled, exhausted, unconfigured, and mobile states,
 plus palette routing, keyboard guards, and 320px/390px shell layouts.
