@@ -1,3 +1,4 @@
+import { appendVehicleNote } from './capture.js';
 import { clearVehiclePhotoParts, preparePhotoApproval, projectedPhotoUrls, publicBaseUrl, readVehiclePhotoUpload, removeVehiclePhotos, requireVehiclePhotoStore, selectVehiclePhotos, serveVehiclePhoto, stageVehiclePhotoPart, VEHICLE_PHOTO_BODY_LIMIT, vehiclePhotoBase, vehiclePhotoPartKeys } from './vehicle-photos.js';
 import { createDealerSiteHandler, websiteSettings, type RateLimitBuckets as DealerRateLimitBuckets } from './dealer-site.js';
 import { siteCopy } from './site-copy.js';
@@ -263,7 +264,7 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
           const user = (await repository.users()).find(user => user.id === principal.userId);
           const data: Session = {
             canManagePilotRequests: canManageAccessRequests(principal, options.pilotOperator),
-            principal, tenant: await repository.tenant(), mfaEnabled: (await repository.mfa(principal.userId))?.enabled ?? false,
+            principal, tenant: await repository.tenant(), offlineCaptureEnabled: (await repository.crmGet('settings', 'workspace'))?.offlineCaptureEnabled ?? true, mfaEnabled: (await repository.mfa(principal.userId))?.enabled ?? false,
             user: user ? {id: user.id, name: user.name, email: user.email ?? null} : null,
           };
           return response(200, {data});
@@ -330,6 +331,15 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
           const updated = await reconVehicle(request, principal, repo, date, requireId((reconStartRoute ?? reconStepRoute)![1]), reconStepRoute ? requireId(reconStepRoute[2]) : undefined, request.agent);
           return response(200, {data: view(updated, date, photoBase)});
         }
+        const notesRoute = /^\/vehicles\/([^/]+)\/notes$/.exec(path);
+        if (notesRoute) {
+          if (method !== 'POST') throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
+          requireWrite(principal, method);
+          onlyKeys(request.query ?? {}, []);
+          const id = requireId(notesRoute[1]);
+          return response(201, {data: await appendVehicleNote(repository, principal, id, parseBody(request.body),
+            next => event('vehicle.updated', id, next))});
+        }
         if (path !== '/vehicles' && !/^\/vehicles\/[^/]+$/.test(path)) throw new ApiError(404, 'NOT_FOUND', 'Endpoint not found.');
         const id = path === '/vehicles' ? undefined : requireId(path.split('/')[2]);
         if (method === 'GET') {
@@ -368,7 +378,7 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
         if (prepared) {
           onlyKeys(body, ['version', 'photoPrep']);
           const {id: _id, tenantId: _tenant, version: _existingVersion, createdAt: _created, updatedAt: _updated,
-            photos: _photos, photoUrls: _urls, reconSteps: _steps, reconHistorySteps: _historySteps, reconStartedAt: _started, readyAt: _ready, ...current} = existing;
+            photos: _photos, photoUrls: _urls, noteCaptures: _captures, reconSteps: _steps, reconHistorySteps: _historySteps, reconStartedAt: _started, readyAt: _ready, ...current} = existing;
           Object.assign(fields, current, prepared.fields);
         }
         const vehicle: Vehicle = {...vehicleInput(fields, date), ...(fields.photoUrls === undefined && existing.photoUrls ? {photoUrls: existing.photoUrls} : {}), ...(fields.listingDescription === undefined && existing.listingDescription !== undefined ? {listingDescription: existing.listingDescription} : {}), id: existing.id, tenantId: principal.tenantId, version: expected + 1, createdAt: existing.createdAt, updatedAt: date.toISOString()};
@@ -388,6 +398,7 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
         }
         // Recon fields are server-managed (#230): a normal edit preserves
         // them; only status transitions stamp them.
+        if (existing.noteCaptures) vehicle.noteCaptures = existing.noteCaptures;
         if (existing.reconSteps) vehicle.reconSteps = existing.reconSteps;
         if (existing.reconHistorySteps) vehicle.reconHistorySteps = existing.reconHistorySteps;
         if (existing.reconStartedAt !== undefined) vehicle.reconStartedAt = existing.reconStartedAt;

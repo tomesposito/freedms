@@ -34,7 +34,8 @@ export function mountCommandBar(container: HTMLElement, api: Api): void {
   let timer: ReturnType<typeof setTimeout> | undefined, version = 0, active = 0, suppressFocus = false;
   const rows = () => Array.from(list.querySelectorAll<HTMLButtonElement>('[role=option]'));
   const highlight = () => { rows().forEach((row, i) => row.setAttribute('aria-selected', String(i === active))); const row = rows()[active]; if (row) input.setAttribute('aria-activedescendant', row.id); else input.removeAttribute('aria-activedescendant'); };
-  const paint = (message = '') => { list.innerHTML = paletteHtml(input.value.trim(), results, skills, message); active = 0; highlight(); };
+  const paint = (message = '') => { list.innerHTML = navigator.onLine ? paletteHtml(input.value.trim(), results, skills, message) :
+    '<p role="status">Needs a connection — search and the assistant are online-only.</p>'; active = 0; highlight(); };
   const close = (focus = true) => { version++; clearTimeout(timer); palette.hidden = true; prompt.setAttribute('aria-expanded', 'false'); if (focus) { suppressFocus = true; prompt.focus(); suppressFocus = false; } };
   const show = async () => {
     if (suppressFocus || !palette.hidden) return;
@@ -53,7 +54,7 @@ export function mountCommandBar(container: HTMLElement, api: Api): void {
   prompt.addEventListener('click', () => { void show(); input.focus(); });
   input.addEventListener('input', () => {
     clearTimeout(timer); const current = ++version, query = input.value.trim(); results = {vehicles: [], people: [], deals: []}; paint(query ? 'Searching…' : '');
-    if (!query) return;
+    if (!query || !navigator.onLine) return;
     timer = setTimeout(async () => {
       try { const found = await api<SearchResults>(`/search?q=${encodeURIComponent(query)}`); if (bar.isConnected && current === version) { results = found; paint(); } }
       catch { if (bar.isConnected && current === version) paint('Search unavailable. Try again.'); }
@@ -68,9 +69,12 @@ export function mountCommandBar(container: HTMLElement, api: Api): void {
     if (['ArrowDown', 'ArrowUp'].includes(event.key)) { event.preventDefault(); const count = rows().length; active = count ? (active + (event.key === 'ArrowDown' ? 1 : -1) + count) % count : 0; highlight(); rows()[active]?.scrollIntoView({block: 'nearest'}); }
     if (event.key === 'Enter' && event.target === input) { event.preventDefault(); choose(rows()[active]); }
   };
+  window.addEventListener('offline', inputChanged);
+  window.addEventListener('online', inputChanged);
+  function inputChanged() { if (!palette.hidden) input.dispatchEvent(new Event('input')); }
   const outside = (event: PointerEvent) => { if (!bar.contains(event.target as Node)) close(false); };
   document.addEventListener('keydown', keydown); document.addEventListener('pointerdown', outside);
-  dispose = () => { version++; clearTimeout(timer); document.removeEventListener('keydown', keydown); document.removeEventListener('pointerdown', outside); };
+  dispose = () => { version++; clearTimeout(timer); document.removeEventListener('keydown', keydown); document.removeEventListener('pointerdown', outside); window.removeEventListener('offline', inputChanged); window.removeEventListener('online', inputChanged); };
   // One responsive bar: on phones its controls join the existing branded Menu header.
   const media = matchMedia('(max-width: 760px)');
   const place = () => { if (!bar.isConnected) return; if (media.matches) container.querySelector('.sidebar-heading')!.insertBefore(bar, container.querySelector('.menu-toggle')); else container.querySelector('.sidebar')!.after(bar); };

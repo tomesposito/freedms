@@ -1,3 +1,5 @@
+import { belongs, type CaptureAck, type CaptureItem, type CaptureTarget } from './capture-queue';
+import { bindCaptureQueue, bindNoteCapture, hasCaptureWork, localLeadTarget, noteCaptureHtml, offlineQueueHtml, paint as paintCapture, setCaptureSession, syncCapture, warnAndSignOut } from './capture-ui';
 import { hydrateStaffPhotos, inventoryPhoto, mountVehiclePhotos, vehiclePhotosCard } from './vehicle-photos';
 import { analyticsRoute } from './lot-analytics';
 import { reconBoardRoute } from './recon-board';
@@ -41,7 +43,7 @@ import { crmRoute } from './crm';
 import { vehicleStatuses, type ApiEnvelope, type DecodedVin, type ReconStep, type Session, type User, type VehicleInput, type VehicleView } from '@freedms/shared';
 import { cents, currency, escapeHtml as e } from './format';
 import { mountLogin } from './login';
-import { authFlow, cognito, storeTokens, freshToken, refreshSession, clearSession, finishSignIn, getToken, localMode, setToken, signIn, signOut, onSharedSessionChange } from './auth';
+import { authFlow, cognito, storeTokens, freshToken, refreshSession, clearSession, finishSignIn, getToken, tokenPrincipal, tokenExpired, sessionEpoch, localMode, setToken, signIn, signOut, onSharedSessionChange } from './auth';
 import { registerServiceWorker } from './pwa';
 import { initInstallOffer, mountInstallOffer } from './install';
 import './style.css';
@@ -56,24 +58,162 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator) {
 initInstallOffer();
 const app = document.querySelector<HTMLDivElement>('#app')!;
 const base = (import.meta.env.VITE_API_URL || '/api').replace(/\/$/, '');
-let session: Session;
+let session: Session | undefined;
+const captureSessionKey = 'freedms-capture-session';
+
+function identityMatches(owner: Session['principal']): boolean {
+  const token = tokenPrincipal(getToken());
+  return !!token && belongs(owner, token);
+}
+
+function rememberSession(): void {
+  if (!session) return;
+  // Only identity and capture policy are needed to boot the shell offline.
+  const {principal, offlineCaptureEnabled, user, tenant} = session;
+  try {
+    localStorage.setItem(captureSessionKey, JSON.stringify({epoch: sessionEpoch(), session: {
+      principal, offlineCaptureEnabled, user: user ? {id: user.id, name: user.name, email: null} : null,
+      tenant: tenant ? {id: tenant.id, name: tenant.name, createdAt: ''} : undefined, mfaEnabled: false,
+    }}));
+  } catch { /* A locked-down browser can still use the live session. */ }
+}
+
+function cachedSession(): Session | undefined {
+  try {
+    const saved = JSON.parse(localStorage.getItem(captureSessionKey) ?? 'null') as {epoch: number; session: Session} | null;
+    if (saved && saved.epoch === sessionEpoch() && identityMatches(saved.session.principal)) return saved.session;
+  } catch { /* The live session will repopulate these identity fields. */ }
+}
+
+function adoptSession(next: Session): void {
+  session = next;
+  rememberSession();
+  const epoch = sessionEpoch();
+  setCaptureSession(next, sendCapture, () => epoch === sessionEpoch() && identityMatches(next.principal));
+}
+
+function closeSession(): void {
+  ++routeSequence;
+  session = undefined;
+  setCaptureSession(undefined);
+  resetAssistant();
+  clearDrafts();
+}
+
+async function captureRequest<T>(owner: Session['principal'] | CaptureItem, path: string, body: object, method = 'POST'): Promise<T> {
+  const epoch = sessionEpoch();
+  const expires = (token: string | null) => !token || tokenExpired(token);
+  const paused = () => Object.assign(new Error('Sign in to sync work on this phone.'), {status: 401});
+  if (expires(getToken()) && !localMode) await refreshSession();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (!navigator.onLine) throw new Error('Needs a connection — sync is online-only.');
+    const token = getToken(), principal = tokenPrincipal(token);
+    if (!principal || !belongs(owner, principal) || epoch !== sessionEpoch() || expires(token)) throw paused();
+    const response = await fetchWithRetry(`${base}${path}`, {method, headers: {
+      'content-type': 'application/json', authorization: `Bearer ${token}`,
+    }, ...(method === 'POST' ? {body: JSON.stringify(body)} : {}), signal: AbortSignal.timeout(30000)});
+    if (response.status === 401 && attempt === 0 && !localMode && await refreshSession()) continue;
+    if (response.status === 401) throw paused();
+    const result = await response.json() as ApiEnvelope<T>;
+    if ('error' in result) throw Object.assign(new Error(result.error.message), {status: response.status, code: result.error.code});
+    if (response.status !== (method === 'POST' ? 201 : 200)) throw new Error('The server has not confirmed this request yet.');
+    return result.data;
+  }
+  throw paused();
+}
+
+function notePath(target: CaptureTarget): string {
+  return target.kind === 'vehicle' ? `/vehicles/${encodeURIComponent(target.id)}/notes` :
+    `/leads/${encodeURIComponent(target.id)}/communications`;
+}
+
+function noteBody(target: CaptureTarget, summary: string, timestamp: string) {
+  return {summary, timestamp, ...(target.kind === 'vehicle' ? {} : {type: 'note', ...(target.kind === 'lead-capture' ? {targetIsCapture: true} : {})})};
+}
+
+async function sendCapture(item: CaptureItem): Promise<CaptureAck> {
+  const captureOwner = {tenantId: item.tenantId, userId: item.userId};
+  const data = {captureId: item.captureId, captureOwner};
+  return item.kind === 'lead'
+    ? captureRequest(item, '/leads', {...item.payload, ...data, capturedAt: item.capturedAt})
+    : captureRequest(item, notePath(item.target), {...noteBody(item.target, item.payload.summary, item.capturedAt), ...data});
+}
+
+async function sendOnlineNote(target: CaptureTarget, summary: string): Promise<void> {
+  if (!session) throw new Error('Sign in before adding a note.');
+  const {tenantId, userId} = session.principal;
+  await captureRequest(session.principal, notePath(target), {...noteBody(target, summary, new Date().toISOString()),
+    captureId: crypto.randomUUID(), captureOwner: {tenantId, userId}});
+}
+
+function signInForCapture(): void {
+  clearSession();
+  closeSession();
+  if (authFlow === 'inapp' || localMode) void login();
+  else void signIn().catch(flash);
+}
+
+function onlineControls(): void {
+  for (const control of app.querySelectorAll<HTMLElement>('.app-main button, .app-main input[type=file], [data-recon-owner], .app-main a.button')) {
+    if (control.closest('[data-offline-action], #capture-items, .load-error') ||
+      control.matches('#capture-sync, #capture-signin, #command-prompt, #retry-load') ||
+      control.getAttribute('href') === '#/leads/new' ||
+      control.matches('a.back')) continue;
+    if (control instanceof HTMLAnchorElement && !/^#\/(new|import|deals\/new|vehicles\/[^/]+\/edit|settings|account\/assistant)([/?]|$)/.test(control.hash)) continue;
+    if (navigator.onLine) {
+      if (!control.hasAttribute('data-offline-disabled')) continue;
+      control.removeAttribute('data-offline-disabled');
+      if (control instanceof HTMLAnchorElement) control.removeAttribute('aria-disabled');
+      else (control as HTMLButtonElement).disabled = false;
+      control.title = control.dataset.onlineTitle ?? '';
+      delete control.dataset.onlineTitle;
+    } else if (!control.hasAttribute('disabled') && !control.hasAttribute('data-offline-disabled')) {
+      control.dataset.offlineDisabled = '';
+      control.dataset.onlineTitle = control.title;
+      control.title = control.id.startsWith('assistant') ? 'Needs a connection — the assistant is online-only.' : 'Needs a connection — this action is online-only.';
+      if (control instanceof HTMLAnchorElement) control.setAttribute('aria-disabled', 'true');
+      else (control as HTMLButtonElement).disabled = true;
+    }
+  }
+}
+app.addEventListener('click', event => {
+  if ((event.target as Element).closest('a[data-offline-disabled]')) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+}, true);
+
 let search = ''; let status = ''; let offset = 0; let routeSequence = 0;
 async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   return (await apiEnvelope<T>(path, method, body)).data;
 }
 async function apiEnvelope<T>(path: string, method = 'GET', body?: unknown, retried = false): Promise<Extract<ApiEnvelope<T>, {data: T}>> {
+  if (!navigator.onLine) throw new Error('Needs a connection — this action is online-only.');
+  if (session && tokenExpired(getToken() ?? '') && !(await refreshSession())) {
+    await handleSessionExpiry();
+    throw new Error('Sign in to continue.');
+  }
   await freshToken();
+  if (session && !identityMatches(session.principal)) throw new Error('Sign in to continue.');
   const response = await fetchWithRetry(`${base}${path}`, {method, headers: {'content-type': 'application/json', ...(getToken() ? {authorization: `Bearer ${getToken()}`} : {})}, ...(body === undefined ? {} : {body: JSON.stringify(body)})});
   const result = await response.json() as ApiEnvelope<T>;
   if (response.status === 401 && !('error' in result && result.error.code === 'MFA_INVALID')) {
     if (!retried && await refreshSession()) return apiEnvelope<T>(path, method, body, true);
-    clearSession();
+    await handleSessionExpiry();
   }
   if ('error' in result) {
     throw Object.assign(new Error(result.error.message), {status: response.status, code: result.error.code});
   }
   if (!response.ok) throw new Error('The request could not be completed.');
   return result;
+}
+async function handleSessionExpiry(): Promise<void> {
+  const current = session;
+  if (current && await hasCaptureWork()) {
+    if (session === current) void syncCapture('automatic');
+  } else if (session === current) {
+    clearSession();
+  }
 }
 async function download(path: string, filename: string): Promise<void> {
   const token = getToken();
@@ -103,7 +243,7 @@ function shell(content: string): void {
       <div id="install-slot" class="install-slot"></div>
       <div class="sidebar-footer">${sidebarUserHtml(session?.user)}${localMode ? '<span class="local-label">Local workspace</span>' : ''}<button id="signout" class="quiet" title="Sign out" aria-label="Sign out">${icon('<path d="M9 3H3v18h6m6-14 5 5-5 5m-7-5h12"/>')}<span class="nav-text">Sign out</span></button></div>
     </div>
-  </aside>${commandBarHtml(`<button type="button" id="sidebar-toggle" class="quiet" aria-expanded="${!slim}" aria-label="${slim ? 'Expand sidebar' : 'Collapse sidebar'}" title="${slim ? 'Expand sidebar' : 'Collapse sidebar'}">${sidebarToggleIcon(slim)}</button>`)}<main class="app-main"><div id="message" class="error" role="alert" tabindex="-1" hidden></div>${content}</main>`;
+  </aside>${commandBarHtml(`<button type="button" id="sidebar-toggle" class="quiet" aria-expanded="${!slim}" aria-label="${slim ? 'Expand sidebar' : 'Collapse sidebar'}" title="${slim ? 'Expand sidebar' : 'Collapse sidebar'}">${sidebarToggleIcon(slim)}</button>`)}<a id="capture-banner" href="#/capture" role="status" hidden></a><main class="app-main"><div id="message" class="error" role="alert" tabindex="-1" hidden></div>${content}</main>`;
   mountCommandBar(app, api);
   mountInstallOffer(app);
   mountAssistant(app.querySelector<HTMLElement>('.command-assistant')!, api, `${session?.principal.tenantId}:${session?.principal.userId}`);
@@ -131,14 +271,18 @@ function shell(content: string): void {
   sidebar.addEventListener('keydown', event => {
     if (event.key === 'Escape') { setMenu(false); toggle.focus(); }
   });
-  document.querySelector('#signout')?.addEventListener('click', () => { clearDrafts(); resetAssistant(); signOut(); });
+  document.querySelector('#signout')?.addEventListener('click', () => {
+    void warnAndSignOut(() => { closeSession(); void signOut(); });
+  });
+  paintCapture();
+  queueMicrotask(onlineControls);
 }
 function badge(value: string): string { return `<span class="badge ${value.replace(' ', '-')}">${e(value)}</span>`; }
 async function login(): Promise<void> {
   if (authFlow === 'inapp') { mountLogin(app, cognito!, async tokens => { storeTokens(tokens); await start(); }); return; }
   app.innerHTML = `<main class="login"><a class="brand" href="#/"><img src="${brandLogoUrl}" alt="freeDMS"></a><h1>Your inventory, in one place.</h1><p>${localMode ? 'Create an empty local workspace to start stocking vehicles. This development session lasts one hour; data is cleared when the API restarts.' : 'Invite-only pilot. Sign in with the account provided by your pilot operator.'}</p><div id="message" class="error" role="alert" tabindex="-1" hidden></div>${localMode ? '<section id="onboarding"></section><h2>Join an existing local workspace</h2><form id="join"><label>Workspace ID<input name="tenantId" required maxlength="128"></label><label>Email<input name="email" type="email" required maxlength="254"></label><label>Authenticator or recovery code (if MFA enabled)<input name="code" autocomplete="one-time-code" maxlength="32"></label><button>Sign in locally</button></form>' : '<button id="cognito" class="primary">Sign in</button>'}</main>`;
   if (localMode) mountOnboarding(document.querySelector<HTMLElement>('#onboarding')!, async data => {
-    const result = await api<{token: string; invites: Invite[]}>('/local/session', 'POST', data);
+    const result = await publicApi<{token: string; invites: Invite[]}>('/local/session', 'POST', data);
     setToken(result.token);
     document.querySelector('#join')?.remove();
     document.querySelector('.login > h2')?.remove();
@@ -149,7 +293,7 @@ async function login(): Promise<void> {
   document.querySelector('#cognito')?.addEventListener('click', () => { void signIn().catch(flash); });
   document.querySelectorAll<HTMLFormElement>('#join').forEach(form => form.addEventListener('submit', async event => {
     event.preventDefault(); const form = event.currentTarget as HTMLFormElement; const button = form.querySelector('button')!; button.disabled = true;
-    try { const data = Object.fromEntries(new FormData(form)); const result = await api<{token: string}>('/local/session', 'POST', data); setToken(result.token); history.replaceState(null, '', '#/'); await start(); }
+    try { const data = Object.fromEntries(new FormData(form)); const result = await publicApi<{token: string}>('/local/session', 'POST', data); setToken(result.token); history.replaceState(null, '', '#/'); await start(); }
     catch (error) { flash(error); button.disabled = false; }
   }));
 }
@@ -189,7 +333,9 @@ async function detail(id: string, sequence: number): Promise<void> {
   shell('<p>Loading vehicle…</p>'); let v = await api<VehicleView>(`/vehicles/${encodeURIComponent(id)}`); if (sequence !== routeSequence) return;
   const serviceHistory = await api<RepairOrderView[]>(`/service/repair-orders?vehicleId=${encodeURIComponent(id)}`); if (sequence !== routeSequence) return;
   const users = await api<User[]>('/users').catch(() => [] as User[]); if (sequence !== routeSequence) return;
-  shell(`<a class="back" href="#/">← Inventory</a><div class="heading"><div><p class="eyebrow">STOCK ${e(v.stockNumber)}</p><h1>${e(`${v.year} ${v.make} ${v.model}`)}</h1><p class="muted">${e(v.trim)} · <span class="mono">${e(v.vin)}</span></p></div><div class="form-actions">${v.status !== 'sold' ? `<a class="button primary" href="#/deals/new/vehicle/${v.id}">Start deal</a>` : ''}<button type="button" id="assistant-summary">Assistant: Summarize</button><a class="button" href="#/vehicles/${v.id}/edit">Edit vehicle</a></div></div>${vehiclePhotosCard}<div class="metrics"><div><span>Status</span>${badge(v.status)}</div><div><span>List price</span><strong>${currency(v.listPrice)}</strong></div><div><span>Acquisition cost</span><strong>${currency(v.cost)}</strong></div><div><span>Time on lot</span><strong>${v.agingDays} days</strong></div></div><div class="detail-grid"><section class="card"><h2>Vehicle details</h2><dl><dt>Mileage</dt><dd>${v.mileage == null ? 'Not set' : v.mileage.toLocaleString('en-US')}</dd><dt>Date stocked</dt><dd>${e(v.dateStocked)}</dd><dt>Location</dt><dd>${e(v.location) || 'Not set'}</dd><dt>Notes</dt><dd class="notes">${e(v.notes) || 'No notes added.'}</dd><dt>Listing description</dt><dd class="notes">${e(v.listingDescription) || 'No listing description saved.'}</dd></dl></section><section id="vehicle-recon" class="card"><h2>Reconditioning</h2>${reconPipelineHtml(v, users)}${v.reconCosts.length ? `<ul class="recon-summary">${v.reconCosts.map(item => `<li><span>${e(item.description)}${item.stepId && (v.reconSteps?.some(s => s.id === item.stepId) || v.reconHistorySteps?.some(s => s.id === item.stepId)) ? ` <small class="muted">(${e((v.reconSteps?.find(s => s.id === item.stepId) ?? v.reconHistorySteps!.find(s => s.id === item.stepId))!.name)}${v.reconSteps?.some(s => s.id === item.stepId) ? '' : ', earlier run'})</small>` : ''}</span><strong>${currency(item.amount)}</strong></li>`).join('')}</ul>` : '<p class="muted">No recon costs added.</p>'}<div class="total"><span>Recon total</span><strong>${currency(v.reconTotal)}</strong></div><div class="total"><span>Cost + recon</span><strong>${currency(v.cost + v.reconTotal)}</strong></div></section></div><section class="card"><h2>Service history</h2>${serviceHistoryHtml(serviceHistory)}</section>${session.principal.role === 'admin' ? '<div class="danger-zone"><button id="delete" class="danger">Delete vehicle</button><p class="muted">Removes the vehicle from inventory. The audit event is retained.</p></div>' : ''}`);
+  const target: CaptureTarget = {kind: 'vehicle', id, label: `${v.year} ${v.make} ${v.model} · ${v.stockNumber}`};
+  shell(`<a class="back" href="#/">← Inventory</a><div class="heading"><div><p class="eyebrow">STOCK ${e(v.stockNumber)}</p><h1>${e(`${v.year} ${v.make} ${v.model}`)}</h1><p class="muted">${e(v.trim)} · <span class="mono">${e(v.vin)}</span></p></div><div class="form-actions">${v.status !== 'sold' ? `<a class="button primary" href="#/deals/new/vehicle/${v.id}">Start deal</a>` : ''}<button type="button" id="assistant-summary">Assistant: Summarize</button><a class="button" href="#/vehicles/${v.id}/edit">Edit vehicle</a></div></div>${vehiclePhotosCard}<div class="metrics"><div><span>Status</span>${badge(v.status)}</div><div><span>List price</span><strong>${currency(v.listPrice)}</strong></div><div><span>Acquisition cost</span><strong>${currency(v.cost)}</strong></div><div><span>Time on lot</span><strong>${v.agingDays} days</strong></div></div><div class="detail-grid"><section class="card"><h2>Vehicle details</h2><dl><dt>Mileage</dt><dd>${v.mileage == null ? 'Not set' : v.mileage.toLocaleString('en-US')}</dd><dt>Date stocked</dt><dd>${e(v.dateStocked)}</dd><dt>Location</dt><dd>${e(v.location) || 'Not set'}</dd><dt>Notes</dt><dd class="notes">${e(v.notes) || 'No notes added.'}</dd><dt>Listing description</dt><dd class="notes">${e(v.listingDescription) || 'No listing description saved.'}</dd></dl>${noteCaptureHtml(target)}</section><section id="vehicle-recon" class="card"><h2>Reconditioning</h2>${reconPipelineHtml(v, users)}${v.reconCosts.length ? `<ul class="recon-summary">${v.reconCosts.map(item => `<li><span>${e(item.description)}${item.stepId && (v.reconSteps?.some(s => s.id === item.stepId) || v.reconHistorySteps?.some(s => s.id === item.stepId)) ? ` <small class="muted">(${e((v.reconSteps?.find(s => s.id === item.stepId) ?? v.reconHistorySteps!.find(s => s.id === item.stepId))!.name)}${v.reconSteps?.some(s => s.id === item.stepId) ? '' : ', earlier run'})</small>` : ''}</span><strong>${currency(item.amount)}</strong></li>`).join('')}</ul>` : '<p class="muted">No recon costs added.</p>'}<div class="total"><span>Recon total</span><strong>${currency(v.reconTotal)}</strong></div><div class="total"><span>Cost + recon</span><strong>${currency(v.cost + v.reconTotal)}</strong></div></section></div><section class="card"><h2>Service history</h2>${serviceHistoryHtml(serviceHistory)}</section>${session?.principal.role === 'admin' ? '<div class="danger-zone"><button id="delete" class="danger">Delete vehicle</button><p class="muted">Removes the vehicle from inventory. The audit event is retained.</p></div>' : ''}`);
+  bindNoteCapture(target, sendOnlineNote);
   if (new URLSearchParams(location.hash.split('?')[1]).get('section') === 'recon') document.querySelector('#vehicle-recon')?.scrollIntoView();
   const reconMove = async (stepId: string, body: Record<string, unknown>) => {
     try { await api<VehicleView>(`/vehicles/${v.id}/recon/steps/${stepId}`, 'POST', {version: v.version, ...body}); await detail(id, sequence); }
@@ -324,7 +470,7 @@ async function route(): Promise<void> {
               try {
                 const signed = await publicApi<{token: string}>('/local/session', 'POST', {tenantId: result.tenantId, email: result.email});
                 if (sequence !== routeSequence) return;
-                setToken(signed.token); session = await api('/session');
+                setToken(signed.token); adoptSession(await api('/session'));
                 history.replaceState(null, '', '#/welcome'); await route();
               } catch { /* The accepted panel provides a manual sign-in path. */ }
             }
@@ -341,6 +487,19 @@ async function route(): Promise<void> {
   if (!session) { await start(); return; } const sequence = ++routeSequence;
   try {
     const parts = location.hash.split('?')[0].replace(/^#\//, '').split('/');
+    if (parts[0] === 'capture') {
+      if (parts[1] === 'lead' && parts[2]) {
+        const target = await localLeadTarget(parts[2]);
+        if (sequence !== routeSequence) return;
+        shell(`<a class="back" href="#/capture">← Work on this phone</a>${target ?
+          `<h1>${e(target.label)}</h1>${noteCaptureHtml(target)}` : '<p>This lead is no longer waiting on this phone.</p>'}`);
+        if (target) bindNoteCapture(target, sendOnlineNote);
+        return;
+      }
+      shell(offlineQueueHtml());
+      bindCaptureQueue(signInForCapture);
+      return;
+    }
     if (parts[0] === 'welcome') {
       const {tenantId, userId, role} = session.principal;
       if (welcomeDismissed(localStorage, tenantId, userId)) { location.hash = '#/'; return; }
@@ -375,12 +534,24 @@ async function route(): Promise<void> {
     else if (parts[0] === 'feeds') await feedRoute({api, download, shell, flash, current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'});
     else if (parts[0] === 'accounting') await accountingRoute(parts, {api, shell, flash, current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'});
     else if (parts[0] === 'fi-products') await fiRoute({api, shell, flash, current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'});
-    else if (parts[0] === 'leads') await crmRoute(parts, {api, apiEnvelope, shell, flash, current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'});
-    else if (parts[0] === 'equity') await crmRoute(parts, {api, apiEnvelope, shell, flash, current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'});
+    else if (parts[0] === 'leads') await crmRoute(parts, {api, apiEnvelope, shell, flash, sendOnlineNote, current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'});
+    else if (parts[0] === 'equity') await crmRoute(parts, {api, apiEnvelope, shell, flash, sendOnlineNote, current: () => sequence === routeSequence, refresh: () => { void route(); }, admin: session.principal.role === 'admin'});
     else if (parts[0] === 'new') await form(undefined, sequence);
     else if (parts[0] === 'vehicles' && parts[1]) { if (parts[2] === 'edit') await form(parts[1], sequence); else await detail(parts[1], sequence); }
     else await list(sequence);
-  } catch (error) { if (sequence === routeSequence) { if (!getToken()) await login(); else { shell(loadErrorHtml(error)); bindLoadRetry(() => { void route(); }); } flash(error); } }
+  } catch (error) {
+    if (sequence !== routeSequence) return;
+    if (!getToken()) { closeSession(); await login(); flash(error); return; }
+    const match = /^#\/(vehicles|leads)\/([\w-]+)(?:\?.*)?$/.exec(location.hash);
+    const target: CaptureTarget | undefined = !navigator.onLine && match
+      ? {kind: match[1] === 'vehicles' ? 'vehicle' : 'lead', id: match[2], label: `${match[1] === 'vehicles' ? 'Vehicle' : 'Lead'} ${match[2]}`}
+      : undefined;
+    shell(loadErrorHtml(error) + (!navigator.onLine && /^#\/leads(?:\?|$)/.test(location.hash) ? '<a class="button primary" href="#/leads/new">Add lead</a>' : '') +
+      (target ? noteCaptureHtml(target) : ''));
+    if (target) bindNoteCapture(target, sendOnlineNote);
+    bindLoadRetry(() => { void route(); });
+    if (navigator.onLine) flash(error);
+  }
 }
 async function start(): Promise<void> {
   try {
@@ -388,7 +559,24 @@ async function start(): Promise<void> {
     await finishSignIn();
     if (location.hash.startsWith('#/share/') || location.hash.startsWith('#/invite/')) { await route(); return; }
     if (!getToken()) { await login(); return; }
-    session = await api('/session');
+    const saved = cachedSession();
+    let next = saved;
+    if (navigator.onLine) {
+      try { next = saved ? await captureRequest<Session>(saved.principal, '/session', {}, 'GET') : await api<Session>('/session'); }
+      catch (error) {
+        if (!saved || ((error as {status?: number}).status !== 401 && navigator.onLine)) throw error;
+        if (navigator.onLine) {
+          adoptSession(saved);
+          if (!(await hasCaptureWork())) { closeSession(); clearSession(); await login(); return; }
+          history.replaceState(null, '', '#/capture');
+          await route();
+          return;
+        }
+      }
+    }
+    if (!next) { await login(); return; }
+    if (!identityMatches(next.principal)) return;
+    adoptSession(next);
     await route();
   }
   catch (error) { await login(); flash(error); }
@@ -398,8 +586,8 @@ const mcpOAuth = new URLSearchParams(location.search).has('mcp_oauth');
 // tab must not leave this tab showing a stale session or another user's data.
 onSharedSessionChange(kind => {
   if (mcpOAuth || !session) return;
-  if (kind === 'signed-out') { session = undefined as unknown as Session; resetAssistant(); void login(); }
-  else if (kind === 'account-changed') { session = undefined as unknown as Session; resetAssistant(); void start(); }
+  if (kind === 'signed-out') { closeSession(); void login(); }
+  else if (kind === 'account-changed') { closeSession(); void start(); }
 });
 window.addEventListener('hashchange', () => { if (!mcpOAuth) void route(); });
 if (mcpOAuth) void import('./mcp-oauth').then(({mountMcpOAuth}) => mountMcpOAuth(app, cognito));
@@ -408,4 +596,35 @@ else void start();
 document.addEventListener('vehicle-photo-prep-approved', event => {
   const vehicle = (event as CustomEvent<VehicleView>).detail;
   if (location.hash === `#/vehicles/${vehicle.id}`) void route();
+});
+
+function refreshCapturePolicy(): void {
+  const current = session;
+  if (!current || !navigator.onLine) return;
+  void captureRequest<Session>(current.principal, '/session', {}, 'GET').then(next => {
+    if (session !== current || !identityMatches(next.principal)) return;
+    current.offlineCaptureEnabled = next.offlineCaptureEnabled;
+    rememberSession();
+    paintCapture();
+  }).catch(() => {});
+}
+window.addEventListener('online', () => {
+  onlineControls(); paintCapture(); void syncCapture('automatic'); refreshCapturePolicy();
+});
+window.addEventListener('offline', () => { onlineControls(); paintCapture(); });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) { void syncCapture('automatic'); refreshCapturePolicy(); }
+});
+document.addEventListener('offline-capture-setting', event => {
+  if (!session) return;
+  session.offlineCaptureEnabled = (event as CustomEvent<boolean>).detail;
+  rememberSession();
+  paintCapture();
+});
+window.addEventListener('storage', event => {
+  if (event.key !== captureSessionKey || !session) return;
+  const saved = cachedSession();
+  if (!saved || !belongs(saved.principal, session.principal)) return;
+  session.offlineCaptureEnabled = saved.offlineCaptureEnabled;
+  paintCapture();
 });

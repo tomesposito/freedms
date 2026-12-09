@@ -1,3 +1,5 @@
+import { bindNoteCapture, captureWork, leadSavedOnPhone, noteCaptureHtml, offlineCaptureEnabled, paint as paintCapture } from './capture-ui';
+import type { CaptureTarget } from './capture-queue';
 import { openAssistantSkill, askAssistant, assistantIsReady } from './assistant';
 import { equityOutreachDraft, declinedWorkOutreachDraft } from './equity-draft';
 import { fetchAllVehicles } from './vehicles.js';
@@ -9,16 +11,16 @@ import { quickEntryCard, bindQuickEntry, takeLeadDraft, fillDraft, reviewNote } 
 import { communicationTypes, isOverdue, leadSources, leadStages, type Customer, type CustomerInput, type LeadView, type User, type VehicleView } from '@freedms/shared';
 import { escapeHtml as e, currency } from './format';
 type Api = <T>(path: string, method?: string, body?: unknown) => Promise<T>;
-interface UI { api: Api; apiEnvelope: <T>(path: string) => Promise<{data: T; total?: number}>; shell: (content: string) => void; flash: (error: unknown) => void; current: () => boolean; refresh: () => void; admin: boolean }
+interface UI { sendOnlineNote: (target: CaptureTarget, summary: string) => Promise<void>; api: Api; apiEnvelope: <T>(path: string) => Promise<{data: T; total?: number}>; shell: (content: string) => void; flash: (error: unknown) => void; current: () => boolean; refresh: () => void; admin: boolean }
 const options = (values: readonly string[], selected = '') => values.map(v => `<option value="${e(v)}" ${selected === v ? 'selected' : ''}>${e(v)}</option>`).join('');
 const input = (label: string, name: string, value = '', attrs = '') => `<label>${label}<input name="${name}" value="${e(value)}" ${attrs}></label>`;
 const select = (label: string, name: string, content: string) => `<label>${label}<select name="${name}">${content}</select></label>`;
-const userOptions = (users: User[], selected: string | null = null) => `<option value="">Unassigned</option>${users.map(u => `<option value="${u.id}" ${u.id === selected ? 'selected' : ''}>${e(u.name)}</option>`).join('')}`;
-const vehicleOptions = (vehicles: VehicleView[], selected: string | null = null) => `<option value="">No vehicle selected</option>${vehicles.map(v => `<option value="${v.id}" ${v.id === selected ? 'selected' : ''}>${e(`${v.stockNumber} · ${v.year} ${v.make} ${v.model}`)}</option>`).join('')}`;
+const userOptions = (users: readonly User[], selected: string | null = null) => `<option value="">Unassigned</option>${users.map(u => `<option value="${u.id}" ${u.id === selected ? 'selected' : ''}>${e(u.name)}</option>`).join('')}`;
+const vehicleOptions = (vehicles: readonly VehicleView[], selected: string | null = null) => `<option value="">No vehicle selected</option>${vehicles.map(v => `<option value="${v.id}" ${v.id === selected ? 'selected' : ''}>${e(`${v.stockNumber} · ${v.year} ${v.make} ${v.model}`)}</option>`).join('')}`;
 function bind(ui: UI, id: string, action: (data: FormData) => Promise<void>) {
   document.querySelector<HTMLFormElement>(`#${id}`)?.addEventListener('submit', async event => {
-    event.preventDefault(); const form = event.currentTarget as HTMLFormElement; const button = form.querySelector<HTMLButtonElement>('button[type=submit], button:not([type])')!; button.disabled = true;
-    try { await action(new FormData(form)); } catch (error) { if (ui.current()) ui.flash(error); } finally { button.disabled = false; }
+    event.preventDefault(); const form = event.currentTarget as HTMLFormElement; const button = form.querySelector<HTMLButtonElement>('button[type=submit], button:not([type])')!; button.disabled = true; button.dataset.busy = '';
+    try { await action(new FormData(form)); } catch (error) { if (ui.current()) ui.flash(error); } finally { delete button.dataset.busy; button.disabled = button.hasAttribute('data-offline-disabled'); paintCapture(); }
   });
 }
 function customerFields(c?: Customer): string {
@@ -31,6 +33,48 @@ function customerData(d: FormData): CustomerInput {
 }
 let filters = {search: '', stage: '', assignee: ''}; let warning = ''; let boardOffset = 0;
 export async function crmRoute(parts: string[], ui: UI): Promise<void> {
+  if (parts[1] === 'new') {
+    const [customers, vehicles, users] = navigator.onLine
+      ? await Promise.all([ui.api<Customer[]>('/customers'), fetchAllVehicles<VehicleView>(ui.api), ui.api<User[]>('/users')])
+        .catch(error => { if (!navigator.onLine) return [[], [], []] as const; throw error; })
+      : [[], [], []] as const;
+    if (!ui.current()) return;
+    const draft = takeLeadDraft();
+    ui.shell(`<a class="back" href="#/leads">← Leads</a><h1>Add lead</h1>${draft ? reviewNote : ''}<form id="lead-form" data-offline-action><section class="card"><h2>Customer</h2>${select('Choose customer', 'customerId', '<option value="">Create a new customer</option>' + customers.map(c => `<option value="${c.id}">${e(`${c.name} · ${c.email || c.phone}`)}</option>`).join(''))}<fieldset id="new-customer">${customerFields()}</fieldset></section><section class="card"><h2>Lead details</h2><div class="form-grid">${select('Source', 'source', options(leadSources))}${input('Vehicle description / interest', 'vehicleDescription', '', 'maxlength="1000"')}${input('Source details', 'sourceDetail', '', 'maxlength="500"')}${select('Assigned to', 'assigneeId', userOptions(users))}${select('Vehicle of interest', 'vehicleId', vehicleOptions(vehicles))}</div><label ${offlineCaptureEnabled() ? '' : 'hidden'}>First lead note<textarea name="firstNote" maxlength="2000"></textarea></label></section><div class="form-actions"><a class="button" href="#/leads">Cancel</a><button class="primary">Save lead</button></div></form>`);
+    if (draft) fillDraft(document.querySelector<HTMLFormElement>('#lead-form')!, {...draft.customer, vehicleDescription: draft.vehicleDescription ?? '', source: draft.source ?? 'walk-in', sourceDetail: draft.sourceDetail ?? ''});
+    document.querySelector<HTMLSelectElement>('[name=customerId]')!.addEventListener('change', event => { const fieldset = document.querySelector<HTMLFieldSetElement>('#new-customer')!; fieldset.disabled = !!(event.target as HTMLSelectElement).value; fieldset.hidden = fieldset.disabled; });
+    const draftSaved = draft ? bindDraftOutcome(document.querySelector<HTMLFormElement>('#lead-form')!, 'lead', ui.api) : () => {};
+    bind(ui, 'lead-form', async d => {
+      const customer = customerData(d);
+      const summary = String(d.get('firstNote') ?? '').trim();
+      const customerId = d.get('customerId');
+      const vehicleId = String(d.get('vehicleId') || '');
+      const vehicle = vehicles.find(candidate => candidate.id === vehicleId);
+      const payload = {...(customerId ? {customerId} : {customer}), source: d.get('source'),
+        sourceDetail: d.get('sourceDetail'), vehicleDescription: d.get('vehicleDescription'),
+        assigneeId: d.get('assigneeId') || null, vehicleId: vehicleId || null};
+      if (!navigator.onLine || summary) {
+        if (!customerId && (!customer.name.trim() || (!customer.phone.trim() && !customer.email.trim()))) {
+          throw new Error('Enter the customer’s name and a phone number or email.');
+        }
+        if (!navigator.onLine && document.querySelector<HTMLFieldSetElement>('#new-customer')?.disabled) {
+          throw new Error('Choose “Create a new customer” to start a lead offline.');
+        }
+        const label = customerId ? customers.find(candidate => candidate.id === customerId)?.name ?? 'Existing customer' : customer.name.trim();
+        await captureWork({kind: 'lead', payload, label, target: vehicle
+          ? {kind: 'vehicle', id: vehicle.id, label: `${vehicle.year} ${vehicle.make} ${vehicle.model} · ${vehicle.stockNumber}`} : null}, summary);
+        if (ui.current()) ui.shell(`<h1>Lead captured</h1><p role="status">${leadSavedOnPhone}</p><div class="form-actions"><a class="button" href="#/capture">Work on this phone</a><a class="button" href="#/leads">Back to leads</a></div>`);
+        return;
+      }
+      const result = await ui.api<{lead: LeadView; duplicateCustomerIds: string[]}>('/leads', 'POST', payload);
+      if (!ui.current()) return;
+      draftSaved();
+      warning = result.duplicateCustomerIds.length ? `Customer saved. ${result.duplicateCustomerIds.length} existing customer(s) share this phone or email. Review the customer before further outreach.` : '';
+      location.hash = `#/leads/${result.lead.id}`;
+    });
+    paintCapture();
+    return;
+  }
   ui.shell('<p>Loading leads…</p>');
   const users = await ui.api<User[]>('/users'); if (!ui.current()) return;
   const customerId = new URLSearchParams(location.hash.split('?')[1]).get('customerId');
@@ -42,21 +86,6 @@ export async function crmRoute(parts: string[], ui: UI): Promise<void> {
   }
   if (parts[0] === 'equity') { await equityMining(ui); return; }
   if (parts[1] === 'equity') { location.hash = '#/equity'; return; }
-  if (parts[1] === 'new') {
-    const [customers, vehicles] = await Promise.all([ui.api<Customer[]>('/customers'), fetchAllVehicles<VehicleView>(ui.api)]); if (!ui.current()) return;
-    const draft = takeLeadDraft();
-    ui.shell(`<a class="back" href="#/leads">← Leads</a><h1>Add lead</h1>${draft ? reviewNote : ''}<form id="lead-form"><section class="card"><h2>Customer</h2>${select('Choose customer', 'customerId', '<option value="">Create a new customer</option>' + customers.map(c => `<option value="${c.id}">${e(`${c.name} · ${c.email || c.phone}`)}</option>`).join(''))}<fieldset id="new-customer">${customerFields()}</fieldset></section><section class="card"><h2>Lead details</h2><div class="form-grid">${select('Source', 'source', options(leadSources))}${input('Vehicle description / interest', 'vehicleDescription', '', 'maxlength="1000"')}${input('Source details', 'sourceDetail', '', 'maxlength="500"')}${select('Assigned to', 'assigneeId', userOptions(users))}${select('Vehicle of interest', 'vehicleId', vehicleOptions(vehicles))}</div></section><div class="form-actions"><a class="button" href="#/leads">Cancel</a><button class="primary">Save lead</button></div></form>`);
-    if (draft) fillDraft(document.querySelector<HTMLFormElement>('#lead-form')!, {...draft.customer, vehicleDescription: draft.vehicleDescription ?? '', source: draft.source ?? 'walk-in', sourceDetail: draft.sourceDetail ?? ''});
-    document.querySelector<HTMLSelectElement>('[name=customerId]')!.addEventListener('change', event => { const fieldset = document.querySelector<HTMLFieldSetElement>('#new-customer')!; fieldset.disabled = !!(event.target as HTMLSelectElement).value; fieldset.hidden = fieldset.disabled; });
-    const draftSaved = draft ? bindDraftOutcome(document.querySelector<HTMLFormElement>('#lead-form')!, 'lead', ui.api) : () => {};
-    bind(ui, 'lead-form', async d => {
-      const result = await ui.api<{lead: LeadView; duplicateCustomerIds: string[]}>('/leads', 'POST', { ...(d.get('customerId') ? {customerId: d.get('customerId')} : {customer: customerData(d)}), source: d.get('source'), sourceDetail: d.get('sourceDetail'), vehicleDescription: d.get('vehicleDescription'), assigneeId: d.get('assigneeId') || null, vehicleId: d.get('vehicleId') || null});
-      if (!ui.current()) return;
-      draftSaved();
-      warning = result.duplicateCustomerIds.length ? `Customer saved. ${result.duplicateCustomerIds.length} existing customer(s) share this phone or email. Review the customer before further outreach.` : '';
-      location.hash = `#/leads/${result.lead.id}`;
-    }); return;
-  }
   if (parts[1]) { await leadDetail(parts[1], users, ui); return; }
   const params = new URLSearchParams(filters); params.set('limit', '100'); params.set('offset', String(boardOffset));
   const {data: leads, total = 0} = await ui.apiEnvelope<LeadView[]>(`/leads?${params}`); if (!ui.current()) return;
@@ -80,7 +109,9 @@ async function leadDetail(id: string, users: User[], ui: UI) {
   const serviceHistory = await ui.api<RepairOrderView[]>(`/service/repair-orders?customerId=${encodeURIComponent(c.id)}`); if (!ui.current()) return;
   const communications = await ui.api<Customer & {timeline: CustomerTimelineEntry[]}>(`/customers/${c.id}`); if (!ui.current()) return;
   const notice = warning; warning = '';
-  ui.shell(`<a class="back" href="#/leads">← Leads</a><div class="heading"><div><p class="eyebrow">${e(l.source)}${l.sourceDetail ? ` · ${e(l.sourceDetail)}` : ''}</p><h1>${e(c.name)}</h1><p>${e(c.phone)} ${e(c.email)}</p></div><div class="form-actions"><button type="button" id="assistant-summary">Assistant: Summarize</button><button type="button" id="assistant-clean">Assistant: Clean this record</button><span class="badge">${e(l.stage)}</span><a class="button primary" href="#/deals/new/lead/${l.id}">Start deal</a></div></div>${notice ? `<p class="warning" role="status">${e(notice)}</p>` : ''}<div class="detail-grid"><section class="card"><h2>Customer</h2><dl><dt>Address</dt><dd>${e(c.address) || 'Not set'}</dd><dt>TCPA consent</dt><dd>${e(c.consent.status)}${c.consent.timestamp ? ` · ${e(new Date(c.consent.timestamp).toLocaleString())}` : ''}<small>${e(c.consent.source)}</small></dd><dt>Notes</dt><dd class="notes">${e(c.notes) || 'No notes added.'}</dd><dt>Vehicle of interest</dt><dd>${vehicle ? `<a href="#/vehicles/${vehicle.id}">${e(`${vehicle.year} ${vehicle.make} ${vehicle.model} · ${vehicle.stockNumber}`)}</a>` : l.vehicleId ? 'Vehicle no longer in inventory' : 'Not linked'}<small>${e(l.vehicleDescription)}</small></dd></dl><details><summary>Edit customer / consent</summary><form id="customer-edit">${customerFields(c)}<button>Save customer</button></form></details></section><section class="card"><h2>Pipeline & assignment</h2><form id="pipeline">${select('Stage', 'stage', options(leadStages, l.stage))}${select('Assigned to', 'assigneeId', userOptions(users, l.assigneeId))}${select('Vehicle of interest', 'vehicleId', vehicleOptions(vehicles, l.vehicleId))}<button>Save lead</button></form></section></div><div class="detail-grid"><section class="card"><h2>Follow-ups</h2>${l.followUps.length ? `<ul class="task-list">${l.followUps.map(t => `<li><span>${e(t.type)} · ${e(new Date(t.dueAt).toLocaleString())} ${isOverdue(t, new Date()) ? '<strong class="overdue">Overdue</strong>' : ''} ${t.done ? ' · Done' : ''} ${t.origin === 'ownership-cycle' ? '<span class="badge">Ownership cycle</span>' : ''} ${t.dismissed ? ' · Dismissed' : ''}</span>${t.dismissed ? `<button type="button" data-task="${t.id}" data-action="dismissed">Restore</button>` : `${!t.done ? `<button type="button" data-task="${t.id}" data-action="dueAt">Snooze (+30 days)</button><button type="button" data-task="${t.id}" data-action="dismissed">Dismiss</button>` : ''}<button type="button" data-task="${t.id}">${t.done ? 'Reopen' : 'Mark done'}</button>`}</li>`).join('')}</ul>` : '<p class="muted">No follow-ups scheduled.</p>'}<form id="follow-up">${select('Type', 'type', options(communicationTypes))}${input('Due date (local time)', 'dueAt', '', 'type="datetime-local" required')}<button>Add follow-up</button></form></section><section class="card"><h2>Log communication</h2><p class="muted">Record a conversation manually. Nothing is sent.</p><form id="communication">${select('Type', 'type', options(communicationTypes))}${select('Direction', 'direction', options(['inbound', 'outbound']))}${input('When (local time)', 'timestamp', localDate(new Date().toISOString()), 'type="datetime-local" required')}<label>Summary<textarea name="summary" required maxlength="2000"></textarea></label><button>Log communication</button></form></section></div><section class="card"><h2>Activity timeline</h2><ol class="timeline">${[...l.activities].sort((a, b) => b.timestamp.localeCompare(a.timestamp)).map(a => `<li><strong>${e(a.kind)}${a.type ? ` · ${e(a.type)} · ${e(a.direction)}` : ''}</strong><p class="notes">${e(a.summary)}</p><small>${e(new Date(a.timestamp).toLocaleString())} · ${e(users.find(u => u.id === a.actorId)?.name || a.actorId)}</small></li>`).join('')}</ol></section><section class="card"><h2>Customer timeline</h2>${communications.timeline.length ? `<ul class="timeline">${communications.timeline.map(a => `<li>${e(a.kind)}${a.type ? ` · ${e(a.type)}` : ''}${a.direction ? ` · ${e(a.direction)}` : ''} · ${e(new Date(a.timestamp).toLocaleString())}<p class="notes">${e(a.summary)}</p>${a.leadId ? `<a href="#/leads/${a.leadId}">View lead</a>` : ''}${a.dealId ? `<a href="#/deals/${a.dealId}">View deal</a>` : ''}</li>`).join('')}</ul>` : '<p class="muted">No history yet for this customer.</p>'}</section><section class="card"><h2>Service history</h2>${serviceHistoryHtml(serviceHistory)}</section>`);
+  const target: CaptureTarget = {kind: 'lead', id, label: c.name};
+  ui.shell(`<a class="back" href="#/leads">← Leads</a><div class="heading"><div><p class="eyebrow">${e(l.source)}${l.sourceDetail ? ` · ${e(l.sourceDetail)}` : ''}</p><h1>${e(c.name)}</h1><p>${e(c.phone)} ${e(c.email)}</p></div><div class="form-actions"><button type="button" id="assistant-summary">Assistant: Summarize</button><button type="button" id="assistant-clean">Assistant: Clean this record</button><span class="badge">${e(l.stage)}</span><a class="button primary" href="#/deals/new/lead/${l.id}">Start deal</a></div></div>${notice ? `<p class="warning" role="status">${e(notice)}</p>` : ''}<div class="detail-grid"><section class="card"><h2>Customer</h2><dl><dt>Address</dt><dd>${e(c.address) || 'Not set'}</dd><dt>TCPA consent</dt><dd>${e(c.consent.status)}${c.consent.timestamp ? ` · ${e(new Date(c.consent.timestamp).toLocaleString())}` : ''}<small>${e(c.consent.source)}</small></dd><dt>Notes</dt><dd class="notes">${e(c.notes) || 'No notes added.'}</dd><dt>Vehicle of interest</dt><dd>${vehicle ? `<a href="#/vehicles/${vehicle.id}">${e(`${vehicle.year} ${vehicle.make} ${vehicle.model} · ${vehicle.stockNumber}`)}</a>` : l.vehicleId ? 'Vehicle no longer in inventory' : 'Not linked'}<small>${e(l.vehicleDescription)}</small></dd></dl><details><summary>Edit customer / consent</summary><form id="customer-edit">${customerFields(c)}<button>Save customer</button></form></details></section><section class="card"><h2>Pipeline & assignment</h2><form id="pipeline">${select('Stage', 'stage', options(leadStages, l.stage))}${select('Assigned to', 'assigneeId', userOptions(users, l.assigneeId))}${select('Vehicle of interest', 'vehicleId', vehicleOptions(vehicles, l.vehicleId))}<button>Save lead</button></form></section></div><div class="detail-grid"><section class="card"><h2>Follow-ups</h2>${l.followUps.length ? `<ul class="task-list">${l.followUps.map(t => `<li><span>${e(t.type)} · ${e(new Date(t.dueAt).toLocaleString())} ${isOverdue(t, new Date()) ? '<strong class="overdue">Overdue</strong>' : ''} ${t.done ? ' · Done' : ''} ${t.origin === 'ownership-cycle' ? '<span class="badge">Ownership cycle</span>' : ''} ${t.dismissed ? ' · Dismissed' : ''}</span>${t.dismissed ? `<button type="button" data-task="${t.id}" data-action="dismissed">Restore</button>` : `${!t.done ? `<button type="button" data-task="${t.id}" data-action="dueAt">Snooze (+30 days)</button><button type="button" data-task="${t.id}" data-action="dismissed">Dismiss</button>` : ''}<button type="button" data-task="${t.id}">${t.done ? 'Reopen' : 'Mark done'}</button>`}</li>`).join('')}</ul>` : '<p class="muted">No follow-ups scheduled.</p>'}<form id="follow-up">${select('Type', 'type', options(communicationTypes))}${input('Due date (local time)', 'dueAt', '', 'type="datetime-local" required')}<button>Add follow-up</button></form></section><section class="card"><h2>Log communication</h2><p class="muted">Record a conversation manually. Nothing is sent.</p><form id="communication">${select('Type', 'type', options(communicationTypes))}${select('Direction', 'direction', options(['inbound', 'outbound']))}${input('When (local time)', 'timestamp', localDate(new Date().toISOString()), 'type="datetime-local" required')}<label>Summary<textarea name="summary" required maxlength="2000"></textarea></label><button>Log communication</button></form></section></div><section class="card"><h2>Activity timeline</h2><ol class="timeline">${[...l.activities].sort((a, b) => b.timestamp.localeCompare(a.timestamp)).map(a => `<li><strong>${e(a.kind)}${a.type ? ` · ${e(a.type)}` : ''}${a.direction ? ` · ${e(a.direction)}` : ''}</strong><p class="notes">${e(a.summary)}</p><small>${e(new Date(a.timestamp).toLocaleString())} · ${e(users.find(u => u.id === a.actorId)?.name || a.actorId)}</small></li>`).join('')}</ol></section><section class="card"><h2>Customer timeline</h2>${communications.timeline.length ? `<ul class="timeline">${communications.timeline.map(a => `<li>${e(a.kind)}${a.type ? ` · ${e(a.type)}` : ''}${a.direction ? ` · ${e(a.direction)}` : ''} · ${e(new Date(a.timestamp).toLocaleString())}<p class="notes">${e(a.summary)}</p>${a.leadId ? `<a href="#/leads/${a.leadId}">View lead</a>` : ''}${a.dealId ? `<a href="#/deals/${a.dealId}">View deal</a>` : ''}</li>`).join('')}</ul>` : '<p class="muted">No history yet for this customer.</p>'}</section><section class="card"><h2>Service history</h2>${serviceHistoryHtml(serviceHistory)}</section>${noteCaptureHtml(target)}`);
+  bindNoteCapture(target, ui.sendOnlineNote);
   document.querySelector('#assistant-summary')?.addEventListener('click', () => openAssistantSkill('lead_summary'));
   document.querySelector('#assistant-clean')?.addEventListener('click', () => openAssistantSkill('clean_record'));
   const update = async (path: string, method: string, data: unknown) => { await ui.api(path, method, data); if (ui.current()) ui.refresh(); };

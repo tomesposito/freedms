@@ -71,9 +71,11 @@ export async function desking(request: ApiRequest, principal: Principal, repo: T
     if (method === 'GET') return response(200, {data: {...(old ?? {...defaultSettings, version: 0}), commissionRateBps: old?.commissionRateBps ?? 0, shareExpiryDays: old?.shareExpiryDays ?? defaultShareExpiryDays}});
     if (method !== 'PUT') throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
     if (principal.role !== 'admin') throw new ApiError(403, 'FORBIDDEN', 'Only administrators can change workspace settings.');
-    const b = parseBody(request.body); onlyKeys(b, ['version', 'taxRateBps', 'taxTradeDifference', 'docFee', 'commissionRateBps', 'shareExpiryDays']);
+    const b = parseBody(request.body); onlyKeys(b, ['version', 'taxRateBps', 'taxTradeDifference', 'docFee', 'commissionRateBps', 'shareExpiryDays', 'offlineCaptureEnabled']);
     const expected = integer(b.version, Number.MAX_SAFE_INTEGER, 'version'); if ((old?.version ?? 0) !== expected) throw conflict();
-    const record: WorkspaceSettings = {...base(), ...taxInput(b), shareExpiryDays: b.shareExpiryDays === undefined ? old?.shareExpiryDays ?? defaultShareExpiryDays : integer(b.shareExpiryDays, 90, 'share link expiry days', 1), commissionRateBps: b.commissionRateBps === undefined ? old?.commissionRateBps ?? 0 : integer(b.commissionRateBps, 10000, 'commission rate'), id: 'workspace', kind: 'settings', version: expected + 1, createdAt: old?.createdAt ?? date};
+    if (b.offlineCaptureEnabled !== undefined && typeof b.offlineCaptureEnabled !== 'boolean') throw invalid('Offline capture must be on or off.');
+    const offlineCaptureEnabled = b.offlineCaptureEnabled ?? old?.offlineCaptureEnabled;
+    const record: WorkspaceSettings = {...base(), ...taxInput(b), ...(offlineCaptureEnabled === undefined ? {} : {offlineCaptureEnabled}), shareExpiryDays: b.shareExpiryDays === undefined ? old?.shareExpiryDays ?? defaultShareExpiryDays : integer(b.shareExpiryDays, 90, 'share link expiry days', 1), commissionRateBps: b.commissionRateBps === undefined ? old?.commissionRateBps ?? 0 : integer(b.commissionRateBps, 10000, 'commission rate'), id: 'workspace', kind: 'settings', version: expected + 1, createdAt: old?.createdAt ?? date};
     await repo.crmWrite([write(record, expected)]); return response(200, {data: record});
   }
   if (path !== '/deals' && !/^\/deals\/[^/]+$/.test(path)) throw missing();

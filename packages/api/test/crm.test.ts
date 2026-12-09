@@ -281,3 +281,61 @@ test('lead page cache is detached, bounded, tenant-local and invalidated only by
   await assert.rejects(repo.leadListPage(query), /Evicted query scanned/);
   evicted.mock.restore();
 });
+
+test('offline lead replays acknowledge the same capture and preserve its duplicate warning', async () => {
+  const {call, makeLead, repositories} = await setup();
+  const original = await makeLead();
+  const captureId = crypto.randomUUID();
+  const capturedAt = '2026-10-18T13:00:00.000Z';
+  const body = {customer, source: 'walk-in', captureId, capturedAt, captureOwner: {tenantId: 'A', userId: 'userA'}};
+  const replies = await Promise.all([call('A', 'POST', '/leads', body), call('A', 'POST', '/leads', body)]);
+  for (const reply of replies) {
+    assert.equal(reply.status, 201);
+    assert.equal(reply.data.captureId, captureId);
+    assert.equal(reply.data.lead.createdAt, capturedAt);
+    assert.equal(reply.data.lead.activities[0].timestamp, capturedAt);
+    assert.deepEqual(reply.data.duplicateCustomerIds, [original.customerId]);
+    assert.equal(reply.data.lead.captureId, undefined);
+  }
+  assert.equal(replies[0].data.lead.id, replies[1].data.lead.id);
+  assert.equal((await repositories.forTenant('A').crmGet('lead', replies[0].data.lead.id))?.captureId, captureId);
+  assert.equal((await call('A', 'GET', '/customers')).data.length, 2);
+  assert.equal((await call('A')).data.length, 2);
+  assert.equal((await call('B', 'POST', '/leads', body)).status, 403);
+  assert.equal((await call('A', 'POST', '/leads', {...body, captureOwner: {tenantId: 'A', userId: 'someone-else'}})).status, 403);
+  assert.deepEqual((await call('B')).data, []);
+});
+
+test('captured lead notes append to the current version and dedupe across capture and record targets', async () => {
+  const {call, repositories} = await setup();
+  const leadCaptureId = crypto.randomUUID();
+  const lead = (await call('A', 'POST', '/leads', {customer, source: 'walk-in', captureId: leadCaptureId})).data.lead;
+  assert.equal((await call('A', 'PUT', `/leads/${lead.id}`, {version: 1, stage: 'contacted'})).status, 200);
+  const note = {captureId: crypto.randomUUID(), type: 'note', summary: 'Wants a callback after 5', timestamp: now.toISOString()};
+  const localTarget = `/leads/${leadCaptureId}/communications`;
+  const recordTarget = `/leads/${lead.id}/communications`;
+  const replies = await Promise.all([call('A', 'POST', localTarget, {...note, targetIsCapture: true}), call('A', 'POST', recordTarget, note)]);
+  for (const reply of replies) assert.deepEqual(reply, {status: 201, data: {captureId: note.captureId}});
+  assert.equal((await call('B', 'POST', localTarget, {...note, targetIsCapture: true})).status, 404);
+  const current = (await call('A', 'GET', `/leads/${lead.id}`)).data;
+  assert.equal(current.stage, 'contacted');
+  assert.equal(current.version, 3);
+  assert.equal(current.activities.filter((entry: {summary: string}) => entry.summary === note.summary).length, 1);
+  assert.equal(current.activities.at(-1).captureId, undefined);
+  assert.equal((await call('A', 'GET', `/customers/${lead.customerId}`)).data.communications[0].captureId, undefined);
+  assert.equal(repositories.eventsForTest('A').filter(event => event.type === 'lead.updated').length, 2);
+});
+
+test('workspace capture settings default on and persist off for that workspace only', async () => {
+  const {call, repositories} = await setup();
+  assert.equal((await call('A', 'GET', '/session')).data.offlineCaptureEnabled, true);
+  const settings = {version: 0, taxRateBps: 0, taxTradeDifference: true, docFee: 0, offlineCaptureEnabled: false};
+  assert.equal((await call('A', 'PUT', '/settings', settings)).data.offlineCaptureEnabled, false);
+  assert.equal((await call('A', 'GET', '/session')).data.offlineCaptureEnabled, false);
+  assert.equal((await call('B', 'GET', '/session')).data.offlineCaptureEnabled, true);
+  assert.equal(repositories.eventsForTest('A').at(-1)?.type, 'settings.created');
+  const staff = await setup('staff');
+  assert.equal((await staff.call('A', 'PUT', '/settings', settings)).status, 403);
+  const replay = await call('A', 'POST', '/leads', {customer, source: 'walk-in', captureId: crypto.randomUUID()});
+  assert.equal(replay.status, 201);
+});

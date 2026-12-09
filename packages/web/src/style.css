@@ -432,3 +432,11 @@ body.assistant-dock-open #assistant-tray{transform:translateX(0);visibility:visi
 .analytics-chart {overflow:hidden}
 .analytics-page th {white-space:normal}
 .analytics-page th,.analytics-page td {padding:.75rem}
+
+#capture-banner:not([hidden]) { display:block; margin-left:var(--sidebar-width); padding:10px 32px; background:#fff1cb; color:#49370c; border-bottom:1px solid #e9dba9; }
+#capture-banner.capture-synced { background:#e9f5ec; color:#173d25; border-color:#c7e4cf; }
+#capture-banner.capture-attention { background:#fce9e5; color:#672718; border-color:#f0cec6; }
+.capture-items { list-style:none; padding:0; display:grid; gap:12px; }
+.capture-items textarea { width:100%; }
+a[data-offline-disabled] { opacity:.55; cursor:not-allowed; }
+@media(max-width:760px) { #capture-banner:not([hidden]) { margin-left:0; padding:10px 18px; } }

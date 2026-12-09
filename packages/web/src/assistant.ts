@@ -1,3 +1,4 @@
+import { connectionNeeded } from './capture-queue';
 import { effectiveVehiclePhotos, PHOTO_PREP_SKILL, type VehicleView } from '@freedms/shared';
 import { approvalFields, prepareBackgroundMedia, preparePhotoInputs, reviewHtml, scopeHtml, type PhotoPrepScope, type PrepReview } from './assistant-photo-prep';
 import { escapeHtml as e } from './format';
@@ -35,7 +36,7 @@ export interface AssistantPool {
   tier: string; status: 'active' | 'past_due' | 'cancelled'; disabled: boolean;
   overageEnabled: boolean; balanceCredits: number; cycleEnd: string;
 }
-export type AssistantState = 'loading' | 'ready' | 'paywall' | 'waiting-list' | 'past-due' | 'disabled' | 'exhausted' | 'unconfigured' | 'unavailable';
+export type AssistantState = 'offline' | 'loading' | 'ready' | 'paywall' | 'waiting-list' | 'past-due' | 'disabled' | 'exhausted' | 'unconfigured' | 'unavailable';
 type ApiError = {code?: string; status?: number};
 export function poolState(pool?: AssistantPool, error?: ApiError): AssistantState {
   if (error?.code === 'ASSISTANT_SANDBOX_RESTRICTED') return 'waiting-list';
@@ -65,6 +66,7 @@ export function receipt(credits: number): string { return `This used ${credits} 
 interface Reply {reply: string; transcript: {tool: string; ok: boolean}[]; creditsUsed: number; proposals?: AssistantProposal[]}
 export interface AssistantTurn {text: string; result?: Reply; error?: string; skill?: string; context?: AssistantContext; applied?: boolean; prep?: PrepReview}
 const locked: Record<AssistantState, string> = {
+  offline: connectionNeeded,
   'waiting-list': 'Paid AI plans are opening soon',
   ready: 'Ask, or tell it what to do…', loading: 'Checking assistant plan…', unavailable: 'Unable to check assistant plan — reopen to retry',
   'past-due': 'Locked — payment is past due',
@@ -167,6 +169,11 @@ function paint(focus = false, preserveScroll = false): void {
 function close(): void { open = false; paint(); trigger?.focus(); }
 async function refreshPool(): Promise<void> {
   const request = ++poolRequest, current = generation;
+  if (!navigator.onLine) {
+    if (state !== 'disabled') state = 'offline';
+    paint();
+    return;
+  }
   const focusComposer = open && state === 'loading';
   try {
     const result = await api<AssistantPool>('/assistant/pool');
@@ -188,7 +195,7 @@ async function refreshPool(): Promise<void> {
 }
 async function send(text: string): Promise<void> {
   text = text.trim();
-  if (!text || busy || state !== 'ready') return;
+  if (!navigator.onLine || !text || busy || state !== 'ready') return;
   const current = generation;
   // Failed messages remain visible, but only completed exchanges form API history.
   const messages = turns.filter(turn => turn.result).slice(-24).flatMap(turn => [{role: 'user', text: turn.text}, {role: 'assistant', text: turn.result!.reply}]);
@@ -295,6 +302,7 @@ export function mountAssistant(container: HTMLElement, request: Api, identity: s
   cluster = container;
   (container.closest('#app') ?? container).append(root);
   buildShell();
+  if (!navigator.onLine && state !== 'disabled') state = 'offline';
   paint(open); void refreshPool().then(() => { if (open) void loadSkills(); });
 }
 
@@ -435,4 +443,10 @@ async function approvePhotoPrep(turn: AssistantTurn, accepted: PrepReview['sugge
   } catch (error) {
     if (generation === current) turn.error = error instanceof Error ? error.message : 'Could not approve changes.';
   } finally { if (generation === current) { busy = false; paint(false, true); } }
+}
+
+if (typeof window !== 'undefined') {
+  const refreshConnection = () => { if (root?.isConnected) void refreshPool(); };
+  window.addEventListener('online', refreshConnection);
+  window.addEventListener('offline', refreshConnection);
 }

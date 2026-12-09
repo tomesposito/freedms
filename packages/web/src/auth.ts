@@ -68,6 +68,14 @@ export function tokenSubject(token: string | null | undefined): string | null {
   if (!token) return null;
   try { const payload = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))); return typeof payload.sub === 'string' ? payload.sub : typeof payload.email === 'string' ? payload.email : null; } catch { return null; }
 }
+export function tokenPrincipal(token: string | null | undefined): {tenantId: string; userId: string} | undefined {
+  try {
+    const claims = JSON.parse(atob(token?.split('.')[1].replace(/-/g, '+').replace(/_/g, '/') ?? ''));
+    if (typeof claims.sub === 'string' && typeof claims['custom:tenant_id'] === 'string') {
+      return {tenantId: claims['custom:tenant_id'], userId: claims.sub};
+    }
+  } catch { /* No identity can be bound to this token. */ }
+}
 export const getAccessToken = () => readShared('freedms-access-token');
 export const getToken = () => readShared('freedms-token');
 export const setToken = (token: string) => writeShared('freedms-token', token);
@@ -102,7 +110,8 @@ export function handleSessionStorageEvent(event: {key?: string | null; newValue?
   if (event.key !== 'freedms-token') return;
   if (!event.newValue) { notify('signed-out'); return; }
   const before = tokenSubject(event.oldValue); const after = tokenSubject(event.newValue);
-  notify(before && after && before !== after ? 'account-changed' : 'refreshed');
+  const oldTenant = tokenPrincipal(event.oldValue)?.tenantId, newTenant = tokenPrincipal(event.newValue)?.tenantId;
+  notify((before && after && before !== after) || oldTenant !== newTenant ? 'account-changed' : 'refreshed');
 }
 function notify(kind: SharedSessionChange): void { for (const handler of [...changeHandlers]) { try { handler(kind); } catch { /* one tab's handler must not break the others */ } } }
 export function onSharedSessionChange(handler: (kind: SharedSessionChange) => void): () => void {

@@ -32,7 +32,7 @@ export interface Tenant { id: string; name: string; createdAt: string; inviteAcc
 export interface User { id: string; name: string; email?: string }
 export interface Membership { tenantId: string; userId: string; role: Role; active: boolean; version?: number }
 export interface SessionUser { id: string; name: string; email: string | null }
-export interface Session { canManagePilotRequests?: boolean; principal: Principal; tenant: Tenant | undefined; mfaEnabled: boolean; user: SessionUser | null }
+export interface Session { offlineCaptureEnabled?: boolean; canManagePilotRequests?: boolean; principal: Principal; tenant: Tenant | undefined; mfaEnabled: boolean; user: SessionUser | null }
 export interface Principal { tenantId: string; userId: string; role: Role }
 export const vehicleStatuses = ['available', 'reserved', 'sold', 'in recon'] as const;
 export type VehicleStatus = typeof vehicleStatuses[number];
@@ -80,6 +80,7 @@ export interface Vehicle extends VehicleInput {
    * lines linked to a prior run's steps stay valid and labelled after a
    * fresh run starts. Server-managed, like reconSteps. */
   reconHistorySteps?: ReconStep[];
+  noteCaptures?: string[];
   reconStartedAt?: string | null;
   readyAt?: string | null;
 }
@@ -106,11 +107,12 @@ export interface CustomerInput { name: string; phone: string; email: string; add
 export interface CrmRecord { id: string; tenantId: string; version: number; createdAt: string; updatedAt: string }
 export interface Customer extends CrmRecord, CustomerInput { kind: 'customer' }
 export interface FollowUp { id: string; type: typeof communicationTypes[number]; dueAt: string; done: boolean; origin?: 'manual' | 'ownership-cycle'; cycleKey?: string; dismissed?: boolean }
-export interface Activity { id: string; kind: 'stage' | 'communication' | 'follow-up' | 'assignment'; actorId: string; timestamp: string; summary: string; type?: typeof communicationTypes[number]; direction?: 'inbound' | 'outbound' }
+export interface Activity { captureId?: string; id: string; kind: 'stage' | 'communication' | 'follow-up' | 'assignment'; actorId: string; timestamp: string; summary: string; type?: typeof communicationTypes[number] | 'note'; direction?: 'inbound' | 'outbound' }
 export interface Lead extends CrmRecord {
   kind: 'lead'; customerId: string; vehicleId: string | null; vehicleDescription: string;
   source: typeof leadSources[number]; sourceDetail: string; stage: LeadStage; assigneeId: string | null;
   activities: Activity[]; followUps: FollowUp[];
+  captureId?: string; captureDuplicateCustomerIds?: string[];
 }
 export interface IntakeCredential extends CrmRecord { kind: 'intake'; hash: string }
 export * from './fi.js';

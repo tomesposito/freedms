@@ -1,3 +1,4 @@
+import { captureKey, captureOwner, captureUuid } from './capture.js';
 import { addOwnershipMonths, equityServiceSignals, ownershipLead, ownershipSignals, saleDate, type DeclinedWorkEntry, type EquityMiningEntry, type CustomerTimelineEntry } from '@freedms/shared';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { isOverdue, type Activity, type CrmEntity, type Customer, type CustomerInput, type Deal, type Lead, type LeadView, type OutboxEvent, type Principal } from '@freedms/shared';
@@ -24,9 +25,13 @@ async function duplicates(repo: TenantRepository, input: CustomerInput): Promise
     (input.phone && normalizedPhone(c.phone) === normalizedPhone(input.phone)) || (input.email && c.email.toLowerCase() === input.email.toLowerCase()))
     .map(c => c.id);
 }
+function publicActivity({captureId: _captureId, ...activity}: Activity) { return activity; }
+function publicLead({captureId: _captureId, captureDuplicateCustomerIds: _duplicates, ...lead}: Lead) {
+  return {...lead, activities: lead.activities.map(publicActivity)};
+}
 async function leadView(repo: TenantRepository, lead: Lead, now: Date): Promise<LeadView> {
   const customer = await repo.crmGet('customer', lead.customerId); if (!customer) throw missing();
-  return {...lead, customer, overdue: lead.followUps.some(t => isOverdue(t, now))};
+  return {...publicLead(lead), customer, overdue: lead.followUps.some(t => isOverdue(t, now))};
 }
 async function references(repo: TenantRepository, vehicle: unknown, assignee: unknown) {
   const vehicleId = vehicle === null || vehicle === undefined || vehicle === '' ? null : requireId(vehicle);
@@ -36,17 +41,35 @@ async function references(repo: TenantRepository, vehicle: unknown, assignee: un
   return {vehicleId, assigneeId};
 }
 export async function createLead(repo: TenantRepository, principal: Principal, b: Record<string, unknown>, now: Date, agent = false) {
-  onlyKeys(b, ['customerId', 'customer', 'vehicleId', 'vehicleDescription', 'source', 'sourceDetail', 'assigneeId']);
+  onlyKeys(b, ['customerId', 'customer', 'vehicleId', 'vehicleDescription', 'source', 'sourceDetail', 'assigneeId', 'captureId', 'captureOwner', 'capturedAt']);
+  captureOwner(b, principal);
+  const captureId = b.captureId === undefined ? undefined : captureUuid(b.captureId);
+  const id = captureId ? captureKey(principal, captureId) : randomUUID();
+  const result = async (lead: Lead, duplicateCustomerIds: string[]) =>
+    ({lead: await leadView(repo, lead, now), duplicateCustomerIds, ...(captureId ? {captureId} : {})});
+  if (captureId) {
+    const existing = await repo.crmGet('lead', id);
+    if (existing?.captureId === captureId) return result(existing, existing.captureDuplicateCustomerIds ?? []);
+  }
   if (!!b.customerId === !!b.customer) throw invalid('Choose an existing customer or supply a new customer.');
   const ctx = context(principal, now, agent); const writes: CrmWrite[] = []; let customer: Customer; let duplicateIds: string[] = [];
   if (b.customerId) { const existing = await repo.crmGet('customer', requireId(b.customerId)); if (!existing) throw missing(); customer = existing; }
   else { const input = customerInput(b.customer); duplicateIds = await duplicates(repo, input); customer = {...ctx.base(), kind: 'customer', ...input}; writes.push(ctx.write(customer)); }
   const refs = await references(repo, b.vehicleId, b.assigneeId);
-  const lead: Lead = {...ctx.base(), kind: 'lead', customerId: customer.id, ...refs,
+  const createdAt = captureId && b.capturedAt !== undefined ? timestamp(b.capturedAt, 'Capture timestamp') : ctx.date;
+  const lead: Lead = {...ctx.base(), id, createdAt, ...(captureId ? {captureId, captureDuplicateCustomerIds: duplicateIds} : {}), kind: 'lead', customerId: customer.id, ...refs,
     vehicleDescription: text(b.vehicleDescription ?? '', 'Vehicle description', 1000, true), source: source(b.source), sourceDetail: text(b.sourceDetail ?? '', 'Source detail', 500, true),
-    stage: 'new', activities: [ctx.activity('stage', 'Lead created: new')], followUps: []};
-  writes.push(ctx.write(lead)); await repo.crmWrite(writes);
-  return {lead: await leadView(repo, lead, now), duplicateCustomerIds: duplicateIds};
+    stage: 'new', activities: [{...ctx.activity('stage', 'Lead created: new'), timestamp: createdAt}], followUps: []};
+  writes.push(ctx.write(lead));
+  try { await repo.crmWrite(writes); }
+  catch (error) {
+    if (captureId && error instanceof ApiError && error.status === 409) {
+      const existing = await repo.crmGet('lead', id);
+      if (existing?.captureId === captureId) return result(existing, existing.captureDuplicateCustomerIds ?? []);
+    }
+    throw error;
+  }
+  return result(lead, duplicateIds);
 }
 export async function intake(request: ApiRequest, repositories: RepositoryFactory, now: Date): Promise<ApiResponse> {
   const token = request.intakeToken ?? ''; const [tenantId, secret, extra] = token.split('.');
@@ -196,7 +219,7 @@ export async function crm(request: ApiRequest, principal: Principal, repo: Tenan
       onlyKeys(query, []);
       if (collection === 'customers') {
         const customer = await repo.crmGet('customer', id); if (!customer) throw missing();
-        const communications = (await repo.crmList('lead')).filter(l => l.customerId === id).flatMap(l => l.activities.filter(a => a.kind === 'communication').map(a => ({...a, leadId: l.id}))).sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+        const communications = (await repo.crmList('lead')).filter(l => l.customerId === id).flatMap(l => l.activities.filter(a => a.kind === 'communication').map(a => ({...publicActivity(a), leadId: l.id}))).sort((a, b) => b.timestamp.localeCompare(a.timestamp));
         const leads = (await repo.crmList('lead')).filter(l => l.customerId === id);
         const timeline: CustomerTimelineEntry[] = leads.flatMap(l => l.activities.map(a => ({timestamp: a.timestamp, kind: a.kind, summary: a.summary, leadId: l.id, ...(a.type ? {type: a.type} : {}), ...(a.direction ? {direction: a.direction} : {})})));
         for (const deal of (await repo.crmList('deal')).filter(d => d.customerId === id)) {
@@ -216,7 +239,7 @@ export async function crm(request: ApiRequest, principal: Principal, repo: Tenan
     const limit = pageNumber(query.limit, 100, 1, 500), offset = pageNumber(query.offset, 0, 0, Number.MAX_SAFE_INTEGER);
     const {leads, customers, total} = await repo.leadListPage({search, stage: stageFilter,
       assignee: query.assignee === 'unassigned' ? null : query.assignee || undefined, limit, offset});
-    return response(200, {data: leads.map((lead, i) => ({...lead, customer: customers[i], overdue: lead.followUps.some(t => isOverdue(t, now))})), total, limit, offset});
+    return response(200, {data: leads.map((lead, i) => ({...publicLead(lead), customer: customers[i], overdue: lead.followUps.some(t => isOverdue(t, now))})), total, limit, offset});
   }
   onlyKeys(query, []);
   if (!['POST', 'PUT'].includes(method)) throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
@@ -234,6 +257,33 @@ export async function crm(request: ApiRequest, principal: Principal, repo: Tenan
     await repo.crmWrite([ctx.write(customer, expected)]); return response(200, {data: customer});
   }
   if (collection !== 'leads') throw missing();
+  if (action === 'communications' && method === 'POST' && !taskId && b.captureId !== undefined) {
+    onlyKeys(b, ['captureId', 'captureOwner', 'targetIsCapture', 'type', 'direction', 'summary', 'timestamp']);
+    captureOwner(b, principal);
+    const captureId = captureUuid(b.captureId);
+    const key = captureKey(principal, captureId);
+    const targetId = b.targetIsCapture === true ? captureKey(principal, captureUuid(id)) : id;
+    const activity = {...ctx.activity('communication', text(b.summary, 'Summary', 2000)),
+      captureId: key, ...(b.type === 'note' ? {type: 'note' as const} :
+        {type: communicationType(b.type), direction: choice(b.direction, ['inbound', 'outbound'] as const, 'direction')}),
+      timestamp: timestamp(b.timestamp, 'Communication timestamp')};
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const lead = await repo.crmGet('lead', targetId);
+      if (!lead) throw missing();
+      if (lead.activities.some(entry => entry.captureId === key)) return response(201, {data: {captureId}});
+      lead.activities.push(activity);
+      checkLeadLimits(lead);
+      const expected = lead.version++;
+      lead.updatedAt = ctx.date;
+      try {
+        await repo.crmWrite([ctx.write(lead, expected)]);
+        return response(201, {data: {captureId}});
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.status !== 409) throw error;
+      }
+    }
+    throw conflict();
+  }
   const lead = await repo.crmGet('lead', id); if (!lead) throw missing(); const expected = version(b.version); if (lead.version !== expected) throw conflict();
   if (!action && method === 'PUT') {
     onlyKeys(b, ['version', 'stage', 'assigneeId', 'vehicleId']);
@@ -262,7 +312,11 @@ export async function crm(request: ApiRequest, principal: Principal, repo: Tenan
     onlyKeys(b, ['version', 'type', 'direction', 'summary', 'timestamp']);
     lead.activities.push({...ctx.activity('communication', text(b.summary, 'Summary', 2000)), type: communicationType(b.type), direction: choice(b.direction, ['inbound', 'outbound'] as const, 'direction'), timestamp: timestamp(b.timestamp, 'Communication timestamp')});
   } else throw missing();
-  if (lead.activities.length > 400 || lead.followUps.length > 200 || Buffer.byteLength(JSON.stringify(lead)) > 250000) throw invalid('This lead has reached its activity limit.');
+  checkLeadLimits(lead);
   lead.version++; lead.updatedAt = ctx.date; await repo.crmWrite([ctx.write(lead, expected)]);
   return response(200, {data: await leadView(repo, lead, now)});
+}
+
+function checkLeadLimits(lead: Lead): void {
+  if (lead.activities.length > 400 || lead.followUps.length > 200 || Buffer.byteLength(JSON.stringify(lead)) > 250000) throw invalid('This lead has reached its activity limit.');
 }

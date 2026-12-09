@@ -125,3 +125,5 @@ import '../packages/web/test/pwa.test.js';
 import '../packages/api/test/mcp-oauth.test.js';
 
 import '../packages/api/test/photo-eval.test.js';
+
+import '../packages/web/test/capture.test.js';

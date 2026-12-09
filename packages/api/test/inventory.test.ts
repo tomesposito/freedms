@@ -223,3 +223,25 @@ test('inventory rejects malformed or out-of-range pagination and unknown keys', 
     assert.equal((await call('A', 'GET', '/vehicles', undefined, query)).status, 400, JSON.stringify(query));
   }
 });
+
+test('vehicle note append dedupes concurrent retries and preserves intervening inventory edits', async () => {
+  const {call, repositories} = await setup();
+  const vehicle = (await call('A', 'POST', '/vehicles', {...input, notes: 'From inventory'})).data;
+  const path = `/vehicles/${vehicle.id}`;
+  const note = {captureId: crypto.randomUUID(), summary: 'Small dent on the driver side', timestamp: now.toISOString()};
+  assert.equal((await call('B', 'POST', `${path}/notes`, note)).status, 404);
+  assert.equal((await call('A', 'PUT', path, {...input, version: 1, listPrice: 140000, notes: 'Written at the desk'})).status, 200);
+  const replies = await Promise.all([call('A', 'POST', `${path}/notes`, note), call('A', 'POST', `${path}/notes`, note)]);
+  for (const reply of replies) assert.deepEqual(reply, {status: 201, data: {captureId: note.captureId}});
+  const latest = (await call('A', 'GET', path)).data;
+  assert.equal(latest.listPrice, 140000);
+  assert.equal(latest.version, 3);
+  assert.match(latest.notes, /Written at the desk\n\n2026-10-19T12:00:00.000Z · .+\nSmall dent on the driver side/);
+  assert.equal(latest.noteCaptures, undefined);
+  assert.equal((await call('A', 'PUT', path, {...input, version: 3, notes: latest.notes, location: 'Back lot'})).status, 200);
+  assert.equal((await call('A', 'POST', `${path}/notes`, note)).status, 201);
+  assert.equal((await call('A', 'GET', path)).data.version, 4);
+  assert.equal(repositories.eventsForTest('A').filter(event => event.type === 'vehicle.updated').length, 3);
+  assert.equal((await call('A', 'DELETE', path, {version: 4})).status, 200);
+  assert.equal((await call('A', 'POST', `${path}/notes`, note)).status, 404);
+});
