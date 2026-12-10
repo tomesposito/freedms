@@ -24,6 +24,13 @@ export class LocalAssistantProvider implements AssistantProvider {
       }
       return {role: 'assistant', content: [{text: `${facts.aboutNote || `${facts.storeName} sells used cars${where}.`}\n\nWe stock ${facts.vehicleCount} vehicle${facts.vehicleCount === 1 ? '' : 's'} today${facts.makes.length ? `, including ${facts.makes.join(' and ')}` : ''}. Browse the live inventory or contact us to plan a visit.`}]};
     }
+    // #240 vehicle description drafting: grounded text from the fact set.
+    if (last[0]?.text?.startsWith('Write a listing description for one vehicle')) {
+      const facts = JSON.parse(last[0].text.split('Fact set (the only facts you may use): ').at(-1)!);
+      const name = [facts.year, facts.make, facts.model, facts.trim].filter(Boolean).join(' ');
+      const miles = facts.mileage === null ? 'Mileage is not listed, so ask us' : `${facts.mileage.toLocaleString('en-US')} miles`;
+      return {role: 'assistant', content: [{text: `${name}, stock ${facts.stockNumber}. ${miles}, priced at ${facts.listPrice}. See it on our lot today.`}]};
+    }
     if (last[0]?.text?.startsWith('Photo prep description.')) {
       const {year, make, model, trim} = JSON.parse(last[0].text.split('Data: ').at(-1)!);
       return {role: 'assistant', content: [{text: [year, make, model, trim].filter(Boolean).join(' ')}]};

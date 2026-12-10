@@ -92,10 +92,14 @@ home hero and About page from the store's own facts and live inventory —
 one credit per draft, failed drafts free. A grounding check flags any
 claim the facts do not support; flags warn, they never block. Nothing
 goes live until the dealer approves, and stores that never draft see the
-built-in text exactly as before. The capture below is the same local
-test-double tour as the chat capture.
+built-in text exactly as before. The same section lists every vehicle
+with no description: draft one, or draft all with the credit total on
+the button. Approving a description writes it to the vehicle, so the
+website and the listing feeds carry the same words, and a price or
+mileage change afterward flags the description as stale. The capture
+below is the same local test-double tour as the chat capture.
 
-![Demo Motors website copy review](docs/screenshots/website-copy.png)
+![Demo Motors website copy review, with a vehicle description draft and the needs-description queue](docs/screenshots/website-copy.png)
 
 **Lot overview**
 

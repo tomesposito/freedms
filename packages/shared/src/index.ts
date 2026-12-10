@@ -125,7 +125,12 @@ export interface WebsiteSettings extends CrmRecord { kind: 'website-settings'; s
 export interface SiteCopyFacts { storeName: string; city: string; address: string; phone: string; hours: string; dealerType: string; vehicleCount: number; makes: string[]; yearMin: number | null; yearMax: number | null; priceMinCents: number | null; priceMaxCents: number | null; aboutNote: string; departments: string[] }
 export type SiteCopySlotName = 'home-hero' | 'about';
 export interface SiteCopySlot extends CrmRecord { kind: 'site-copy-slot'; slot: SiteCopySlotName | 'local-page'; liveText: string | null; liveFactsHash: string; liveFacts: SiteCopyFacts | null; approvedBy: string | null; approvedAt: string | null }
-export interface CopyDraft extends CrmRecord { kind: 'copy-draft'; slot: SiteCopySlotName; text: string; factsUsed: SiteCopyFacts; factsHash: string; flags: string[]; basis: string; status: 'waiting' | 'approved' | 'rejected'; editedByDealer: boolean; creditsCharged: number }
+/** Vehicle description facts (#240, slice 2): the closed fact set for one
+ * vehicle's description draft — its public fields only, never notes, cost,
+ * or recon internals. vehicleVersion is the version the draft was made
+ * against; approval requires the vehicle to still be at that version. */
+export interface VehicleCopyFacts { vehicleId: string; stockNumber: string; year: number; make: string; model: string; trim: string; mileage: number | null; listPriceCents: number; photoCount: number; vehicleVersion: number }
+export interface CopyDraft extends CrmRecord { kind: 'copy-draft'; slot: SiteCopySlotName | 'vehicle'; text: string; factsUsed: SiteCopyFacts | VehicleCopyFacts; factsHash: string; flags: string[]; basis: string; status: 'waiting' | 'approved' | 'rejected'; editedByDealer: boolean; creditsCharged: number; vehicleId?: string; vehicleFacts?: VehicleCopyFacts; liveVehicleFacts?: {listPriceCents: number; mileage: number | null} | null }
 export type CrmEntity = SiteCopySlot | CopyDraft | ReconTemplate | WebsiteSettings | TermsAcceptance | PartsReservation | PrivacyRequest | SignatureRecord | PartsPurchaseOrder | PartsReturn | PricingMatrix | Technician | LaborRate | Invite | Part | PartsSale | ServiceAppointment | RepairOrder | ComplianceRecord | ComplianceCheck | SavedReport | DealShare | ShareResponse | AccountingLock | BankReconciliation | CreditApplication | PayoffQuote | GlAccount | JournalEntry | FiProduct | Customer | Lead | IntakeCredential | Deal | WorkspaceSettings | DealDocument | DocumentRetention;
 export interface LeadView extends Lead { customer: Customer; overdue: boolean }
 export function isOverdue(task: FollowUp, now: Date): boolean { return !task.done && !task.dismissed && Date.parse(task.dueAt) < now.getTime(); }

@@ -10,12 +10,14 @@ export interface WebsiteCopyData {
   facts: SiteCopyFacts;
   gaps: {gap: string; cost: string}[];
   draftsWaiting: (CopyDraft & {replacesText: string | null})[];
+  needsDescriptionList: {id: string; stockNumber: string; year: number; make: string; model: string; trim: string; mileage: number | null; listPriceCents: number; photoCount: number}[];
+  staleDescriptions: {vehicleId: string; stockNumber: string; title: string; text: string; stale: string[]}[];
   currentAbout: string;
   live: {slot: string; liveText: string | null; version: number; stale: string[]}[];
   stale: {slot: string; liveText: string | null; stale: string[]}[];
   tiles: {draftsWaiting: number; needsDescription: number; stale: number};
 }
-const slotLabel = (slot: string) => slot === 'home-hero' ? 'Home hero' : slot === 'about' ? 'About page' : slot;
+const slotLabel = (slot: string) => slot === 'home-hero' ? 'Home hero' : slot === 'about' ? 'About page' : slot === 'vehicle' ? 'Vehicle description' : slot;
 /** Website copy section (#239): drafts queue and all four states — populated,
  * thin, true empty, assistant-off — below the identity form (D-W2). */
 export function websiteCopyHtml(c: WebsiteCopyData) {
@@ -25,14 +27,16 @@ export function websiteCopyHtml(c: WebsiteCopyData) {
     return `<section class="card" id="website-copy"><h2>Website copy</h2><p>Your site currently shows the built-in text: “Used cars, priced plainly.” There is nothing to draft yet — no inventory facts and no store facts.</p><div class="form-actions"><a class="button primary" href="#/new">Add vehicle</a><a class="button" href="#/deals/settings/website">Open Website settings</a></div><p class="muted">Drafts are written only from your store facts and vehicle records — never from reviews, awards, or sales claims the records do not support.</p></section>`;
   }
   const thin = c.state === 'thin' ? `<div class="card"><h3>What the assistant has to work with</h3><p>${e(c.facts.storeName)} · ${c.facts.vehicleCount} vehicle${c.facts.vehicleCount === 1 ? '' : 's'} on the lot${c.facts.makes.length ? ` · ${e(c.facts.makes.join(', '))}` : ''}</p>${c.gaps.length ? `<ul>${c.gaps.map(g => `<li><b>${e(g.gap)}</b> — ${e(g.cost)}.</li>`).join('')}</ul>` : ''}<p class="muted">Adding facts is free and changes nothing live by itself.</p></div>` : '';
-  const drafts = c.draftsWaiting.length ? c.draftsWaiting.map(d => `<article class="card copy-draft" data-draft="${e(d.id)}" data-slot="${e(d.slot)}"><h3>${e(slotLabel(d.slot))}${d.editedByDealer ? ' — Edited by you' : ''}</h3><p class="copy-text">${e(d.text)}</p>${d.replacesText ? `<p class="muted">${d.slot === 'about' ? 'Suggested rewrite — your current text:' : 'This would replace:'}</p><p class="copy-text muted">${e(d.replacesText)}</p>` : ''}<p class="muted">${e(d.basis)}</p>${d.flags.length ? `<ul class="flags">${d.flags.map(f => `<li>${e(f)}</li>`).join('')}</ul>` : ''}<div class="form-actions"><button class="primary" data-act="approve">Approve &amp; publish</button><button data-act="edit">Edit</button><button data-act="reject">Reject</button></div><div class="copy-edit" hidden><label>Your text<textarea rows="5" maxlength="5000">${e(d.text)}</textarea></label><div class="form-actions"><button data-act="save-edit" class="primary">Save edit</button></div></div><p class="copy-status" role="status"></p></article>`).join('') : '<p class="muted">No drafts waiting.</p>';
+  const drafts = c.draftsWaiting.length ? c.draftsWaiting.map(d => `<article class="card copy-draft" data-draft="${e(d.id)}" data-slot="${e(d.slot)}"><h3>${d.slot === 'vehicle' && d.vehicleFacts ? `${d.vehicleFacts.year} ${e(d.vehicleFacts.make)} ${e(d.vehicleFacts.model)}${d.vehicleFacts.trim ? ` ${e(d.vehicleFacts.trim)}` : ''} — ` : ''}${e(slotLabel(d.slot))}${d.editedByDealer ? ' — Edited by you' : ''}</h3><p class="copy-text">${e(d.text)}</p>${d.slot === 'vehicle' ? '<p class="muted">Approving writes this to the vehicle’s listing description. The same text is used word for word in the Facebook catalog feed and the other destination feeds.</p>' : ''}${d.replacesText ? `<p class="muted">${d.slot === 'about' ? 'Suggested rewrite — your current text:' : 'This would replace:'}</p><p class="copy-text muted">${e(d.replacesText)}</p>` : ''}<p class="muted">${e(d.basis)}</p>${d.flags.length ? `<ul class="flags">${d.flags.map(f => `<li>${e(f)}</li>`).join('')}</ul>` : ''}<div class="form-actions"><button class="primary" data-act="approve">Approve &amp; publish</button><button data-act="edit">Edit</button><button data-act="reject">Reject</button></div><div class="copy-edit" hidden><label>Your text<textarea rows="5" maxlength="5000">${e(d.text)}</textarea></label><div class="form-actions"><button data-act="save-edit" class="primary">Save edit</button></div></div><p class="copy-status" role="status"></p></article>`).join('') : '<p class="muted">No drafts waiting.</p>';
+  const needs = c.needsDescriptionList.length ? `<h3>Needs a description</h3>${c.needsDescriptionList.map(v => `<div class="card"><b>${v.year} ${e(v.make)} ${e(v.model)}${v.trim ? ` ${e(v.trim)}` : ''}</b><p class="muted">Stock ${e(v.stockNumber)} · ${v.mileage === null ? 'Mileage not listed' : `${v.mileage.toLocaleString('en-US')} miles`} · $${Math.round(v.listPriceCents / 100).toLocaleString('en-US')} · ${v.photoCount} photo${v.photoCount === 1 ? '' : 's'}</p>${off ? '' : `<div class="form-actions"><button data-draft-vehicle="${e(v.id)}">Draft description · 1 credit</button></div>`}</div>`).join('')}${!off && c.needsDescriptionList.length > 1 ? `<div class="form-actions"><button class="primary" data-draft-all>${c.needsDescriptionList.length > 100 ? 'Draft first 100' : `Draft all ${c.needsDescriptionList.length}`} · ${Math.min(c.needsDescriptionList.length, 100)} credits</button></div><p class="copy-status" id="copy-batch-status" role="status"></p>` : ''}` : '';
+  const staleDesc = c.staleDescriptions.length ? `<h3>Stale descriptions</h3>${c.staleDescriptions.map(s => `<div class="card"><b>${e(s.title)}</b><p class="copy-text">${e(s.text)}</p><p class="flags">Stale: ${e(s.stale.join('; '))}. The live text stays up until you draft fresh or edit it.</p></div>`).join('')}` : '';
   const aboutLive = c.live.some(l => l.slot === 'about');
   const currentAbout = !aboutLive && c.currentAbout ? `<h3>Live copy</h3><div class="card"><b>About page</b><p class="copy-text">${e(c.currentAbout)}</p><p class="muted">This is the About text from your settings above — it is what shoppers see today.</p></div>` : '';
   const live = c.live.length ? `<h3>Live copy</h3>${c.live.map(l => `<div class="card"><b>${e(slotLabel(l.slot))}</b><p class="copy-text">${e(l.liveText ?? '')}</p>${l.stale.length ? `<p class="flags">Stale: ${e(l.stale.join('; '))}. The live text stays up until you draft fresh or edit it.</p>` : ''}${l.slot === 'about' ? '<p class="muted">This approved copy is what shoppers see. Editing the About field above does not change it — draft a fresh version to replace it.</p>' : ''}</div>`).join('')}` : '';
   const draftButtons = off ? '' : `<div class="form-actions"><button data-draft-slot="home-hero">Draft home hero · 1 credit</button><button data-draft-slot="about">Draft About page · 1 credit</button></div><p class="copy-status" id="copy-draft-status" role="status"></p>`;
   const offLine = c.assistantState === 'disabled' ? '<p>Your live copy and these lists work without the assistant. Hand-edit paths: the About field above and each vehicle’s description on its edit page.</p>'
     : off ? '<p>Drafting needs the AI assistant. Your site and these lists work without it.</p><p class="muted">Hand-edit paths: the About field above and each vehicle’s description on its edit page.</p>' : '';
-  return `<section class="card" id="website-copy"><h2>Website copy</h2>${tiles}${offLine}${thin}<h3>Drafts waiting</h3>${drafts}${draftButtons}${currentAbout}${live}<p class="muted">Drafts are written only from your store facts and vehicle records — never from reviews, awards, or sales claims the records do not support.</p></section>`;
+  return `<section class="card" id="website-copy"><h2>Website copy</h2>${tiles}${offLine}${thin}<h3>Drafts waiting</h3>${drafts}${draftButtons}${needs}${currentAbout}${live}${staleDesc}<p class="muted">Drafts are written only from your store facts and vehicle records — never from reviews, awards, or sales claims the records do not support.</p></section>`;
 }
 export async function websiteRoute(ui: UI) {
   if (!ui.admin) { ui.shell('<h1>Website</h1><p>Only administrators can manage the website.</p>'); return; }
@@ -63,6 +67,20 @@ export async function websiteRoute(ui: UI) {
     try { await ui.api('/settings/website-copy/draft', 'POST', {slot: button.dataset.draftSlot}); if (ui.current()) await websiteRoute(ui); }
     catch (error) { if (ui.current()) ui.flash(error); button.disabled = false; }
   }));
+  document.querySelectorAll<HTMLButtonElement>('[data-draft-vehicle]').forEach(button => button.addEventListener('click', async () => {
+    button.disabled = true;
+    try { await ui.api('/settings/website-copy/draft', 'POST', {vehicleId: button.dataset.draftVehicle}); if (ui.current()) await websiteRoute(ui); }
+    catch (error) { if (ui.current()) ui.flash(error); button.disabled = false; }
+  }));
+  const draftAll = document.querySelector<HTMLButtonElement>('[data-draft-all]');
+  draftAll?.addEventListener('click', async () => {
+    draftAll.disabled = true;
+    try {
+      const result = await ui.api<{drafted: unknown[]; failed: {stockNumber: string; message: string}[]; creditsCharged: number}>('/settings/website-copy/draft-batch', 'POST', {vehicleIds: copy.needsDescriptionList.slice(0, 100).map(v => v.id)});
+      if (ui.current()) await websiteRoute(ui);
+      if (ui.current() && result.failed.length) ui.flash(new Error(`Drafted ${result.drafted.length}; could not draft: ${result.failed.map(f => f.stockNumber ? `stock ${f.stockNumber} (${f.message})` : f.message).join('; ')}`));
+    } catch (error) { if (ui.current()) ui.flash(error); draftAll.disabled = false; }
+  });
   document.querySelectorAll<HTMLElement>('.copy-draft').forEach(card => {
     const id = card.dataset.draft!;
     card.querySelectorAll<HTMLButtonElement>('[data-act]').forEach(button => button.addEventListener('click', async () => {

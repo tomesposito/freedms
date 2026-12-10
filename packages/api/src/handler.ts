@@ -157,7 +157,7 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
         if (path === '/settings/website-copy' || path.startsWith('/settings/website-copy/')) {
           // Drafting spends on the provider: the hosted sandbox gate that
           // covers /assistant/ paths covers this spend too.
-          if (!sandboxAllowed && path === '/settings/website-copy/draft' && method === 'POST') throw sandboxDenied();
+          if (!sandboxAllowed && (path === '/settings/website-copy/draft' || path === '/settings/website-copy/draft-batch') && method === 'POST') throw sandboxDenied();
           return siteCopy(request, principal, repo, now(), {provider: options.assistantProvider ?? new UnconfiguredAssistantProvider(), billing: new AssistantBilling(repository, now, options.assistantSeedLocalPlan === true && !options.hosted)});
         }
         if (path === '/settings/recon-template') return reconTemplate(request, principal, repo, now(), request.agent);

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {websiteCopyHtml, type WebsiteCopyData} from '../src/website';
 
 const facts = {storeName: 'Demo Motors', city: 'Rockford', address: '412 W Main St, Rockford, IL', phone: '555-010-2390', hours: 'Mon–Sat 9–6', dealerType: 'independent', vehicleCount: 0, makes: [] as string[], yearMin: null, yearMax: null, priceMinCents: null, priceMaxCents: null, aboutNote: '', departments: [] as string[]};
-const base: WebsiteCopyData = {state: 'empty', assistantState: 'available', facts, gaps: [], draftsWaiting: [], currentAbout: '', live: [], stale: [], tiles: {draftsWaiting: 0, needsDescription: 0, stale: 0}};
+const base: WebsiteCopyData = {state: 'empty', assistantState: 'available', facts, gaps: [], draftsWaiting: [], needsDescriptionList: [], staleDescriptions: [], currentAbout: '', live: [], stale: [], tiles: {draftsWaiting: 0, needsDescription: 0, stale: 0}};
 
 test('website copy true-empty state: one panel, what the site shows now, and the two fix-it buttons', () => {
   const html = websiteCopyHtml(base);
@@ -27,6 +27,30 @@ test('website copy admin-disabled state: assistant entry points do not render at
   assert.ok(!html.includes('data-draft-slot'));
   assert.ok(!/credit/i.test(html));
   assert.match(html, /Website copy/);
+});
+
+test('website copy slice 2 (#240): needs queue names vehicles, batch total is on the button, vehicle cards state the feed consequence', () => {
+  const vfacts = {vehicleId: 'v1', stockNumber: 'A1', year: 2020, make: 'Ford', model: 'F-150', trim: 'XLT', mileage: 62410, listPriceCents: 3199500, photoCount: 0, vehicleVersion: 1};
+  const draft = {id: 'd2', tenantId: 'A', kind: 'copy-draft' as const, slot: 'vehicle' as const, vehicleId: 'v1', vehicleFacts: vfacts, text: 'A 2020 F-150, ready to see.', factsUsed: vfacts, factsHash: 'h2', flags: [], basis: 'Built from: 2020 Ford F-150 XLT · stock A1', status: 'waiting' as const, editedByDealer: false, creditsCharged: 1, version: 2, createdAt: '2026-12-09T00:00:00Z', updatedAt: '2026-12-09T00:00:00Z'};
+  const html = websiteCopyHtml({...base, state: 'populated', facts: {...facts, vehicleCount: 5},
+    draftsWaiting: [{...draft, replacesText: null}],
+    needsDescriptionList: [{id: 'v2', stockNumber: 'A2', year: 2021, make: 'Honda', model: 'CR-V', trim: 'EX', mileage: 41208, listPriceCents: 2340000, photoCount: 3},
+      {id: 'v3', stockNumber: 'A3', year: 2019, make: 'Ford', model: 'Escape', trim: '', mileage: null, listPriceCents: 1590000, photoCount: 0}],
+    staleDescriptions: [{vehicleId: 'v9', stockNumber: 'A9', title: '2022 Toyota Camry SE', text: 'Priced at $21,900.', stale: ['price changed from $21,900 to $20,900']}],
+    tiles: {draftsWaiting: 1, needsDescription: 2, stale: 1}});
+  assert.match(html, /Needs a description/);
+  assert.match(html, /2021 Honda CR-V EX/);
+  assert.match(html, /Draft all 2 · 2 credits/);
+  assert.match(html, /data-draft-vehicle="v2"/);
+  assert.match(html, /used word for word in the Facebook catalog feed/);
+  assert.match(html, /Stale descriptions/);
+  assert.match(html, /price changed from \$21,900 to \$20,900/);
+  const off = websiteCopyHtml({...base, state: 'populated', assistantState: 'off', facts: {...facts, vehicleCount: 5},
+    needsDescriptionList: [{id: 'v2', stockNumber: 'A2', year: 2021, make: 'Honda', model: 'CR-V', trim: 'EX', mileage: 41208, listPriceCents: 2340000, photoCount: 3}],
+    tiles: {draftsWaiting: 0, needsDescription: 1, stale: 0}});
+  assert.match(off, /2021 Honda CR-V EX/);
+  assert.ok(!off.includes('data-draft-vehicle'));
+  assert.ok(!/credit/i.test(off));
 });
 
 test('website copy populated state: draft cards carry basis, flags and approve/edit/reject', () => {

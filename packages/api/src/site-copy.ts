@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { CopyDraft, Principal, SiteCopyFacts, SiteCopySlot, SiteCopySlotName } from '@freedms/shared';
+import { effectiveVehiclePhotos, type CopyDraft, type Principal, type SiteCopyFacts, type SiteCopySlot, type SiteCopySlotName, type Vehicle, type VehicleCopyFacts } from '@freedms/shared';
 import { AssistantBilling, zeroUsage } from './assistant-billing.js';
 import { assistantUnavailable, type AssistantProvider } from './assistant-provider.js';
 import { websiteDefaults } from './dealer-site.js';
@@ -7,7 +7,7 @@ import { ApiError, conflict, missing } from './errors.js';
 import { parseBody, response, type ApiRequest, type ApiResponse } from './handler.js';
 import type { TenantRepository } from './repository.js';
 import { invalid, onlyKeys, text } from './validation.js';
-import { publiclyVisibleVehicles } from './vehicle-photos.js';
+import { isPubliclyVisibleVehicle, publiclyVisibleVehicles } from './vehicle-photos.js';
 
 // Website copy, slice 1 (#239; design website-copy-design.md, D-W1..D-W7).
 // The assistant drafts store-level copy from a closed, server-assembled fact
@@ -159,6 +159,95 @@ export function staleChanges(live: SiteCopyFacts, current: SiteCopyFacts): strin
   return changes;
 }
 
+// --- Vehicle descriptions (slice 2, #240) --------------------------------
+// A description draft is a CopyDraft with slot 'vehicle'. Its fact set is
+// the one vehicle's public fields only; approval writes listingDescription
+// through the versioned vehicle write, and the price/mileage at approval
+// are stored on the draft as its live facts for the staleness check.
+
+export function vehicleCopyFacts(vehicle: Vehicle): VehicleCopyFacts {
+  return {vehicleId: vehicle.id, stockNumber: vehicle.stockNumber, year: vehicle.year, make: vehicle.make, model: vehicle.model,
+    trim: vehicle.trim, mileage: vehicle.mileage ?? null, listPriceCents: vehicle.listPrice,
+    photoCount: effectiveVehiclePhotos(vehicle).length, vehicleVersion: vehicle.version};
+}
+
+/** Hash of the facts a reject sticks to — version excluded, so an unrelated
+ * vehicle edit does not unstick a rejection, but a price/mileage/fact change
+ * makes the vehicle draftable again. */
+export function vehicleFactsHash(facts: VehicleCopyFacts): string {
+  const {vehicleVersion: _version, ...rest} = facts;
+  return createHash('sha256').update(JSON.stringify(rest)).digest('hex').slice(0, 32);
+}
+
+export function vehicleBasisLine(facts: VehicleCopyFacts): string {
+  const parts = [`${facts.year} ${facts.make} ${facts.model}${facts.trim ? ` ${facts.trim}` : ''}`, `stock ${facts.stockNumber}`];
+  if (facts.mileage !== null) parts.push(`${facts.mileage.toLocaleString('en-US')} miles`);
+  parts.push(`$${Math.round(facts.listPriceCents / 100).toLocaleString('en-US')}`);
+  parts.push(`${facts.photoCount} photo${facts.photoCount === 1 ? '' : 's'}`);
+  return `Built from: ${parts.join(' · ')}`;
+}
+
+/** Grounding check for a vehicle description (D-W7, warn-only): the price
+ * must be the vehicle's list price, the mileage its mileage, the year its
+ * year; never-list phrases flag as they do for store copy. */
+export function vehicleGroundingFlags(draft: string, facts: VehicleCopyFacts): string[] {
+  const flags: string[] = [];
+  const priceDollars = Math.round(facts.listPriceCents / 100);
+  const seen = new Set<string>();
+  // The vehicle's own name carries numbers (F-150, Silverado 1500): scrub
+  // its model/trim/stock tokens before scanning, or every honest draft
+  // that names the car flags its own name.
+  const scrub = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  let named = draft;
+  for (const token of [facts.model, facts.trim, facts.stockNumber]) if (token) named = named.replace(new RegExp(scrub(token), 'gi'), ' ');
+  for (const m of named.matchAll(/\$\s?\d[\d,]*(?:\.\d{2})?/g)) {
+    const raw = m[0]; const value = Number(raw.replace(/[$,\s]/g, ''));
+    if (!Number.isFinite(value) || value === priceDollars || seen.has(raw)) continue;
+    seen.add(raw);
+    flags.push(`This draft says '${raw}' — that price is not this vehicle's list price.`);
+  }
+  const allowed = new Set<number>([priceDollars]);
+  if (facts.mileage !== null) allowed.add(facts.mileage);
+  allowed.add(facts.photoCount);
+  for (const m of facts.stockNumber.matchAll(/\d[\d,]*/g)) allowed.add(Number(m[0].replace(/,/g, '')));
+  const noDollars = named.replace(/\$\s?\d[\d,]*(?:\.\d{2})?/g, ' ');
+  for (const m of noDollars.matchAll(/\d[\d,]*/g)) {
+    const raw = m[0]; const value = Number(raw.replace(/,/g, ''));
+    if (!Number.isFinite(value) || seen.has(raw)) continue;
+    // Year-class numbers are checked as years, not pooled with mileage:
+    // a 2020 car does not make "2,020 miles" a supported claim.
+    const ok = /^(19|20)\d{2}$/.test(raw) ? value === facts.year : allowed.has(value);
+    if (ok) continue;
+    seen.add(raw);
+    flags.push(`This draft says '${raw}' — that number is not in this vehicle's record.`);
+  }
+  for (const {pattern, label} of NEVER) {
+    const hit = draft.match(pattern);
+    if (hit) flags.push(`This draft mentions ${label} ('${hit[0]}') — your records do not support that claim.`);
+  }
+  for (const m of draft.matchAll(new RegExp(TENURE.source, 'gi')))
+    flags.push(`This draft says '${m[0]}' — years in business and founding claims are not in this vehicle's record.`);
+  return flags;
+}
+
+export function vehicleDraftPrompt(facts: VehicleCopyFacts): string {
+  // Only the eight public fields go to the model — not the vehicle's
+  // internal id or record version, and never notes, cost, or recon data.
+  const pub = {stockNumber: facts.stockNumber, year: facts.year, make: facts.make, model: facts.model, trim: facts.trim,
+    mileage: facts.mileage, listPrice: `$${Math.round(facts.listPriceCents / 100).toLocaleString('en-US')}`, photoCount: facts.photoCount};
+  return `Write a listing description for one vehicle: two to four short sentences a shopper would read on the dealer's website and in listing feeds. Use only its year, make, model, trim, mileage, list price, stock number and photo count, exactly as given. No history claims about this car.\n\nFact set (the only facts you may use): ${JSON.stringify(pub)}`;
+}
+
+/** Named changes between a description's live facts (price/mileage at
+ * approval) and the vehicle today — the staleness check, records only. */
+export function descriptionStaleChanges(live: {listPriceCents: number; mileage: number | null}, vehicle: Vehicle): string[] {
+  const changes: string[] = [];
+  const money = (cents: number) => `$${Math.round(cents / 100).toLocaleString('en-US')}`;
+  if (live.listPriceCents !== vehicle.listPrice) changes.push(`price changed from ${money(live.listPriceCents)} to ${money(vehicle.listPrice)}`);
+  if (live.mileage !== (vehicle.mileage ?? null)) changes.push(`mileage changed from ${live.mileage === null ? 'not listed' : live.mileage.toLocaleString('en-US')} to ${vehicle.mileage == null ? 'not listed' : vehicle.mileage.toLocaleString('en-US')}`);
+  return changes;
+}
+
 interface Deps { provider: AssistantProvider; billing: AssistantBilling }
 
 export async function siteCopy(request: ApiRequest, principal: Principal, repo: TenantRepository, now: Date, deps: Deps): Promise<ApiResponse> {
@@ -167,6 +256,71 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
   const path = request.path.replace(/\/$/, '');
   const event = (type: 'site-copy-slot.created' | 'site-copy-slot.updated' | 'copy-draft.created' | 'copy-draft.updated', aggregateId: string, aggregateVersion: number) =>
     ({id: randomUUID(), tenantId: principal.tenantId, actorId: principal.userId, aggregateId, aggregateVersion, type, occurredAt: now.toISOString(), deliveryStatus: 'pending' as const});
+
+  // One vehicle description draft, same save-then-settle discipline as the
+  // slot flow: a failed generation charges nothing and saves nothing; a
+  // settlement failure voids the saved draft without sticking to the hash.
+  const draftVehicle = async (vehicle: Vehicle): Promise<CopyDraft> => {
+    const facts = vehicleCopyFacts(vehicle);
+    const hash = vehicleFactsHash(facts);
+    const blocked = (list: CopyDraft[]) => list.some(d => d.slot === 'vehicle' && d.vehicleId === vehicle.id && d.factsHash === hash && d.status === 'waiting')
+      || list.some(d => d.slot === 'vehicle' && d.vehicleId === vehicle.id && d.factsHash === hash && d.status === 'rejected' && d.creditsCharged > 0);
+    if (blocked(await repo.crmList('copy-draft')))
+      throw new ApiError(409, 'COPY_DRAFT_EXISTS', 'A draft from these same facts is already waiting, or you rejected one. Change the vehicle\'s price or mileage, then draft again.');
+    const meter = await deps.billing.meter(principal);
+    const stop = await meter.beforeWrite(SITE_COPY_PRICE);
+    if (stop) throw new ApiError(402, 'ASSISTANT_CREDITS_EXHAUSTED', stop);
+    let usage = zeroUsage;
+    let generated: string;
+    try {
+      const answer = await deps.provider.converse([{role: 'user', content: [{text: vehicleDraftPrompt(facts)}]}], [], {system: DRAFT_SYSTEM, onUsage: value => { usage = value; }});
+      generated = (answer.content?.map(block => block.text ?? '').join('') ?? '').trim();
+    } catch (error) {
+      if (usage !== zeroUsage) await meter.recordUsage?.(usage);
+      throw error;
+    }
+    if (!generated || generated.length > 5000) {
+      if (usage !== zeroUsage) await meter.recordUsage?.(usage);
+      throw new ApiError(502, 'ASSISTANT_PROVIDER_FAILED', 'The draft could not be written. No credit was charged.');
+    }
+    if (blocked(await repo.crmList('copy-draft')))
+      throw new ApiError(409, 'COPY_DRAFT_EXISTS', 'A draft from these same facts is already waiting, or you rejected one. Change the vehicle\'s price or mileage, then draft again.');
+    const date = now.toISOString();
+    // Deterministic id per vehicle+facts: two concurrent draft requests
+    // for the same facts collide on the create's version check instead
+    // of both saving and both charging. An approved record under that id
+    // means this exact text was already approved once — a fresh draft
+    // then gets a random id. A voided (uncharged) record is overwritten
+    // in place.
+    const baseId = `vd-${vehicle.id}-${hash}`;
+    const prior = await repo.crmGet('copy-draft', baseId);
+    const overwrite = prior && prior.status !== 'approved' ? prior : undefined;
+    const draftId = overwrite || !prior ? baseId : randomUUID();
+    const startVersion = overwrite ? overwrite.version + 1 : 1;
+    const draft: CopyDraft = {id: draftId, tenantId: principal.tenantId, kind: 'copy-draft', slot: 'vehicle', vehicleId: vehicle.id, vehicleFacts: facts, text: generated,
+      factsUsed: facts, factsHash: hash, flags: vehicleGroundingFlags(generated, facts), basis: vehicleBasisLine(facts),
+      status: 'waiting', editedByDealer: false, creditsCharged: 0, version: startVersion, createdAt: overwrite?.createdAt ?? date, updatedAt: date};
+    await repo.crmWrite([{record: draft, expectedVersion: startVersion - 1, event: event(overwrite ? 'copy-draft.updated' : 'copy-draft.created', draft.id, startVersion)}]);
+    const settlement = await meter.charge(`website copy draft (vehicle ${facts.stockNumber})`, SITE_COPY_PRICE, usage);
+    if (settlement) {
+      const voided: CopyDraft = {...draft, status: 'rejected', version: startVersion + 1, updatedAt: now.toISOString()};
+      await repo.crmWrite([{record: voided, expectedVersion: startVersion, event: event('copy-draft.updated', draft.id, startVersion + 1)}]).catch(() => undefined);
+      throw new ApiError(402, 'ASSISTANT_SETTLEMENT_FAILED', settlement);
+    }
+    await meter.finish();
+    const charged: CopyDraft = {...draft, creditsCharged: 1, version: startVersion + 1, updatedAt: now.toISOString()};
+    // The debit is real and the draft exists; one retry on the marker
+    // write before surfacing a failure for a draft the dealer can use.
+    await repo.crmWrite([{record: charged, expectedVersion: startVersion, event: event('copy-draft.updated', draft.id, startVersion + 1)}])
+      .catch(() => repo.crmWrite([{record: charged, expectedVersion: startVersion, event: event('copy-draft.updated', draft.id, startVersion + 1)}]));
+    return charged;
+  };
+  const visibleVehicle = async (id: unknown): Promise<Vehicle> => {
+    if (typeof id !== 'string' || !id) throw invalid('Choose a vehicle to draft.');
+    const vehicle = await repo.get(id); if (!vehicle) throw missing();
+    if (!isPubliclyVisibleVehicle(vehicle)) throw invalid('Only vehicles on the public site (available) can be drafted a description.');
+    return vehicle;
+  };
 
   if (path === '/settings/website-copy' && method === 'GET') {
     onlyKeys(request.query ?? {}, []);
@@ -177,26 +331,88 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     const assistantState = !deps.provider.configured || !status ? 'off' as const
       : status.status === 'disabled' ? 'disabled' as const : status.status === 'ok' ? 'available' as const : 'off' as const;
     const available = await repo.list({status: 'available'});
-    const needsDescription = publiclyVisibleVehicles(available).filter(v => !v.listingDescription?.trim()).length;
+    const visible = publiclyVisibleVehicles(available);
+    // A vehicle with a draft already waiting is being handled — it leaves
+    // the actionable queue (and its tile count) until the draft is decided.
+    const waitingVehicleIds = new Set(drafts.filter(d => d.slot === 'vehicle' && d.status === 'waiting').map(d => d.vehicleId));
+    const needsList = visible.filter(v => !v.listingDescription?.trim() && !waitingVehicleIds.has(v.id));
+    const needsDescription = needsList.length;
     const live = slots.filter(s => s.liveText).map(s => ({slot: s.slot, liveText: s.liveText, version: s.version, stale: s.liveFacts ? staleChanges(s.liveFacts, facts) : []}));
     const gaps = factGaps(facts);
     const settings = await repo.crmGet('website-settings', 'website');
     const waiting = drafts.filter(d => d.status === 'waiting');
+    // Approved descriptions whose price/mileage moved since approval —
+    // only while the approved text is still the vehicle's live text.
+    const byId = new Map(available.map(v => [v.id, v]));
+    // Only the latest approval per vehicle speaks for its live text: an
+    // older approval of identical wording must not keep a freshly
+    // approved description marked stale.
+    const latestApproved = new Map<string, CopyDraft>();
+    for (const d of drafts) {
+      if (d.slot !== 'vehicle' || d.status !== 'approved' || !d.liveVehicleFacts || !d.vehicleId) continue;
+      const prev = latestApproved.get(d.vehicleId);
+      if (!prev || d.updatedAt > prev.updatedAt) latestApproved.set(d.vehicleId, d);
+    }
+    const staleDescriptions = [...latestApproved.values()]
+      .flatMap(d => {
+        const vehicle = byId.get(d.vehicleId!);
+        if (!vehicle || vehicle.listingDescription !== d.text) return [];
+        const changes = descriptionStaleChanges(d.liveVehicleFacts!, vehicle);
+        return changes.length ? [{vehicleId: vehicle.id, stockNumber: vehicle.stockNumber,
+          title: `${vehicle.year} ${vehicle.make} ${vehicle.model}${vehicle.trim ? ` ${vehicle.trim}` : ''}`,
+          text: d.text, stale: changes}] : [];
+      });
     // What each waiting draft would replace, so the card can show the
     // dealer's current text beside the draft (the dealer's words win).
-    const draftsWaiting = waiting.map(d => ({...d, replacesText: d.slot === 'about'
+    const draftsWaiting = waiting.map(d => ({...d, replacesText: d.slot === 'vehicle'
+      ? byId.get(d.vehicleId ?? '')?.listingDescription || null
+      : d.slot === 'about'
       ? slots.find(s => s.slot === 'about')?.liveText ?? (settings?.about || null)
       : slots.find(s => s.slot === 'home-hero')?.liveText ?? null}));
     const state = facts.vehicleCount === 0 && !facts.address && !facts.hours && !facts.aboutNote && !live.length && !waiting.length ? 'empty' as const
       : gaps.length || facts.vehicleCount < 3 ? 'thin' as const : 'populated' as const;
     return response(200, {data: {state, assistantState, facts, gaps, hasSettings: !!settings, currentAbout: settings?.about ?? '',
       draftsWaiting,
+      needsDescriptionList: needsList.map(v => { const f = vehicleCopyFacts(v); return {id: v.id, stockNumber: f.stockNumber, year: f.year, make: f.make, model: f.model, trim: f.trim, mileage: f.mileage, listPriceCents: f.listPriceCents, photoCount: f.photoCount}; }),
+      staleDescriptions,
       live, stale: live.filter(s => s.stale.length),
-      tiles: {draftsWaiting: waiting.length, needsDescription, stale: live.filter(s => s.stale.length).length}}});
+      tiles: {draftsWaiting: waiting.length, needsDescription, stale: live.filter(s => s.stale.length).length + staleDescriptions.length}}});
+  }
+
+  if (path === '/settings/website-copy/draft-batch' && method === 'POST') {
+    const b = parseBody(request.body); onlyKeys(b, ['vehicleIds']);
+    if (!Array.isArray(b.vehicleIds) || !b.vehicleIds.length || b.vehicleIds.length > 100 || new Set(b.vehicleIds).size !== b.vehicleIds.length)
+      throw invalid('Choose the vehicles to draft.');
+    if (!deps.provider.configured) throw assistantUnavailable();
+    const drafted: CopyDraft[] = [];
+    const failed: {vehicleId: string; stockNumber: string; message: string}[] = [];
+    const vehicles: Vehicle[] = [];
+    for (const id of b.vehicleIds) {
+      try { vehicles.push(await visibleVehicle(id)); } catch (error) {
+        failed.push({vehicleId: String(id), stockNumber: '', message: error instanceof ApiError ? error.message : 'That vehicle could not be drafted.'});
+      }
+    }
+    for (let i = 0; i < vehicles.length; i++) {
+      const vehicle = vehicles[i];
+      try { drafted.push(await draftVehicle(vehicle)); } catch (error) {
+        failed.push({vehicleId: vehicle.id, stockNumber: vehicle.stockNumber, message: error instanceof ApiError ? error.message : 'The draft could not be written. No credit was charged.'});
+        // Out of credits: every remaining item would fail the same way —
+        // account for each of them instead of dropping them silently.
+        if (error instanceof ApiError && error.code === 'ASSISTANT_CREDITS_EXHAUSTED') {
+          for (const rest of vehicles.slice(i + 1)) failed.push({vehicleId: rest.id, stockNumber: rest.stockNumber, message: 'Not drafted — the assistant credit pool ran out. No credit was charged.'});
+          break;
+        }
+      }
+    }
+    return response(201, {data: {drafted, failed, creditsCharged: drafted.reduce((sum, d) => sum + d.creditsCharged, 0)}});
   }
 
   if (path === '/settings/website-copy/draft' && method === 'POST') {
-    const b = parseBody(request.body); onlyKeys(b, ['slot']);
+    const b = parseBody(request.body); onlyKeys(b, ['slot', 'vehicleId']);
+    if (b.vehicleId !== undefined) {
+      if (!deps.provider.configured) throw assistantUnavailable();
+      return response(201, {data: await draftVehicle(await visibleVehicle(b.vehicleId))});
+    }
     if (!SLOTS.includes(b.slot as SiteCopySlotName)) throw invalid('Choose a copy slot to draft.');
     const slot = b.slot as SiteCopySlotName;
     if (!deps.provider.configured) throw assistantUnavailable();
@@ -268,9 +484,25 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     }
     if (action === 'edit') {
       const edited = text(b.text, 'Draft text', 5000);
-      const updated: CopyDraft = {...draft, text: edited, flags: groundingFlags(edited, draft.factsUsed), editedByDealer: true, version: draft.version + 1, updatedAt: date};
+      const flags = draft.slot === 'vehicle' && draft.vehicleFacts ? vehicleGroundingFlags(edited, draft.vehicleFacts) : groundingFlags(edited, draft.factsUsed as SiteCopyFacts);
+      const updated: CopyDraft = {...draft, text: edited, flags, editedByDealer: true, version: draft.version + 1, updatedAt: date};
       await repo.crmWrite([{record: updated, expectedVersion: draft.version, event: event('copy-draft.updated', draft.id, updated.version)}]);
       return response(200, {data: updated});
+    }
+    if (draft.slot === 'vehicle') {
+      // Approve writes the description through the vehicle path: the
+      // vehicle must still be at the version the draft was made against,
+      // or a newer edit (possibly the dealer's own description) wins and
+      // this approval conflicts instead of overwriting it.
+      const vehicle = draft.vehicleId ? await repo.get(draft.vehicleId) : undefined;
+      if (!vehicle || !draft.vehicleFacts) throw missing();
+      if (vehicle.version !== draft.vehicleFacts.vehicleVersion) throw conflict();
+      const updatedVehicle: Vehicle = {...vehicle, listingDescription: draft.text, version: vehicle.version + 1, updatedAt: date};
+      const updated: CopyDraft = {...draft, status: 'approved', liveVehicleFacts: {listPriceCents: vehicle.listPrice, mileage: vehicle.mileage}, version: draft.version + 1, updatedAt: date};
+      await repo.crmWrite(
+        [{record: updated, expectedVersion: draft.version, event: event('copy-draft.updated', draft.id, updated.version)}],
+        [{record: updatedVehicle, expectedVersion: vehicle.version, event: {id: randomUUID(), tenantId: principal.tenantId, actorId: principal.userId, aggregateId: vehicle.id, aggregateVersion: updatedVehicle.version, type: 'vehicle.updated', occurredAt: date, deliveryStatus: 'pending' as const}}]);
+      return response(200, {data: {draft: updated, vehicle: updatedVehicle}});
     }
     // Approve IS publish: pages render per request from the slot record.
     // Approving an About draft writes the About SLOT only — the settings
@@ -280,7 +512,7 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     // seen the current slot version, or a fresher approval wins silently.
     if (b.slotVersion !== (oldSlot?.version ?? 0)) throw conflict();
     const slotRecord: SiteCopySlot = {id: draft.slot, tenantId: principal.tenantId, kind: 'site-copy-slot', slot: draft.slot,
-      liveText: draft.text, liveFactsHash: draft.factsHash, liveFacts: draft.factsUsed,
+      liveText: draft.text, liveFactsHash: draft.factsHash, liveFacts: draft.factsUsed as SiteCopyFacts,
       approvedBy: principal.userId, approvedAt: date, version: (oldSlot?.version ?? 0) + 1,
       createdAt: oldSlot?.createdAt ?? date, updatedAt: date};
     const updated: CopyDraft = {...draft, status: 'approved', version: draft.version + 1, updatedAt: date};
