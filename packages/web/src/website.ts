@@ -17,7 +17,7 @@ export interface WebsiteCopyData {
   stale: {slot: string; liveText: string | null; stale: string[]}[];
   tiles: {draftsWaiting: number; needsDescription: number; stale: number};
 }
-const slotLabel = (slot: string) => slot === 'home-hero' ? 'Home hero' : slot === 'about' ? 'About page' : slot === 'vehicle' ? 'Vehicle description' : slot;
+const slotLabel = (slot: string) => slot === 'home-hero' ? 'Home hero' : slot === 'about' ? 'About page' : slot === 'local-page' ? 'Local page' : slot === 'vehicle' ? 'Vehicle description' : slot;
 /** Website copy section (#239): drafts queue and all four states — populated,
  * thin, true empty, assistant-off — below the identity form (D-W2). */
 export function websiteCopyHtml(c: WebsiteCopyData) {
@@ -33,7 +33,7 @@ export function websiteCopyHtml(c: WebsiteCopyData) {
   const aboutLive = c.live.some(l => l.slot === 'about');
   const currentAbout = !aboutLive && c.currentAbout ? `<h3>Live copy</h3><div class="card"><b>About page</b><p class="copy-text">${e(c.currentAbout)}</p><p class="muted">This is the About text from your settings above — it is what shoppers see today.</p></div>` : '';
   const live = c.live.length ? `<h3>Live copy</h3>${c.live.map(l => `<div class="card"><b>${e(slotLabel(l.slot))}</b><p class="copy-text">${e(l.liveText ?? '')}</p>${l.stale.length ? `<p class="flags">Stale: ${e(l.stale.join('; '))}. The live text stays up until you draft fresh or edit it.</p>` : ''}${l.slot === 'about' ? '<p class="muted">This approved copy is what shoppers see. Editing the About field above does not change it — draft a fresh version to replace it.</p>' : ''}</div>`).join('')}` : '';
-  const draftButtons = off ? '' : `<div class="form-actions"><button data-draft-slot="home-hero">Draft home hero · 1 credit</button><button data-draft-slot="about">Draft About page · 1 credit</button></div><p class="copy-status" id="copy-draft-status" role="status"></p>`;
+  const draftButtons = off ? '' : `<div class="form-actions"><button data-draft-slot="home-hero">Draft home hero · 1 credit</button><button data-draft-slot="about">Draft About page · 1 credit</button>${c.facts.city && c.facts.vehicleCount > 0 ? '<button data-draft-slot="local-page">Draft local page · 1 credit</button>' : ''}</div><p class="copy-status" id="copy-draft-status" role="status"></p>${!c.facts.city ? '<p class="muted">No local page yet — set your store address above and your site gains a “Used cars in your town” page for the town in that address.</p>' : c.facts.vehicleCount === 0 ? '<p class="muted">Your local page is up. Draft copy for it once a vehicle is on the lot — it is built from your live inventory facts.</p>' : ''}`;
   const offLine = c.assistantState === 'disabled' ? '<p>Your live copy and these lists work without the assistant. Hand-edit paths: the About field above and each vehicle’s description on its edit page.</p>'
     : off ? '<p>Drafting needs the AI assistant. Your site and these lists work without it.</p><p class="muted">Hand-edit paths: the About field above and each vehicle’s description on its edit page.</p>' : '';
   return `<section class="card" id="website-copy"><h2>Website copy</h2>${tiles}${offLine}${thin}<h3>Drafts waiting</h3>${drafts}${draftButtons}${needs}${currentAbout}${live}${staleDesc}<p class="muted">Drafts are written only from your store facts and vehicle records — never from reviews, awards, or sales claims the records do not support.</p></section>`;

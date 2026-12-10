@@ -17,14 +17,10 @@ import { isPubliclyVisibleVehicle, publiclyVisibleVehicles } from './vehicle-pho
 // generations never charge. No template fallback when the assistant is off.
 
 export const SITE_COPY_PRICE = {actionClass: 'answer', credits: 1} as const;
-const SLOTS: SiteCopySlotName[] = ['home-hero', 'about'];
+const SLOTS: SiteCopySlotName[] = ['home-hero', 'about', 'local-page'];
 
-export function cityOf(address: string): string {
-  // "412 W Main St, Rockford, IL 61101" -> "Rockford". Free-text fallback:
-  // the second comma segment, else empty (no city to name).
-  const parts = address.split(',').map(part => part.trim()).filter(Boolean);
-  return parts.length >= 2 ? parts[1] : '';
-}
+import { cityOf, stateOf } from './site-address.js';
+export { cityOf, stateOf };
 
 export async function assembleSiteCopyFacts(repo: TenantRepository, slot?: SiteCopySlotName): Promise<SiteCopyFacts> {
   const tenant = await repo.tenant(); if (!tenant) throw missing();
@@ -38,16 +34,18 @@ export async function assembleSiteCopyFacts(repo: TenantRepository, slot?: SiteC
   // does the dealer's about note — the hero set never carries them, so an
   // About-only change cannot reopen a rejected hero draft.
   const departments: string[] = [];
-  if (slot !== 'home-hero') {
+  // The local page drafts from the hero fact set (design fact-set table):
+  // no about note, no departments — those belong to the About set only.
+  if (slot !== 'home-hero' && slot !== 'local-page') {
     if ((await repo.crmList('repair-order')).length || (await repo.crmList('service-appointment')).length) departments.push('service');
     if ((await repo.crmList('part')).length) departments.push('parts');
   }
-  return {storeName: s.storeName, city: cityOf(s.address), address: s.address, phone: s.phone, hours: s.hours,
+  return {storeName: s.storeName, city: cityOf(s.address), state: stateOf(s.address), address: s.address, phone: s.phone, hours: s.hours,
     dealerType: tenant.dealerType ?? 'independent', vehicleCount: available.length,
     makes: [...new Set(available.map(v => v.make))].sort(),
     yearMin: years.length ? Math.min(...years) : null, yearMax: years.length ? Math.max(...years) : null,
     priceMinCents: prices.length ? Math.min(...prices) : null, priceMaxCents: prices.length ? Math.max(...prices) : null,
-    aboutNote: slot === 'home-hero' ? '' : s.about, departments};
+    aboutNote: slot === 'home-hero' || slot === 'local-page' ? '' : s.about, departments};
 }
 
 export function factsHash(facts: SiteCopyFacts): string {
@@ -56,7 +54,7 @@ export function factsHash(facts: SiteCopyFacts): string {
 
 export function factGaps(facts: SiteCopyFacts): {gap: string; cost: string}[] {
   const gaps: {gap: string; cost: string}[] = [];
-  if (!facts.address) gaps.push({gap: 'Address not set', cost: 'drafts cannot name your town'});
+  if (!facts.address) gaps.push({gap: 'Address not set', cost: 'drafts cannot name your town or write a local page'});
   if (!facts.hours) gaps.push({gap: 'Hours not set', cost: 'drafts cannot mention when you are open'});
   if (!facts.aboutNote) gaps.push({gap: 'About note not written', cost: 'the About draft has only inventory facts to work from'});
   if (!facts.phone) gaps.push({gap: 'Phone not set', cost: 'drafts cannot invite shoppers to call'});
@@ -144,6 +142,8 @@ const DRAFT_SYSTEM = `You write public website copy for a car dealership. Use ON
 export function draftPrompt(slot: SiteCopySlotName, facts: SiteCopyFacts): string {
   const shape = slot === 'home-hero'
     ? 'Write a home page hero. First line: a short headline. Then one short paragraph. Use the store name, the vehicle count and the makes only as the facts support them.'
+    : slot === 'local-page'
+    ? 'Write the body of a local page titled "Used cars in {city}": two short paragraphs for shoppers searching for a used car in the store\'s own town. Use the city and state, the store address, the vehicle count, the makes and the price range only as the facts support them. Name the town naturally, once or twice — no keyword lists, no other towns.'
     : 'Write an About page body: two or three short paragraphs built around the dealer\'s own about note where one is given. Approving this draft does not change the note itself.';
   return `${shape}\n\nFact set (the only facts you may use): ${JSON.stringify(facts)}`;
 }
@@ -368,7 +368,7 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
       ? byId.get(d.vehicleId ?? '')?.listingDescription || null
       : d.slot === 'about'
       ? slots.find(s => s.slot === 'about')?.liveText ?? (settings?.about || null)
-      : slots.find(s => s.slot === 'home-hero')?.liveText ?? null}));
+      : slots.find(s => s.slot === d.slot)?.liveText ?? null}));
     const state = facts.vehicleCount === 0 && !facts.address && !facts.hours && !facts.aboutNote && !live.length && !waiting.length ? 'empty' as const
       : gaps.length || facts.vehicleCount < 3 ? 'thin' as const : 'populated' as const;
     return response(200, {data: {state, assistantState, facts, gaps, hasSettings: !!settings, currentAbout: settings?.about ?? '',
@@ -419,6 +419,10 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     const facts = await assembleSiteCopyFacts(repo, slot);
     if (slot === 'home-hero' && facts.vehicleCount === 0) throw invalid('Add a vehicle before drafting the home hero — it is built from your live inventory facts.');
     if (slot === 'about' && facts.vehicleCount === 0 && !facts.aboutNote) throw invalid('Write an about note or add a vehicle before drafting the About page.');
+    // #241 (D-W6): one local page, the store's own city only — no city in
+    // the address, no page and no draft. Refused before any charge.
+    if (slot === 'local-page' && !facts.city) throw invalid('Set your store address before drafting the local page — it names the town your store is in.');
+    if (slot === 'local-page' && facts.vehicleCount === 0) throw invalid('Add a vehicle before drafting the local page — it is built from your live inventory facts.');
     const hash = factsHash(facts);
     // A genuine reject was charged (creditsCharged 1 by the time it could be
     // rejected); a voided settlement-failure draft carries 0 and must not

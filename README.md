@@ -55,13 +55,17 @@ always starts empty.
 **Dealer website**
 
 The tenant's public site includes home, inventory, vehicle, about, and contact
-pages. Prices and available vehicles render live; inquiries land in that dealer's
-CRM. These captures use the real local API and a seeded Demo Motors tenant with
+pages, plus a local page — "Used cars in {the store's own city}" — when the
+store address names a city. Prices and available vehicles render live;
+inquiries land in that dealer's CRM. Every page carries a meta description
+taken from its approved copy or its built-in text. These captures use the
+real local API and a seeded Demo Motors tenant with
 no photos, showing the intentional photo placeholders. Website controls live in
 Deals → Workspace settings → Website; sites are free with the DMS.
 
 ![Demo Motors public home](docs/screenshots/dealer-site-home.png)
 ![Demo Motors public inventory](docs/screenshots/dealer-site-inventory.png)
+![Demo Motors local page, used cars in its own city](docs/screenshots/dealer-site-local.png)
 
 The dealer picks a readable name for the site address in Website
 settings — `app.freedms.co/public/demo-motors/site/` instead of the raw
@@ -88,8 +92,8 @@ not a live model response.
 ![Demo Motors website sales chat](docs/screenshots/dealer-site-chat.png)
 
 Website copy (Website settings → Website copy): the assistant drafts the
-home hero and About page from the store's own facts and live inventory —
-one credit per draft, failed drafts free. A grounding check flags any
+home hero, About page, and the local page from the store's own facts and
+live inventory — one credit per draft, failed drafts free. A grounding check flags any
 claim the facts do not support; flags warn, they never block. Nothing
 goes live until the dealer approves, and stores that never draft see the
 built-in text exactly as before. The same section lists every vehicle

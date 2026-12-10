@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {websiteCopyHtml, type WebsiteCopyData} from '../src/website';
 
-const facts = {storeName: 'Demo Motors', city: 'Rockford', address: '412 W Main St, Rockford, IL', phone: '555-010-2390', hours: 'Mon–Sat 9–6', dealerType: 'independent', vehicleCount: 0, makes: [] as string[], yearMin: null, yearMax: null, priceMinCents: null, priceMaxCents: null, aboutNote: '', departments: [] as string[]};
+const facts = {storeName: 'Demo Motors', city: 'Rockford', state: 'Illinois', address: '412 W Main St, Rockford, IL', phone: '555-010-2390', hours: 'Mon–Sat 9–6', dealerType: 'independent', vehicleCount: 0, makes: [] as string[], yearMin: null, yearMax: null, priceMinCents: null, priceMaxCents: null, aboutNote: '', departments: [] as string[]};
 const base: WebsiteCopyData = {state: 'empty', assistantState: 'available', facts, gaps: [], draftsWaiting: [], needsDescriptionList: [], staleDescriptions: [], currentAbout: '', live: [], stale: [], tiles: {draftsWaiting: 0, needsDescription: 0, stale: 0}};
 
 test('website copy true-empty state: one panel, what the site shows now, and the two fix-it buttons', () => {
@@ -51,6 +51,18 @@ test('website copy slice 2 (#240): needs queue names vehicles, batch total is on
   assert.match(off, /2021 Honda CR-V EX/);
   assert.ok(!off.includes('data-draft-vehicle'));
   assert.ok(!/credit/i.test(off));
+});
+
+test('website copy slice 3 (#241): local page draft button only when a city exists; no city names why in plain words', () => {
+  const withCity = websiteCopyHtml({...base, state: 'populated', facts: {...facts, vehicleCount: 5}, tiles: {draftsWaiting: 0, needsDescription: 0, stale: 0}});
+  assert.match(withCity, /data-draft-slot="local-page"/);
+  assert.match(withCity, /Draft local page · 1 credit/);
+  const noCity = websiteCopyHtml({...base, state: 'populated', facts: {...facts, city: '', vehicleCount: 5}, tiles: {draftsWaiting: 0, needsDescription: 0, stale: 0}});
+  assert.ok(!noCity.includes('data-draft-slot="local-page"'));
+  assert.match(noCity, /No local page yet — set your store address/);
+  const draft = {id: 'd3', tenantId: 'A', kind: 'copy-draft' as const, slot: 'local-page' as const, text: 'Used cars in Rockford.', factsUsed: facts, factsHash: 'h3', flags: [], basis: 'Built from: 5 vehicles on the lot · Rockford', status: 'waiting' as const, editedByDealer: false, creditsCharged: 1, version: 2, createdAt: '2026-12-09T00:00:00Z', updatedAt: '2026-12-09T00:00:00Z'};
+  const withDraft = websiteCopyHtml({...base, state: 'populated', facts: {...facts, vehicleCount: 5}, draftsWaiting: [{...draft, replacesText: null}], tiles: {draftsWaiting: 1, needsDescription: 0, stale: 0}});
+  assert.match(withDraft, /Local page/);
 });
 
 test('website copy populated state: draft cards carry basis, flags and approve/edit/reject', () => {

@@ -16,11 +16,17 @@ export class LocalAssistantProvider implements AssistantProvider {
       return {role: 'assistant', content: [{text: JSON.stringify({label: 'exterior', coverScore: 80, visible: 'Exterior shown'})}]};
     }
     // #239 website copy drafting: build grounded copy from the fact set only.
-    if (last[0]?.text?.startsWith('Write a home page hero.') || last[0]?.text?.startsWith('Write an About page body')) {
+    if (last[0]?.text?.startsWith('Write a home page hero.') || last[0]?.text?.startsWith('Write an About page body') || last[0]?.text?.startsWith('Write the body of a local page')) {
       const facts = JSON.parse(last[0].text.split('Fact set (the only facts you may use): ').at(-1)!);
       const where = facts.city ? ` in ${facts.city}` : '';
       if (last[0].text.startsWith('Write a home page hero.')) {
         return {role: 'assistant', content: [{text: `Used cars${where}, priced plainly.\n${facts.storeName} has ${facts.vehicleCount} vehicle${facts.vehicleCount === 1 ? '' : 's'} on the lot today${facts.makes.length ? `: ${facts.makes.join(', ')}` : ''}. Every car on this page is at the price shown.`}]};
+      }
+      if (last[0].text.startsWith('Write the body of a local page')) {
+        const place = facts.state ? `${facts.city}, ${facts.state}` : facts.city;
+        const money = (cents: number) => `$${Math.round(cents / 100).toLocaleString('en-US')}`;
+        const range = facts.priceMinCents !== null && facts.priceMaxCents !== null ? `, from ${money(facts.priceMinCents)} to ${money(facts.priceMaxCents)}` : '';
+        return {role: 'assistant', content: [{text: `${facts.storeName} sells used cars in ${place}.\n\n${facts.vehicleCount} vehicle${facts.vehicleCount === 1 ? ' is' : 's are'} on the lot today${range}${facts.makes.length ? `, including ${facts.makes.join(', ')}` : ''}. Prices come straight from the store's own records — a car that sells comes off this page.`}]};
       }
       return {role: 'assistant', content: [{text: `${facts.aboutNote || `${facts.storeName} sells used cars${where}.`}\n\nWe stock ${facts.vehicleCount} vehicle${facts.vehicleCount === 1 ? '' : 's'} today${facts.makes.length ? `, including ${facts.makes.join(' and ')}` : ''}. Browse the live inventory or contact us to plan a visit.`}]};
     }

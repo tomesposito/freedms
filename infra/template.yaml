@@ -674,6 +674,13 @@ Resources:
             Path: '/public/{tenantId}/site/about'
             Method: GET
             Auth: {Authorizer: NONE}
+        PublicDealerLocal:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Path: '/public/{tenantId}/site/local'
+            Method: GET
+            Auth: {Authorizer: NONE}
         PublicDealerContact:
           Type: HttpApi
           Properties:

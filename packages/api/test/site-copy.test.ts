@@ -4,7 +4,7 @@ import type { VehicleInput } from '@freedms/shared';
 import { MemoryRepositories } from '../src/memory.js';
 import { createHandler } from '../src/handler.js';
 import type { AssistantProvider } from '../src/assistant-provider.js';
-import { groundingFlags } from '../src/site-copy.js';
+import { groundingFlags, cityOf, stateOf } from '../src/site-copy.js';
 
 const start = new Date('2026-12-05T12:00:00Z');
 const input: VehicleInput = {stockNumber: 'A1', vin: '1HGCM82633A004352', year: 2020, make: 'Ford', model: 'F-150', trim: 'XLT', mileage: 62410, status: 'available', listPrice: 3199500, cost: 1111000, reconCosts: [], dateStocked: '2026-11-01', location: 'Lot', notes: 'Private notes never in facts'};
@@ -238,8 +238,84 @@ test('vehicle descriptions (#240): grounding flags invented numbers; queue never
   assert.equal((await admin('/settings/website-copy/draft', 'POST', {vehicleId: v.id}, 'B')).statusCode, 404);
 });
 
+test('local page (#241): draft, approve and publish — route renders approved copy, nav and llms.txt name it, meta descriptions on every page', async () => {
+  const {add, get, admin, handler} = await setup(provider('Used cars in Rockford, Illinois.\nWe have 2 vehicles on the lot today, Ford and Honda, at Dealer A in Rockford.'));
+  const v1 = await add(); await add({stockNumber: 'A2', vin: '1HGCM82633A004353', make: 'Honda', model: 'Accord'});
+  // Built-in local page before any draft: live stock, city in the title.
+  const builtin = await get('/local');
+  assert.equal(builtin.statusCode, 200, builtin.body);
+  assert.match(builtin.body, /<title>Used cars in Rockford, Illinois — Dealer A<\/title>/);
+  assert.match(builtin.body, /<h1>Used cars in Rockford, Illinois<\/h1>/);
+  assert.match(builtin.body, /2 vehicles are on the lot today, from \$31,995 to \$31,995/);
+  assert.match(builtin.body, /Used cars in Rockford<\/a>/);
+  assert.match(builtin.body, /<meta name="description" content="[^"]*used car store at 412 W Main St, Rockford, IL[^"]*">/);
+  // Meta descriptions on the other pages, from built-in text.
+  assert.match((await get('/')).body, /<meta name="description" content="Used cars, priced plainly\./);
+  assert.match((await get('/inventory')).body, /<meta name="description" content="Browse 2 used cars for sale at Dealer A in Rockford/);
+  assert.match((await get('/about')).body, /<meta name="description" content="Welcome to Dealer A\./);
+  assert.match((await get('/contact')).body, /<meta name="description" content="Contact Dealer A in Rockford\./);
+  assert.match((await get(`/vehicles/${v1.id}`)).body, /<meta name="description" content="2020 Ford F-150 XLT for sale at Dealer A for \$31,995\./);
+  // The agent index names the local page.
+  const llms = await handler({path: '/public/A/llms.txt', method: 'GET'});
+  assert.match(llms.body, /- \/public\/A\/site\/local/);
+  // Draft through slice 1's flow: one credit, hero fact set (no about note).
+  const drafted = await admin('/settings/website-copy/draft', 'POST', {slot: 'local-page'});
+  assert.equal(drafted.statusCode, 201, drafted.body);
+  const draft = JSON.parse(drafted.body).data;
+  assert.equal(draft.slot, 'local-page'); assert.equal(draft.creditsCharged, 1);
+  assert.equal(draft.factsUsed.city, 'Rockford'); assert.equal(draft.factsUsed.state, 'Illinois');
+  assert.equal(draft.factsUsed.aboutNote, ''); assert.deepEqual(draft.flags, []);
+  // Nothing changes until approval.
+  assert.ok(!(await get('/local')).body.includes('We have 2 vehicles on the lot today, Ford and Honda'));
+  const approved = await admin(`/settings/website-copy/drafts/${draft.id}/approve`, 'POST', {version: draft.version, slotVersion: 0});
+  assert.equal(approved.statusCode, 200, approved.body);
+  const local = (await get('/local')).body;
+  assert.match(local, /We have 2 vehicles on the lot today, Ford and Honda/);
+  assert.match(local, /<meta name="description" content="Used cars in Rockford, Illinois\. We have 2 vehicles/);
+  // POST to the local page is not a thing.
+  assert.equal((await handler({path: '/public/A/site/local', method: 'POST', body: ''})).statusCode, 405);
+});
+
+test('local page (#241): no city in the address — no page, no nav entry, no llms entry, drafting refused without charge', async () => {
+  const repositories = new MemoryRepositories();
+  await repositories.forTenant('C').provision({id: 'C', name: 'No Address Motors', createdAt: start.toISOString()}, {id: 'admin', name: 'Owner'}, {tenantId: 'C', userId: 'admin', role: 'admin', active: true}, {id: 'provision-C', tenantId: 'C', actorId: 'admin', aggregateId: 'C', aggregateVersion: 1, type: 'tenant.created', occurredAt: start.toISOString(), deliveryStatus: 'pending'});
+  const handler = createHandler(repositories, {decode: async () => {throw new Error('Offline only');}}, () => start, undefined, undefined, undefined, undefined, {assistantProvider: provider('x'), assistantSeedLocalPlan: true});
+  const adminC = (path: string, method = 'GET', body?: unknown) => handler({path, method, claims: {sub: 'admin', 'custom:tenant_id': 'C', iss: '', aud: '', exp: 0, token_use: 'id'}, body: body === undefined ? undefined : JSON.stringify(body)});
+  await adminC('/vehicles', 'POST', {...input});
+  assert.equal((await handler({path: '/public/C/site/local', method: 'GET'})).statusCode, 404);
+  const home = await handler({path: '/public/C/site/', method: 'GET'});
+  assert.ok(!home.body.includes('site/local'), home.body);
+  const llms = await handler({path: '/public/C/llms.txt', method: 'GET'});
+  assert.ok(!llms.body.includes('site/local'), llms.body);
+  const drafted = await adminC('/settings/website-copy/draft', 'POST', {slot: 'local-page'});
+  assert.equal(drafted.statusCode, 400, drafted.body);
+  assert.match(drafted.body, /store address/);
+  const poolC = JSON.parse((await adminC('/assistant/pool')).body).data;
+  assert.equal(poolC.usedCredits, 0);
+  const copyC = JSON.parse((await adminC('/settings/website-copy')).body).data;
+  assert.ok(copyC.gaps.some((g: {gap: string; cost: string}) => g.gap === 'Address not set' && /local page/.test(g.cost)), JSON.stringify(copyC.gaps));
+});
+
+test('local page (#241): tenant isolation — one store\'s approved local copy never renders on another store\'s page', async () => {
+  const {add, admin, get} = await setup(provider('Used cars in Rockford.\nWe have 1 vehicles on the lot today at Dealer A.'));
+  await add({}, 'A'); await add({}, 'B');
+  const draft = JSON.parse((await admin('/settings/website-copy/draft', 'POST', {slot: 'local-page'}, 'A')).body).data;
+  await admin(`/settings/website-copy/drafts/${draft.id}/approve`, 'POST', {version: draft.version, slotVersion: 0}, 'A');
+  assert.match((await get('/local', 'A')).body, /We have 1 vehicles on the lot today at Dealer A/);
+  assert.ok(!(await get('/local', 'B')).body.includes('at Dealer A.'));
+});
+
+test('address parsing (#241): a state/ZIP tail with no city is not a city', () => {
+  assert.equal(cityOf('412 W Main St, Rockford, IL 61101'), 'Rockford');
+  assert.equal(stateOf('412 W Main St, Rockford, IL 61101'), 'Illinois');
+  assert.equal(cityOf('412 W Main St, IL 61101'), '');
+  assert.equal(cityOf('412 W Main St, 61101'), '');
+  assert.equal(cityOf('412 W Main St'), '');
+  assert.equal(cityOf(''), '');
+});
+
 test('grounding check: numbers from the fact set pass, invented ones flag', () => {
-  const facts = {storeName: 'Dealer A', city: 'Rockford', address: '412 W Main St, Rockford, IL', phone: '555-123-4567', hours: 'Mon 9-6', dealerType: 'independent', vehicleCount: 14, makes: ['Ford'], yearMin: 2018, yearMax: 2023, priceMinCents: 1390000, priceMaxCents: 3175000, aboutNote: '', departments: []};
+  const facts = {storeName: 'Dealer A', city: 'Rockford', state: 'Illinois', address: '412 W Main St, Rockford, IL', phone: '555-123-4567', hours: 'Mon 9-6', dealerType: 'independent', vehicleCount: 14, makes: ['Ford'], yearMin: 2018, yearMax: 2023, priceMinCents: 1390000, priceMaxCents: 3175000, aboutNote: '', departments: []};
   assert.deepEqual(groundingFlags('14 vehicles from 2018 to 2023, from $13,900 to $31,750 in Rockford.', facts), []);
   const flags = groundingFlags('Over 500 vehicles in Chicago from $9,999.', facts);
   assert.ok(flags.some(f => f.includes('500'))); assert.ok(flags.some(f => f.includes('Chicago')));

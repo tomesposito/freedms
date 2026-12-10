@@ -122,9 +122,9 @@ export interface WebsiteSettings extends CrmRecord { kind: 'website-settings'; s
 /** Website copy layer (#239, design D-W1..D-W7): the closed fact set a
  * draft may claim, assembled on the server from store facts and live
  * inventory only — never vehicle notes, cost, deals, or customer data. */
-export interface SiteCopyFacts { storeName: string; city: string; address: string; phone: string; hours: string; dealerType: string; vehicleCount: number; makes: string[]; yearMin: number | null; yearMax: number | null; priceMinCents: number | null; priceMaxCents: number | null; aboutNote: string; departments: string[] }
-export type SiteCopySlotName = 'home-hero' | 'about';
-export interface SiteCopySlot extends CrmRecord { kind: 'site-copy-slot'; slot: SiteCopySlotName | 'local-page'; liveText: string | null; liveFactsHash: string; liveFacts: SiteCopyFacts | null; approvedBy: string | null; approvedAt: string | null }
+export interface SiteCopyFacts { storeName: string; city: string; state: string; address: string; phone: string; hours: string; dealerType: string; vehicleCount: number; makes: string[]; yearMin: number | null; yearMax: number | null; priceMinCents: number | null; priceMaxCents: number | null; aboutNote: string; departments: string[] }
+export type SiteCopySlotName = 'home-hero' | 'about' | 'local-page';
+export interface SiteCopySlot extends CrmRecord { kind: 'site-copy-slot'; slot: SiteCopySlotName; liveText: string | null; liveFactsHash: string; liveFacts: SiteCopyFacts | null; approvedBy: string | null; approvedAt: string | null }
 /** Vehicle description facts (#240, slice 2): the closed fact set for one
  * vehicle's description draft — its public fields only, never notes, cost,
  * or recon internals. vehicleVersion is the version the draft was made

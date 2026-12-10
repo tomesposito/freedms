@@ -9,6 +9,7 @@ import type { RepositoryFactory, TenantRepository } from './repository.js';
 import { invalid, onlyKeys, text } from './validation.js';
 import { siteCss } from './dealer-site.css.js';
 import { siteChatHtml, siteChatLead, siteChatMeterFor, siteChatTurn, type SiteChatDeps } from './site-chat.js';
+import { cityOf, stateOf } from './site-address.js';
 import { ALIAS_TTL_MS, aliasLive, slugProblem, suggestSlug } from './site-slug.js';
 
 export const websiteFields = ['storeName', 'logoUrl', 'phone', 'address', 'hours', 'about', 'primaryColor', 'storePhotoUrl'] as const;
@@ -73,6 +74,9 @@ export async function websiteSettings(request: ApiRequest, principal: Principal,
   return response(200, {data: record});
 }
 const title = (v: Vehicle) => [v.year, v.make, v.model, v.trim].filter(Boolean).join(' ');
+/** #241: a page's meta description is plain text from its approved copy or
+ * its built-in text, whitespace-collapsed and capped at a snippet length. */
+const metaText = (value: string) => value.replace(/\s+/g, ' ').trim().slice(0, 160);
 const price = (v: Vehicle) => new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD', maximumFractionDigits: v.listPrice % 100 ? 2 : 0}).format(v.listPrice / 100);
 const safePhotoUrl = (url: string) => safeUrl(url) || /^\/public\/[\w-]+\/photos\/[\w-]+$/.test(url);
 function photo(url: string | undefined, label: string, big = false, index = 0) {
@@ -89,7 +93,7 @@ export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps,
   // across Lambda invocations in the same process instead of resetting
   // on every per-request handler construction.
   return async (request: ApiRequest, repositories: RepositoryFactory, now: Date): Promise<ApiResponse> => {
-    const match = /^\/public\/([\w-]{1,128})\/site(?:\/(inventory|about|contact|chat|chat\/lead|vehicles\/([\w-]{1,128})))?\/?$/.exec(request.path);
+    const match = /^\/public\/([\w-]{1,128})\/site(?:\/(inventory|about|contact|local|chat|chat\/lead|vehicles\/([\w-]{1,128})))?\/?$/.exec(request.path);
     if (!match) throw missing();
     const [, segment, page = 'home', vehicleId] = match;
     // #267 resolution: an existing tenant id proceeds exactly as before
@@ -191,8 +195,10 @@ export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps,
     let schemaVehicles: Vehicle[] = vehicle ? [vehicle] : [];
     let content: string;
     let pageTitle = s.storeName;
+    let metaDescription = '';
     if (vehicle) {
       pageTitle = `${title(vehicle)} — ${s.storeName}`;
+      metaDescription = metaText(vehicle.listingDescription || `${title(vehicle)} for sale at ${s.storeName} for ${price(vehicle)}. See photos, mileage and price on the store's own site.`);
       content = `<div class="detail"><div>${photo(projectedPhotoUrls(vehicle, photoBase, 'hero')[0], title(vehicle), true)}<div class="gallery">${projectedPhotoUrls(vehicle, photoBase).slice(1).filter(safePhotoUrl).map(url => `<img src="${e(url)}" alt="${e(title(vehicle))}" loading="lazy">`).join('')}</div><h1 style="font-size:27px;margin-top:16px">${e(title(vehicle))}</h1><p class="meta">Stock ${e(vehicle.stockNumber)} · VIN ${e(vehicle.vin)} · On the lot today</p>${vehicle.listingDescription ? `<p>${e(vehicle.listingDescription)}</p>` : ''}<div class="specs" style="margin-top:16px"><b>The vehicle</b><table>${[['Mileage', vehicle.mileage?.toLocaleString('en-US') ?? 'Ask us'], ['Year', vehicle.year], ['Make', vehicle.make], ['Model', vehicle.model], ['Trim', vehicle.trim]].map(([k, v]) => `<tr><td>${e(k!)}</td><td>${e(v!)}</td></tr>`).join('')}</table></div></div><div><div class="specs"><p class="note">OUR PRICE</p><div style="font-size:31px;font-weight:800">${e(price(vehicle))}</div><p class="note">Price updates live from the store’s system. Contact us for tax, title, license, and any applicable fees.</p></div>${leadForm(action, s.storeName, success, error, values)}</div></div>`;
     } else if (page === 'inventory') {
       pageTitle = `Inventory — ${s.storeName}`;
@@ -203,6 +209,7 @@ export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps,
       let vehicles = available.filter(v => (!q || title(v).toLowerCase().includes(q)) && (!make || v.make === make) && (!query.under || v.listPrice < 2000000));
       if (query.sort === 'price') vehicles = vehicles.sort((a, b) => a.listPrice - b.listPrice || a.id.localeCompare(b.id));
       schemaVehicles = vehicles;
+      metaDescription = metaText(`Browse ${vehicles.length} used cars for sale at ${s.storeName}${cityOf(s.address) ? ` in ${cityOf(s.address)}` : ''}. Prices are live from the store's own records.`);
       const chip = (label: string, changes: Record<string, string | undefined>, on: boolean) => {const params = new URLSearchParams(Object.entries(query).filter((entry): entry is [string, string] => entry[1] !== undefined)); for (const [k, v] of Object.entries(changes)) {if (v === undefined) params.delete(k); else params.set(k, v);} return `<a class="chip${on ? ' on' : ''}" href="${base}/inventory?${e(params.toString())}">${e(label)}</a>`;};
       content = `<section class="sec"><h1>Inventory — ${vehicles.length} vehicles</h1>${search}<div class="filters" style="margin-top:16px">${chip('All', {q: undefined, make: undefined, under: undefined, sort: undefined}, !Object.keys(query).length)}${chip('Under $20k', {under: query.under ? undefined : '20000'}, !!query.under)}${[...new Set(available.map(v => v.make))].sort().map(m => chip(m, {make: make === m ? undefined : m}, make === m)).join('')}${chip('Sort: Price low → high', {sort: query.sort ? undefined : 'price'}, !!query.sort)}</div>${cards(vehicles)}</section>`;
     } else if (page === 'about') {
@@ -212,9 +219,32 @@ export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps,
       const aboutSlot = await repo.crmGet('site-copy-slot', 'about');
       const aboutText = aboutSlot?.liveText || s.about || `Welcome to ${s.storeName}. Browse our current inventory and contact us to learn more or plan a visit.`;
       const aboutParas = aboutSlot?.liveText ? aboutText.split(/\n{2,}|\n/).filter(Boolean).map(p => `<p class="info" style="margin:16px 0">${e(p)}</p>`).join('') : `<p class="info" style="margin:16px 0">${e(aboutText)}</p>`;
+      metaDescription = metaText(aboutText);
       content = `<section class="sec"><h1>About ${e(s.storeName)}</h1>${aboutParas}${s.storePhotoUrl ? photo(s.storePhotoUrl, s.storeName, true) : ''}<div class="ft">${info}</div></section>`;
+    } else if (page === 'local') {
+      // #241 (D-W6): one local page, the store's own city only. No city in
+      // the store address, no page — the same 404 as any unknown page.
+      const city = cityOf(s.address); if (!city) throw missing();
+      const state = stateOf(s.address);
+      const place = state ? `${city}, ${state}` : city;
+      pageTitle = `Used cars in ${place} — ${s.storeName}`;
+      const available = await loadAvailable();
+      schemaVehicles = available;
+      const localSlot = await repo.crmGet('site-copy-slot', 'local-page');
+      let paras: string, intro: string;
+      if (localSlot?.liveText) {
+        intro = localSlot.liveText;
+        paras = intro.split(/\n{2,}|\n/).filter(Boolean).map(p => `<p>${e(p)}</p>`).join('');
+      } else {
+        const range = available.length ? `, from ${price(available.reduce((a, b) => a.listPrice <= b.listPrice ? a : b))} to ${price(available.reduce((a, b) => a.listPrice >= b.listPrice ? a : b))}` : '';
+        intro = `${s.storeName} is a used car store${s.address ? ` at ${s.address}` : ` in ${place}`}. ${available.length} vehicle${available.length === 1 ? ' is' : 's are'} on the lot today${range}.`;
+        paras = `<p>${e(intro)}</p><p>Prices and mileage on this page come straight from the store's own records and change when the store changes them — a car that sells comes off this page.${s.hours ? ` We are open ${e(s.hours)}.` : ''} Send a question from any vehicle's page, or call ${e(s.phone || 'the store')}.</p>`;
+      }
+      metaDescription = metaText(intro);
+      content = `<section class="sec"><h1>Used cars in ${e(place)}</h1>${paras}${cards(available)}</section>`;
     } else if (page === 'contact') {
       pageTitle = `Contact — ${s.storeName}`;
+      metaDescription = metaText(`Contact ${s.storeName}${cityOf(s.address) ? ` in ${cityOf(s.address)}` : ''}. ${s.address} ${s.hours || 'Call for current hours.'}`);
       content = `<section class="detail"><div><h1>Contact ${e(s.storeName)}</h1><div class="ft">${info}</div></div><div>${leadForm(action, s.storeName, success, error, values)}</div></section>`;
     } else {
       // Home: featured vehicles come from a bounded page query (the three
@@ -229,6 +259,7 @@ export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps,
       const hero = heroLines.length >= 2 ? `<h1>${e(heroLines[0])}</h1><p>${e(heroLines.slice(1).join(' '))}</p>`
         : heroLines.length === 1 ? `<h1>Used cars, priced plainly.</h1><p>${e(heroLines[0])}</p>`
         : `<h1>Used cars, priced plainly.</h1><p>Every car on this page is on our lot today, at the price shown. Browse live inventory at ${e(s.storeName)}.</p>`;
+      metaDescription = metaText(heroLines.length ? heroLines.join(' ') : `Used cars, priced plainly. Every car on this page is on our lot today, at the price shown. Browse live inventory at ${s.storeName}.`);
       content = `<section class="hero">${hero}${search}</section><section class="sec"><h2>Featured vehicles</h2>${cards(featured)}</section><div class="strip"><div><b>Real prices</b>Prices update when we change them in the store.</div><div><b>Know your vehicle</b>Ask us about condition, inspection, and vehicle history.</div><div><b>Here to help</b>Send a question from any vehicle page, or visit the store.</div></div>`;
     }
     // #207: the chat renders only when the toggle is on AND the chat is
@@ -245,7 +276,9 @@ export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps,
     // #267: the canonical points at the slug form whenever a slug exists,
     // whichever form the shopper arrived by (D-S4).
     const canonical = s.slug ? `<link rel="canonical" href="/public/${s.slug}/site${page === 'home' ? '/' : `/${page}`}">` : '';
-    result.body = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${e(pageTitle)}</title>${canonical}<link rel="alternate" type="text/plain" href="/public/${tenantId}/llms.txt" title="Agent index"><style>:root{--primary:${/^#[0-9a-f]{6}$/i.test(s.primaryColor) ? s.primaryColor : '#ff6a00'}}${siteCss}</style><script type="application/ld+json">${JSON.stringify(schema).replace(/</g, '\\u003c')}</script></head><body><header class="hd"><a class="logo" href="${base}/">${s.logoUrl ? `<img src="${e(safeUrl(s.logoUrl))}" alt="${e(s.storeName)}">` : e(s.storeName)}</a><nav aria-label="Site">${[['', 'Home'], ['inventory', 'Inventory'], ['about', 'About'], ['contact', 'Contact']].map(([path, label]) => `<a href="${base}/${path}"${page === (path || 'home') ? ' class="on" aria-current="page"' : ''}>${label}</a>`).join('')}</nav><a class="phone" href="tel:${e(s.phone.replace(/[^+\d]/g, ''))}">${e(s.phone)}</a></header><main>${content}</main><footer class="ft">${info}<div><b>Site</b><p>Inventory updates live from the store.</p><p>Powered by freeDMS. Free with the DMS.</p><a href="/public/${tenantId}/llms.txt">Agent index</a></div></footer>${chat}</body></html>`;
+    const navCity = cityOf(s.address);
+    const nav: [string, string][] = [['', 'Home'], ['inventory', 'Inventory'], ...(navCity ? [['local', `Used cars in ${navCity}`] as [string, string]] : []), ['about', 'About'], ['contact', 'Contact']];
+    result.body = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${e(pageTitle)}</title>${metaDescription ? `<meta name="description" content="${e(metaDescription)}">` : ''}${canonical}<link rel="alternate" type="text/plain" href="/public/${tenantId}/llms.txt" title="Agent index"><style>:root{--primary:${/^#[0-9a-f]{6}$/i.test(s.primaryColor) ? s.primaryColor : '#ff6a00'}}${siteCss}</style><script type="application/ld+json">${JSON.stringify(schema).replace(/</g, '\\u003c')}</script></head><body><header class="hd"><a class="logo" href="${base}/">${s.logoUrl ? `<img src="${e(safeUrl(s.logoUrl))}" alt="${e(s.storeName)}">` : e(s.storeName)}</a><nav aria-label="Site">${nav.map(([path, label]) => `<a href="${base}/${path}"${page === (path || 'home') ? ' class="on" aria-current="page"' : ''}>${label}</a>`).join('')}</nav><a class="phone" href="tel:${e(s.phone.replace(/[^+\d]/g, ''))}">${e(s.phone)}</a></header><main>${content}</main><footer class="ft">${info}<div><b>Site</b><p>Inventory updates live from the store.</p><p>Powered by freeDMS. Free with the DMS.</p><a href="/public/${tenantId}/llms.txt">Agent index</a></div></footer>${chat}</body></html>`;
     result.resolvedTenantId = tenantId;
     return result;
   };

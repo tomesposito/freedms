@@ -41,7 +41,7 @@ export function publicInventoryHtml(dealer: string, document: ReturnType<typeof 
     const car = offer.itemOffered;
     return `<li><h2>${escapeHtml(car.name)}</h2><p>$${escapeHtml(offer.price.toFixed(2))}</p>${car.mileageFromOdometer ? `<p>Mileage: ${escapeHtml(car.mileageFromOdometer.value)} miles</p>` : ''}<p>VIN: ${escapeHtml(car.vehicleIdentificationNumber)}</p><p>Stock number: ${escapeHtml(car.sku)}</p></li>`;
   }).join('');
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${escapeHtml(document.name)}</title><script type="application/ld+json">${JSON.stringify(document).replace(/</g, '\\u003c')}</script></head><body><h1>${escapeHtml(dealer)}</h1>${list ? `<ul>${list}</ul>` : '<p>No vehicles are currently available.</p>'}</body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${escapeHtml(document.name)}</title><meta name="description" content="${escapeHtml(`Used cars for sale at ${dealer}: ${document.numberOfItems} vehicles with live prices from the store's own records.`.slice(0, 160))}"><script type="application/ld+json">${JSON.stringify(document).replace(/</g, '\\u003c')}</script></head><body><h1>${escapeHtml(dealer)}</h1>${list ? `<ul>${list}</ul>` : '<p>No vehicles are currently available.</p>'}</body></html>`;
 }
 
 export type RateLimitBuckets = Map<string, {start: number; count: number}>;
@@ -110,7 +110,12 @@ export function createPublicInventoryHandler(documents?: DocumentStore, photoBas
       // #267: the site line names the slug address when one exists; the
       // inventory document links stay on the UUID form, as designed.
       const settings = await repo.crmGet('website-settings', 'website');
-      result.body = `# ${tenant.name}\n\nInventory:\n- /public/${tenantId}/inventory.json\n- /public/${tenantId}/inventory.html\n- /public/${settings?.slug ?? tenantId}/site/\n`;
+      // #241: the local page joins the agent index only when the store
+      // address names a city — no city, no page, no index entry.
+      const address = settings?.address || tenant.address || '';
+      const cityParts = address.split(',').map(part => part.trim()).filter(Boolean);
+      const localLine = cityParts.length >= 2 ? `- /public/${settings?.slug ?? tenantId}/site/local\n` : '';
+      result.body = `# ${tenant.name}\n\nInventory:\n- /public/${tenantId}/inventory.json\n- /public/${tenantId}/inventory.html\n- /public/${settings?.slug ?? tenantId}/site/\n${localLine}`;
       return result;
     }
     const document = buildPublicInventory(tenant.name, await repo.list({status: 'available'}), photoBase);
