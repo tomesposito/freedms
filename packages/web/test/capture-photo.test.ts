@@ -161,3 +161,15 @@ test('photo replay stages every part when none are staged', async () => {
   assert.deepEqual(parts, [0]);
   assert.equal(ack.note, undefined);
 });
+
+test('an orphaned photo in Needs attention offers Save to phone; a waiting photo does not', async () => {
+  const queue = new CaptureQueue(memoryStore(), owner, async item => ({captureId: item.captureId}), () => {}, () => {}, () => true);
+  await queue.add(photoDraft(jpeg(), vehicle));
+  const [item] = await queue.list();
+  assert.doesNotMatch(captureItemHtml(item), /Save to phone/);
+  const orphaned = {...item, state: 'attention' as const, target: null, lastError: 'The record this item was for is no longer available.'};
+  const html = captureItemHtml(orphaned);
+  assert.match(html, /data-save-photo="/);
+  assert.match(html, /Save to phone/);
+  assert.match(html, /Discard/);
+});

@@ -55,6 +55,37 @@ export function registerServiceWorker(container: ServiceWorkerContainerLike | un
   return container.register(PWA_SERVICE_WORKER_URL, {scope: '/'});
 }
 
+// Background Sync for the capture queue (issue #274, slice 3 of offline
+// capture). A bonus path only, per the ruled design: where the platform
+// offers it (Chromium), the page registers this tag when work is queued
+// and the worker's `sync` handler messages open clients to run their
+// normal sync. iOS offers an installed PWA no background execution, so
+// sync-on-open/foreground stays the designed path there and no copy
+// implies otherwise. The worker cannot sync on its own — the queue's
+// session lives in the page — so the tag is a wake-up nudge, never a
+// delivery promise.
+export const CAPTURE_BACKGROUND_SYNC_TAG = 'freedms-capture-sync';
+
+export interface BackgroundSyncRegistrationLike {
+  sync?: {register: (tag: string) => Promise<void> | void};
+}
+
+// Registers the capture tag on a service-worker registration. Returns
+// false (a no-op) wherever Background Sync is unavailable, and swallows
+// a rejected registration — the queue's own retry schedule is unaffected
+// either way.
+export async function registerCaptureBackgroundSync(
+  registration: BackgroundSyncRegistrationLike | undefined | null,
+): Promise<boolean> {
+  if (!registration?.sync?.register) return false;
+  try {
+    await registration.sync.register(CAPTURE_BACKGROUND_SYNC_TAG);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // In-app install offer (issue #269). The decision logic lives here as pure
 // functions over injected environment facts, in the same style as the cache
 // policy above, so tests pin the visibility rules without a browser:

@@ -251,15 +251,45 @@ export class CaptureQueue {
   }
 }
 
+const day = 24 * 60 * minute;
+// D-O3: items warn as they age and are never deleted for age — removal is
+// sync or the dealer's own discard, at any age.
+export const captureAgeWarningDays = 7;
+
+export function captureAgeDays(item: CaptureItem, now = Date.now()): number {
+  return Math.floor((now - new Date(item.capturedAt).getTime()) / day);
+}
+
+export function isAgedCapture(item: CaptureItem, now = Date.now()): boolean {
+  return captureAgeDays(item, now) >= captureAgeWarningDays;
+}
+
+export function agedCaptureLine(item: CaptureItem, now = Date.now()): string {
+  if (!isAgedCapture(item, now)) return '';
+  return `Waiting ${captureAgeDays(item, now)} days — open the app on a connection to sync.`;
+}
+
+// Fallback copy for the queue list when the browser has not granted
+// persistent storage: the queue still works, it is just evictable, and the
+// dealer should hear that plainly. Unknown state shows nothing — never
+// claim either way on a browser that cannot say.
+export function storagePersistenceNotice(persistent: boolean | undefined): string {
+  return persistent === false
+    ? 'This browser may clear work saved on this phone if storage runs low — sync when you can.'
+    : '';
+}
+
 export function captureBanner(online: boolean, enabled: boolean, items: CaptureItem[], syncing: boolean,
-  synced: boolean, paused: boolean): string {
+  synced: boolean, paused: boolean, now = Date.now()): string {
   const attention = items.filter(item => item.state === 'attention').length;
   if (paused && items.length) return 'Sign in to sync work on this phone.';
   const review = attention === 1 ? '1 item needs your review' : `${attention} items need your review`;
   const waiting = items.length - attention;
-  if (!online) return `You're offline. ${enabled ? 'New work is saved on this phone and will sync.' : captureOff}${waiting ? ` ${waiting} waiting` : ''}${attention ? ` · ${review}` : ''}`;
-  if (syncing && waiting) return `Back online. Syncing ${waiting} items…`;
-  if (attention) return review;
-  if (items.length) return `${items.length} waiting`;
+  const aged = items.filter(item => isAgedCapture(item, now)).length;
+  const agedNote = aged ? ` ${aged === 1 ? '1 item has' : `${aged} items have`} waited over ${captureAgeWarningDays} days.` : '';
+  if (!online) return `You're offline. ${enabled ? 'New work is saved on this phone and will sync.' : captureOff}${waiting ? ` ${waiting} waiting` : ''}${attention ? ` · ${review}` : ''}${agedNote ? `.${agedNote}` : ''}`;
+  if (syncing && waiting) return `Back online. Syncing ${waiting} items…${agedNote}`;
+  if (attention) return agedNote ? `${review}.${agedNote}` : review;
+  if (items.length) return agedNote ? `${items.length} waiting.${agedNote}` : `${items.length} waiting`;
   return synced ? 'All synced.' : '';
 }

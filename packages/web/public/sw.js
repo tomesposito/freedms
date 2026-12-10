@@ -46,6 +46,25 @@ self.addEventListener('activate', event => {
   );
 });
 
+// Background Sync (issue #274): a bonus wake-up for the offline capture
+// queue, registered by the page under this tag where the platform offers
+// it (Chromium). The queue and its session live in the page, so the
+// handler only nudges open clients to run their normal sync; with no
+// client open it resolves quietly and sync-on-open remains the path.
+// This adds no caching: the shell policy above is unchanged.
+const CAPTURE_SYNC_TAG = 'freedms-capture-sync';
+
+self.addEventListener('sync', event => {
+  if (event.tag !== CAPTURE_SYNC_TAG) return;
+  event.waitUntil(
+    self.clients.matchAll({type: 'window', includeUncontrolled: true})
+      .then(clients => {
+        for (const client of clients) client.postMessage({type: CAPTURE_SYNC_TAG});
+      })
+      .catch(() => {}),
+  );
+});
+
 function isDataPath(pathname) {
   return pathname === '/api' || pathname === '/public'
     || pathname.startsWith('/api/') || pathname.startsWith('/public/');

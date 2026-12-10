@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Session } from '@freedms/shared';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { captureBanner, captureCapacity, CaptureQueue, nextCaptureAttempt, type CaptureDraft, type CaptureItem, type CaptureRecord, type CaptureStore } from '../src/capture-queue.js';
+import { agedCaptureLine, captureAgeDays, captureBanner, captureCapacity, CaptureQueue, isAgedCapture, nextCaptureAttempt, storagePersistenceNotice, type CaptureDraft, type CaptureItem, type CaptureRecord, type CaptureStore } from '../src/capture-queue.js';
 import { captureItemHtml, captureWork, hasCaptureWork, resumeCapture, setCaptureSession, signOutWarning, syncCapture, warnAndSignOut } from '../src/capture-ui.js';
 import { fetchWithRetry } from '../src/api-client.js';
 import { requestCapture } from '../src/capture-request.js';
@@ -424,4 +424,36 @@ test('Quick Entry switches to plain offline copy while open and never sends offl
   submit({preventDefault() {}});
   assert.deepEqual(calls, ['/quick-entry/status']);
   panel.isConnected = false;
+});
+
+test('ageing warns at 7 days in the list and banner, and never removes an item for age', async () => {
+  const store = memoryStore();
+  const queue = new CaptureQueue(store, owner, async item => ({captureId: item.captureId}), () => {}, () => {}, () => true);
+  await queue.add(note('A'));
+  const [item] = await queue.list();
+  const dayMs = 24 * 60 * 60 * 1000;
+  const captured = new Date(item.capturedAt).getTime();
+  assert.equal(captureAgeDays(item, captured + 6 * dayMs + 23 * 60 * 60 * 1000), 6);
+  assert.equal(isAgedCapture(item, captured + 6 * dayMs), false);
+  assert.equal(isAgedCapture(item, captured + 7 * dayMs), true);
+  const aged = {...item, capturedAt: new Date(captured - 9 * dayMs).toISOString()};
+  assert.equal(agedCaptureLine(aged, captured), 'Waiting 9 days — open the app on a connection to sync.');
+  assert.equal(agedCaptureLine(item, captured), '');
+  assert.match(captureItemHtml(aged), /Waiting 9 days — open the app on a connection to sync\./);
+  assert.doesNotMatch(captureItemHtml(item), /Waiting \d+ days/);
+  assert.match(captureBanner(false, true, [aged], false, false, false, captured), /1 item has waited over 7 days\./);
+  assert.match(captureBanner(true, true, [{...aged, state: 'attention'}], false, false, false, captured), /1 item needs your review\. 1 item has waited over 7 days\./);
+  // Age alone changes nothing about delivery: a failed sync keeps the aged
+  // item queued, and a successful one still lands it.
+  const failing = new CaptureQueue(store, owner, async () => { throw new Error('down'); }, () => {}, () => {}, () => true);
+  await failing.sync('manual').catch(() => {});
+  assert.equal((await failing.list()).length, 1);
+  await queue.sync('manual');
+  assert.deepEqual(await queue.list(), []);
+});
+
+test('persistence fallback copy shows only when persistence is known refused', () => {
+  assert.match(storagePersistenceNotice(false), /may clear work saved on this phone/);
+  assert.equal(storagePersistenceNotice(true), '');
+  assert.equal(storagePersistenceNotice(undefined), '');
 });

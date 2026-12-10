@@ -14,8 +14,10 @@ import {
   isIosSafari,
   isStandaloneDisplay,
   readInstallDismissed,
+  registerCaptureBackgroundSync,
   registerServiceWorker,
   writeInstallDismissed,
+  CAPTURE_BACKGROUND_SYNC_TAG,
 } from '../src/pwa.js';
 import { installOfferHtml, iosInstallGuideHtml } from '../src/install.js';
 
@@ -218,4 +220,17 @@ test('install offer markup labels each platform honestly', () => {
   assert.match(guide, /Add to Home Screen/);
   assert.match(guide, /install-guide-target/, 'the guide highlights the Add to Home Screen row');
   assert.match(guide, /data-install-guide-close/);
+});
+
+test('background sync registers the capture tag only where the platform offers it', async () => {
+  const tags: string[] = [];
+  assert.equal(await registerCaptureBackgroundSync({sync: {register: async (tag: string) => { tags.push(tag); }}}), true);
+  assert.deepEqual(tags, [CAPTURE_BACKGROUND_SYNC_TAG]);
+  assert.equal(await registerCaptureBackgroundSync({}), false);
+  assert.equal(await registerCaptureBackgroundSync(undefined), false);
+  assert.equal(await registerCaptureBackgroundSync({sync: {register: async () => { throw new Error('no'); }}}), false);
+  const worker = readPublic('sw.js');
+  assert.ok(worker.includes(`const CAPTURE_SYNC_TAG = '${CAPTURE_BACKGROUND_SYNC_TAG}';`), 'worker sync tag matches the page-side tag');
+  assert.match(worker, /addEventListener\('sync'/);
+  assert.match(worker, /postMessage\(\{type: CAPTURE_SYNC_TAG\}\)/);
 });
