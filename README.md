@@ -223,12 +223,17 @@ to see the remaining columns.
 
 ![Parts catalog on a phone](docs/screenshots/parts-mobile.png)
 
-**Offline capture** — when the connection drops, lead starts and notes are
-saved on the phone into a durable queue and sync when it returns. The queue
-list names the workspace and user, shows what is still waiting, and surfaces
-anything that needs review instead of dropping it.
+**Offline capture** — when the connection drops, lead starts, notes, and
+vehicle photos are saved on the phone into a durable queue and sync when
+it returns. Photos can be shot for a vehicle or left unassigned and
+assigned from the queue list once the car is stocked in; a replayed
+upload can never add a photo twice. The queue list names the workspace
+and user, shows what is still waiting, and surfaces anything that needs
+review instead of dropping it.
 
-![Work on this phone: the offline capture queue with a lead waiting to sync](docs/screenshots/offline-capture-queue.png)
+![Work on this phone: the offline capture queue with photos waiting to sync](docs/screenshots/offline-capture-queue.png)
+
+![Vehicle photos that were captured offline and synced onto the record](docs/screenshots/offline-capture-photos.png)
 
 The offline regression tour runs from the repo root:
 `node --import tsx packages/web/test/mobile-tour.mjs`. It follows the existing

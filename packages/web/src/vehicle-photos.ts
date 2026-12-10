@@ -86,7 +86,7 @@ export async function resize(bitmap: ImageBitmap, type: string, edge: number, ca
   }
   throw new Error('Could not prepare this image.');
 }
-async function prepare(file: File) {
+export async function prepareVehiclePhoto(file: File) {
   if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type) || file.size > MAX_VEHICLE_PHOTO_BYTES) {
     throw new Error('Choose a JPEG, PNG or WebP file up to 10 MiB.');
   }
@@ -152,7 +152,7 @@ export function mountVehiclePhotos(card: HTMLElement, initial: VehicleView | und
     const uploadId = crypto.randomUUID();
     let staged = false;
     try {
-      const data = await prepare(file);
+      const data = await prepareVehiclePhoto(file);
       const parts = Math.ceil(file.size / VEHICLE_PHOTO_PART_BYTES);
       for (let part = 0; part < parts; part++) {
         progress.textContent = `${file.name} · Uploading ${part + 1} of ${parts}…`;

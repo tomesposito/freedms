@@ -128,3 +128,5 @@ import '../packages/api/test/mcp-oauth.test.js';
 import '../packages/api/test/photo-eval.test.js';
 
 import '../packages/web/test/capture.test.js';
+import '../packages/web/test/capture-photo.test.js';
+import '../packages/api/test/vehicle-photo-capture.test.js';

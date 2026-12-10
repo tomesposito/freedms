@@ -1,6 +1,7 @@
 import type { Session } from '@freedms/shared';
 import { captureBanner, captureOff, nextCaptureAttempt, CaptureQueue, type CaptureAck, type CaptureDraft, type CaptureItem, type CaptureReceipt, type CaptureStore, type CaptureTarget } from './capture-queue';
 import { indexedCaptureStore } from './capture-store';
+import { photoDraft } from './capture-photo';
 import { escapeHtml as e } from './format';
 
 export const leadSavedOnPhone = "Saved on this phone. It will appear in Leads when you're back online";
@@ -148,13 +149,82 @@ export async function warnAndSignOut(signOut: () => void): Promise<void> {
 }
 
 export function offlineQueueHtml(): string {
-  return '<h1>Work on this phone</h1><p id="capture-identity" class="muted"></p><div class="form-actions"><a class="button" href="#/leads/new">Add lead</a><button id="capture-sync" type="button">Sync now</button><button id="capture-signin" type="button" hidden>Sign in</button></div><section id="capture-items" aria-label="Capture queue"></section>';
+  return `<h1>Work on this phone</h1><p id="capture-identity" class="muted"></p><div class="form-actions"><a class="button" href="#/leads/new">Add lead</a><button id="capture-sync" type="button">Sync now</button><button id="capture-signin" type="button" hidden>Sign in</button></div>
+  <section class="card" aria-label="Capture a photo" data-offline-action><h2>Capture a photo</h2>
+  <p class="muted">Photos are saved on this phone and upload when you're back online. Leave the vehicle blank to assign it later.</p>
+  <label>Vehicle ID (optional)<input id="capture-photo-vehicle" type="text" autocomplete="off"></label>
+  <label>Vehicle name (optional)<input id="capture-photo-label" type="text" autocomplete="off"></label>
+  <input id="capture-photo-file" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden>
+  <button id="capture-photo-add" type="button" class="primary">Take or pick photos</button>
+  <p id="capture-photo-status" role="status"></p>
+  <p><a href="#/new">Stock this vehicle first</a> — add the vehicle, then assign its photos here.</p></section>
+  <section id="capture-items" aria-label="Capture queue"></section>`;
 }
+
+export async function capturePhoto(file: File, target: CaptureTarget | null): Promise<void> {
+  await captureWork(photoDraft(file, target));
+}
+
+/** Capture a picker's whole batch under the identity that opened it: if
+ * the session's queue changes mid-batch, the rest of the batch stops
+ * instead of being stamped under the new tenant or user. Returns one
+ * message per failed file. */
+export async function capturePhotos(files: File[], target: CaptureTarget | null): Promise<string[]> {
+  const openedWith = queue;
+  const errors: string[] = [];
+  for (const file of files) {
+    if (queue !== openedWith) { errors.push('The signed-in account changed, so the remaining photos were not saved.'); break; }
+    try { await capturePhoto(file, target); }
+    catch (error) { errors.push(error instanceof Error ? error.message : 'Could not save this photo on this phone.'); }
+  }
+  return errors;
+}
+
+export interface AssignVehicle { id: string; label: string }
+let assignVehicles: AssignVehicle[] = [];
+let vehicleLister: (() => Promise<AssignVehicle[]>) | undefined;
+export function setCaptureVehicleLister(lister: () => Promise<AssignVehicle[]>): void { vehicleLister = lister; }
 
 export function bindCaptureQueue(signIn: () => void): void {
   document.querySelector('#capture-sync')?.addEventListener('click', () => { void syncCapture('manual'); });
   document.querySelector('#capture-signin')?.addEventListener('click', signIn);
+  if (vehicleLister && navigator.onLine) void vehicleLister().then(vehicles => { assignVehicles = vehicles; paint(); }).catch(() => {});
+  const fileInput = document.querySelector<HTMLInputElement>('#capture-photo-file');
+  document.querySelector('#capture-photo-add')?.addEventListener('click', () => fileInput?.click());
+  fileInput?.addEventListener('change', () => {
+    const status = document.querySelector<HTMLElement>('#capture-photo-status');
+    const vehicleId = document.querySelector<HTMLInputElement>('#capture-photo-vehicle')?.value.trim() ?? '';
+    const vehicleLabel = document.querySelector<HTMLInputElement>('#capture-photo-label')?.value.trim() ?? '';
+    const target: CaptureTarget | null = vehicleId ? {kind: 'vehicle', id: vehicleId, label: vehicleLabel || vehicleId} : null;
+    void (async () => {
+      const errors = await capturePhotos(Array.from(fileInput.files ?? []), target);
+      if (status) status.textContent = errors[0] ?? 'On this phone — will upload';
+      fileInput.value = '';
+      paint();
+    })();
+  });
   document.querySelector('#capture-items')?.addEventListener('click', event => {
+    const retry = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-retry]');
+    if (retry) {
+      const item = items.find(candidate => candidate.captureId === retry.dataset.retry);
+      if (item?.target) void queue?.assign(item.captureId, item.target)
+        .then(() => { paint(); void syncCapture('manual'); })
+        .catch(() => { storageError = 'This photo could not be queued again. Try again.'; paint(); });
+      return;
+    }
+    const assign = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-assign]');
+    if (assign) {
+      const row = assign.closest('li');
+      const input = row?.querySelector<HTMLInputElement | HTMLSelectElement>('[data-assign-vehicle]');
+      const label = row?.querySelector<HTMLInputElement>('input[data-assign-label]');
+      const vehicleId = input?.value.trim() ?? '';
+      if (!vehicleId) { if (input) input.focus(); return; }
+      const picked = input instanceof HTMLSelectElement ? input.selectedOptions[0]?.textContent?.trim() : undefined;
+      void queue?.assign(assign.dataset.assign!, {kind: 'vehicle', id: vehicleId, label: picked || label?.value.trim() || vehicleId})
+        .then(() => { paint(); void syncCapture('manual'); })
+        .catch(() => { storageError = 'This photo could not be assigned. Try again.'; paint(); });
+      return;
+    }
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-discard], button[data-dismiss-receipt]');
     if (!button || (button.dataset.discard && !window.confirm('Discard this work from this phone?'))) return;
     void queue?.discard((button.dataset.discard ?? button.dataset.dismissReceipt)!).catch(() => { storageError = 'This work could not be discarded. Try again.'; paint(); });
@@ -202,6 +272,19 @@ export function captureItemHtml(item: CaptureItem): string {
   const attention = item.state === 'attention';
   const reason = attention ? 'Needs attention' : item.state === 'syncing' ? 'Syncing' : 'On this phone — waiting';
   const vehicle = item.kind === 'lead' ? item.target?.label ?? String(item.payload.vehicleDescription ?? '') : '';
+  if (item.kind === 'photo') {
+    const needsVehicle = !item.target || attention;
+    return `<li class="card"><strong>Photo · ${e(item.payload.name)}</strong>
+      <p><img data-photo-preview="${e(item.captureId)}" alt="Queued photo ${e(item.payload.name)}" style="max-width:160px"></p>
+      ${item.target ? `<p>${e(item.target.label)}</p>` : '<p>Not assigned to a vehicle yet.</p>'}
+      <p class="muted">${e(new Date(item.capturedAt).toLocaleString())} · ${item.state === 'waiting' && item.target ? 'On this phone — will upload' : reason}</p>
+      ${item.lastError ? `<p>${e(item.lastError)}</p>` : ''}
+      ${attention && item.target ? `<button type="button" data-retry="${e(item.captureId)}">Try again</button> ` : ''}
+      ${needsVehicle && item.state !== 'syncing' ? `${assignVehicles.length
+        ? `<label>Vehicle<select data-assign-vehicle><option value="">Choose a vehicle…</option>${assignVehicles.map(vehicle => `<option value="${e(vehicle.id)}">${e(vehicle.label)}</option>`).join('')}</select></label>`
+        : `<label>Vehicle ID<input data-assign-vehicle type="text" autocomplete="off"></label><label>Vehicle name<input data-assign-label type="text" autocomplete="off"></label>`}<button type="button" data-assign="${e(item.captureId)}">Assign to vehicle</button> <a class="button" href="#/new">Stock this vehicle first</a> ` : ''}
+      ${item.state !== 'syncing' ? `<button type="button" data-discard="${e(item.captureId)}">Discard</button>` : ''}</li>`;
+  }
   return `<li class="card"><strong>${item.kind === 'lead' ? 'Lead start' : 'Note'} · ${e(item.label)}</strong>${vehicle ? `<p>${e(vehicle)}</p>` : ''}<p class="muted">${e(new Date(item.capturedAt).toLocaleString())} · ${reason}</p>${item.lastError ? `<p>${e(item.lastError)}</p>` : ''}${item.kind === 'note' ? `<label>Note text<textarea readonly>${e(item.payload.summary)}</textarea></label>` : ''}${item.kind === 'lead' && !attention ? `<a class="button" href="#/capture/lead/${e(item.captureId)}">Add note</a> ` : ''}${item.state !== 'syncing' ? `<button type="button" data-discard="${e(item.captureId)}">Discard</button>` : ''}</li>`;
 }
 
@@ -222,8 +305,19 @@ export function paint(): void {
   if (body) {
     const html = `${!enabled ? `<p>${captureOff}</p>` : ''}${storageError ? `<p role="alert">${e(storageError)}</p>` : ''}
       ${items.length ? `<ul class="capture-items">${items.map(captureItemHtml).join('')}</ul>` : '<p>No work is waiting on this phone.</p>'}
-      ${receipts.length ? `<h2>Synced leads</h2><ul>${receipts.map(receipt => `<li><a href="#/leads/${e(receipt.leadId)}">View synced lead</a>${receipt.duplicates ? ' · Possible duplicate customer. Review before contacting them.' : ''} <button type="button" data-dismiss-receipt="${e(receipt.captureId)}">Dismiss</button></li>`).join('')}</ul>` : ''}`;
-    if (body.dataset.rendered !== html) { body.innerHTML = html; body.dataset.rendered = html; }
+      ${receipts.length ? `<h2>Synced</h2><ul>${receipts.map(receipt => receipt.leadId
+        ? `<li><a href="#/leads/${e(receipt.leadId)}">View synced lead</a>${receipt.duplicates ? ' · Possible duplicate customer. Review before contacting them.' : ''} <button type="button" data-dismiss-receipt="${e(receipt.captureId)}">Dismiss</button></li>`
+        : `<li>${e(receipt.note ?? 'Synced.')} <button type="button" data-dismiss-receipt="${e(receipt.captureId)}">Dismiss</button></li>`).join('')}</ul>` : ''}`;
+    if (body.dataset.rendered !== html) {
+      body.innerHTML = html; body.dataset.rendered = html;
+      // Queued photos stay viewable on the phone (including Needs attention
+      // items whose vehicle is gone): fill each preview from its Blob.
+      for (const item of items) {
+        if (item.kind !== 'photo') continue;
+        const img = body.querySelector<HTMLImageElement>(`img[data-photo-preview="${CSS.escape(item.captureId)}"]`);
+        if (img) img.src = URL.createObjectURL(item.blob);
+      }
+    }
   }
   const sync = document.querySelector<HTMLButtonElement>('#capture-sync');
   if (sync) { sync.disabled = !online || !queue || !!queue.syncing || !!queue.signInNeeded; sync.title = online ? '' : 'Needs a connection — sync is online-only.'; }

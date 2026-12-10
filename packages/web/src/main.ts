@@ -1,6 +1,7 @@
-import { requestCapture } from './capture-request';
+import { requestCapture, requestCaptureStatus } from './capture-request';
+import { sendQueuedPhoto } from './capture-photo';
 import { belongs, type CaptureAck, type CaptureItem, type CaptureTarget } from './capture-queue';
-import { bindCaptureQueue, bindNoteCapture, hasCaptureWork, localLeadTarget, noteCaptureHtml, offlineQueueHtml, paint as paintCapture, pauseCapture, resumeCapture, setCaptureSession, syncCapture, warnAndSignOut } from './capture-ui';
+import { bindCaptureQueue, bindNoteCapture, capturePhotos, hasCaptureWork, localLeadTarget, noteCaptureHtml, offlineQueueHtml, paint as paintCapture, pauseCapture, resumeCapture, setCaptureSession, setCaptureVehicleLister, syncCapture, warnAndSignOut } from './capture-ui';
 import { hydrateStaffPhotos, inventoryPhoto, mountVehiclePhotos, vehiclePhotosCard } from './vehicle-photos';
 import { analyticsRoute } from './lot-analytics';
 import { reconBoardRoute } from './recon-board';
@@ -93,6 +94,11 @@ function adoptSession(next: Session, paused = false): void {
   const epoch = sessionEpoch();
   const active = () => session === next && epoch === sessionEpoch() && identityMatches(next.principal);
   setCaptureSession(next, item => sendCapture(item, active), active, paused);
+  setCaptureVehicleLister(async () => {
+    const page = await api<{vehicles?: VehicleView[]} | VehicleView[]>('/vehicles?limit=100').catch(() => []);
+    const rows = Array.isArray(page) ? page : page.vehicles ?? [];
+    return rows.map(vehicle => ({id: vehicle.id, label: `${vehicle.year} ${vehicle.make} ${vehicle.model} · ${vehicle.stockNumber}`}));
+  });
 }
 
 function closeSession(): void {
@@ -119,6 +125,12 @@ function noteBody(target: CaptureTarget, summary: string, timestamp: string) {
 async function sendCapture(item: CaptureItem, active: () => boolean): Promise<CaptureAck> {
   const captureOwner = {tenantId: item.tenantId, userId: item.userId};
   const data = {captureId: item.captureId, captureOwner};
+  if (item.kind === 'photo') {
+    return sendQueuedPhoto(item, {
+      get: path => captureRequest(item, path, {}, 'GET', active),
+      post: (path, body) => requestCaptureStatus(base, item, path, body, 'POST', active),
+    });
+  }
   return item.kind === 'lead'
     ? captureRequest(item, '/leads', {...item.payload, ...data, capturedAt: item.capturedAt}, 'POST', active)
     : captureRequest(item, notePath(item.target), {...noteBody(item.target, item.payload.summary, item.capturedAt), ...data}, 'POST', active);
@@ -332,7 +344,7 @@ async function detail(id: string, sequence: number): Promise<void> {
   const serviceHistory = await api<RepairOrderView[]>(`/service/repair-orders?vehicleId=${encodeURIComponent(id)}`); if (sequence !== routeSequence) return;
   const users = await api<User[]>('/users').catch(() => [] as User[]); if (sequence !== routeSequence) return;
   const target: CaptureTarget = {kind: 'vehicle', id, label: `${v.year} ${v.make} ${v.model} · ${v.stockNumber}`};
-  shell(`<a class="back" href="#/">← Inventory</a><div class="heading"><div><p class="eyebrow">STOCK ${e(v.stockNumber)}</p><h1>${e(`${v.year} ${v.make} ${v.model}`)}</h1><p class="muted">${e(v.trim)} · <span class="mono">${e(v.vin)}</span></p></div><div class="form-actions">${v.status !== 'sold' ? `<a class="button primary" href="#/deals/new/vehicle/${v.id}">Start deal</a>` : ''}<button type="button" id="assistant-summary">Assistant: Summarize</button><a class="button" href="#/vehicles/${v.id}/edit">Edit vehicle</a></div></div>${vehiclePhotosCard}<div class="metrics"><div><span>Status</span>${badge(v.status)}</div><div><span>List price</span><strong>${currency(v.listPrice)}</strong></div><div><span>Acquisition cost</span><strong>${currency(v.cost)}</strong></div><div><span>Time on lot</span><strong>${v.agingDays} days</strong></div></div><div class="detail-grid"><section class="card"><h2>Vehicle details</h2><dl><dt>Mileage</dt><dd>${v.mileage == null ? 'Not set' : v.mileage.toLocaleString('en-US')}</dd><dt>Date stocked</dt><dd>${e(v.dateStocked)}</dd><dt>Location</dt><dd>${e(v.location) || 'Not set'}</dd><dt>Notes</dt><dd class="notes">${e(v.notes) || 'No notes added.'}</dd><dt>Listing description</dt><dd class="notes">${e(v.listingDescription) || 'No listing description saved.'}</dd></dl>${noteCaptureHtml(target)}</section><section id="vehicle-recon" class="card"><h2>Reconditioning</h2>${reconPipelineHtml(v, users)}${v.reconCosts.length ? `<ul class="recon-summary">${v.reconCosts.map(item => `<li><span>${e(item.description)}${item.stepId && (v.reconSteps?.some(s => s.id === item.stepId) || v.reconHistorySteps?.some(s => s.id === item.stepId)) ? ` <small class="muted">(${e((v.reconSteps?.find(s => s.id === item.stepId) ?? v.reconHistorySteps!.find(s => s.id === item.stepId))!.name)}${v.reconSteps?.some(s => s.id === item.stepId) ? '' : ', earlier run'})</small>` : ''}</span><strong>${currency(item.amount)}</strong></li>`).join('')}</ul>` : '<p class="muted">No recon costs added.</p>'}<div class="total"><span>Recon total</span><strong>${currency(v.reconTotal)}</strong></div><div class="total"><span>Cost + recon</span><strong>${currency(v.cost + v.reconTotal)}</strong></div></section></div><section class="card"><h2>Service history</h2>${serviceHistoryHtml(serviceHistory)}</section>${session?.principal.role === 'admin' ? '<div class="danger-zone"><button id="delete" class="danger">Delete vehicle</button><p class="muted">Removes the vehicle from inventory. The audit event is retained.</p></div>' : ''}`);
+  shell(`<a class="back" href="#/">← Inventory</a><div class="heading"><div><p class="eyebrow">STOCK ${e(v.stockNumber)}</p><h1>${e(`${v.year} ${v.make} ${v.model}`)}</h1><p class="muted">${e(v.trim)} · <span class="mono">${e(v.vin)}</span></p></div><div class="form-actions">${v.status !== 'sold' ? `<a class="button primary" href="#/deals/new/vehicle/${v.id}">Start deal</a>` : ''}<button type="button" id="assistant-summary">Assistant: Summarize</button><a class="button" href="#/vehicles/${v.id}/edit">Edit vehicle</a></div></div>${vehiclePhotosCard}<section class="card" aria-label="Capture photos on this phone" data-offline-action><h2>Capture on this phone</h2><p class="muted">No signal? Photos taken here are saved on this phone for this vehicle and upload when you're back online.</p><input id="vehicle-capture-file" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden><button type="button" id="vehicle-capture-add">Capture photos for this vehicle</button><p id="vehicle-capture-status" role="status"></p></section><div class="metrics"><div><span>Status</span>${badge(v.status)}</div><div><span>List price</span><strong>${currency(v.listPrice)}</strong></div><div><span>Acquisition cost</span><strong>${currency(v.cost)}</strong></div><div><span>Time on lot</span><strong>${v.agingDays} days</strong></div></div><div class="detail-grid"><section class="card"><h2>Vehicle details</h2><dl><dt>Mileage</dt><dd>${v.mileage == null ? 'Not set' : v.mileage.toLocaleString('en-US')}</dd><dt>Date stocked</dt><dd>${e(v.dateStocked)}</dd><dt>Location</dt><dd>${e(v.location) || 'Not set'}</dd><dt>Notes</dt><dd class="notes">${e(v.notes) || 'No notes added.'}</dd><dt>Listing description</dt><dd class="notes">${e(v.listingDescription) || 'No listing description saved.'}</dd></dl>${noteCaptureHtml(target)}</section><section id="vehicle-recon" class="card"><h2>Reconditioning</h2>${reconPipelineHtml(v, users)}${v.reconCosts.length ? `<ul class="recon-summary">${v.reconCosts.map(item => `<li><span>${e(item.description)}${item.stepId && (v.reconSteps?.some(s => s.id === item.stepId) || v.reconHistorySteps?.some(s => s.id === item.stepId)) ? ` <small class="muted">(${e((v.reconSteps?.find(s => s.id === item.stepId) ?? v.reconHistorySteps!.find(s => s.id === item.stepId))!.name)}${v.reconSteps?.some(s => s.id === item.stepId) ? '' : ', earlier run'})</small>` : ''}</span><strong>${currency(item.amount)}</strong></li>`).join('')}</ul>` : '<p class="muted">No recon costs added.</p>'}<div class="total"><span>Recon total</span><strong>${currency(v.reconTotal)}</strong></div><div class="total"><span>Cost + recon</span><strong>${currency(v.cost + v.reconTotal)}</strong></div></section></div><section class="card"><h2>Service history</h2>${serviceHistoryHtml(serviceHistory)}</section>${session?.principal.role === 'admin' ? '<div class="danger-zone"><button id="delete" class="danger">Delete vehicle</button><p class="muted">Removes the vehicle from inventory. The audit event is retained.</p></div>' : ''}`);
   bindNoteCapture(target, sendOnlineNote);
   if (new URLSearchParams(location.hash.split('?')[1]).get('section') === 'recon') document.querySelector('#vehicle-recon')?.scrollIntoView();
   const reconMove = async (stepId: string, body: Record<string, unknown>) => {
@@ -354,6 +366,16 @@ async function detail(id: string, sequence: number): Promise<void> {
     if (step) void reconMove(step.id, {to: step.state, ownerId: select.value || null});
   }));
   const photos = mountVehiclePhotos(document.querySelector('.vehicle-photos')!, v, api, base, saved => { v = saved; }, mountPhotoPrepEntry);
+  const vehicleCaptureFile = document.querySelector<HTMLInputElement>('#vehicle-capture-file');
+  document.querySelector('#vehicle-capture-add')?.addEventListener('click', () => vehicleCaptureFile?.click());
+  vehicleCaptureFile?.addEventListener('change', () => {
+    const status = document.querySelector<HTMLElement>('#vehicle-capture-status');
+    void (async () => {
+      const errors = await capturePhotos(Array.from(vehicleCaptureFile.files ?? []), target);
+      if (status) status.textContent = errors[0] ?? 'On this phone — will upload';
+      vehicleCaptureFile.value = '';
+    })();
+  });
   document.querySelector('#assistant-summary')?.addEventListener('click', () => openAssistantSkill('vehicle_summary'));
   document.querySelector<HTMLButtonElement>('#delete')?.addEventListener('click', async event => {
     if (photos.busy()) return;

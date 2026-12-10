@@ -1,4 +1,4 @@
-import { appendVehicleNote } from './capture.js';
+import { appendVehicleNote, captureKey, captureUuid } from './capture.js';
 import { clearVehiclePhotoParts, preparePhotoApproval, projectedPhotoUrls, publicBaseUrl, readVehiclePhotoUpload, removeVehiclePhotos, requireVehiclePhotoStore, selectVehiclePhotos, serveVehiclePhoto, stageVehiclePhotoPart, VEHICLE_PHOTO_BODY_LIMIT, vehiclePhotoBase, vehiclePhotoPartKeys } from './vehicle-photos.js';
 import { createDealerSiteHandler, websiteSettings, type RateLimitBuckets as DealerRateLimitBuckets } from './dealer-site.js';
 import { siteCopy } from './site-copy.js';
@@ -288,6 +288,29 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
             await clearVehiclePhotoParts(store, keys);
             return response(200, {data: null});
           }
+          // Offline capture completion check (#273): the uploadId is the
+          // captureId. Once an uploadId has landed, every replay is a
+          // no-op success: a finalize returns the vehicle as it stands —
+          // no duplicate photo, no 409, even if the version moved or the
+          // vehicle has since filled — and a restaged part is accepted
+          // and ignored, so a lost finalize response can never strand a
+          // photo that is already on the record behind the 20-photo cap.
+          const isFinalize = input.part === undefined && input.discard !== true && input.probe !== true;
+          const captureKeyForUpload = captureKey(principal, captureUuid(input.uploadId));
+          if (existing.photoCaptures?.includes(captureKeyForUpload)) {
+            if (isFinalize) {
+              await clearVehiclePhotoParts(store, keys);
+              return response(201, {data: view(existing, date, photoBase)});
+            }
+            if (input.part !== undefined) return response(202, {data: null});
+          }
+          if (input.probe === true) {
+            onlyKeys(input, ['uploadId', 'probe']);
+            const staged: number[] = [];
+            const present = await Promise.all(keys.map(key => store.get(key)));
+            present.forEach((part, index) => { if (part) staged.push(index); });
+            return response(200, {data: {staged}});
+          }
           const expected = version(input.version);
           if (existing.version !== expected) throw conflict();
           const photos = effectiveVehiclePhotos(existing);
@@ -297,7 +320,7 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
             return response(202, {data: null});
           }
           const upload = await readVehiclePhotoUpload(input, existing.id, date, store, keys);
-          const vehicle: Vehicle = {...existing, photos: [...photos, upload.photo], version: expected + 1, updatedAt: date.toISOString()};
+          const vehicle: Vehicle = {...existing, photos: [...photos, upload.photo], photoCaptures: [...(existing.photoCaptures ?? []), captureKeyForUpload!], version: expected + 1, updatedAt: date.toISOString()};
           vehicle.photoUrls = projectedPhotoUrls(vehicle, photoBase);
           try {
             const writes = await Promise.allSettled(upload.files.map(([key, bytes]) => store.put(key, bytes)));
@@ -305,6 +328,15 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
             if (failed) throw failed.reason;
             await repository.update(vehicle, expected, event('vehicle.updated', vehicle.id, vehicle.version));
           } catch (error) {
+            // A concurrent finalize of the same upload, or a commit whose
+            // response was lost, can leave this photo already on the
+            // vehicle: then the upload has landed — return it, and never
+            // delete files a committed record points at.
+            const fresh = await repository.get(existing.id).catch(() => undefined);
+            if (fresh?.photoCaptures?.includes(captureKeyForUpload)) {
+              await clearVehiclePhotoParts(store, keys);
+              return response(201, {data: view(fresh, date, photoBase)});
+            }
             await removeVehiclePhotos(store, {...vehicle, photos: [upload.photo]});
             throw error;
           }
@@ -378,7 +410,7 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
         if (prepared) {
           onlyKeys(body, ['version', 'photoPrep']);
           const {id: _id, tenantId: _tenant, version: _existingVersion, createdAt: _created, updatedAt: _updated,
-            photos: _photos, photoUrls: _urls, noteCaptures: _captures, reconSteps: _steps, reconHistorySteps: _historySteps, reconStartedAt: _started, readyAt: _ready, ...current} = existing;
+            photos: _photos, photoUrls: _urls, noteCaptures: _captures, photoCaptures: _photoCaptures, reconSteps: _steps, reconHistorySteps: _historySteps, reconStartedAt: _started, readyAt: _ready, ...current} = existing;
           Object.assign(fields, current, prepared.fields);
         }
         const vehicle: Vehicle = {...vehicleInput(fields, date), ...(fields.photoUrls === undefined && existing.photoUrls ? {photoUrls: existing.photoUrls} : {}), ...(fields.listingDescription === undefined && existing.listingDescription !== undefined ? {listingDescription: existing.listingDescription} : {}), id: existing.id, tenantId: principal.tenantId, version: expected + 1, createdAt: existing.createdAt, updatedAt: date.toISOString()};
@@ -399,6 +431,7 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
         // Recon fields are server-managed (#230): a normal edit preserves
         // them; only status transitions stamp them.
         if (existing.noteCaptures) vehicle.noteCaptures = existing.noteCaptures;
+        if (existing.photoCaptures) vehicle.photoCaptures = existing.photoCaptures;
         if (existing.reconSteps) vehicle.reconSteps = existing.reconSteps;
         if (existing.reconHistorySteps) vehicle.reconHistorySteps = existing.reconHistorySteps;
         if (existing.reconStartedAt !== undefined) vehicle.reconStartedAt = existing.reconStartedAt;

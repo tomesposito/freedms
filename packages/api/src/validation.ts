@@ -53,7 +53,7 @@ export function view(vehicle: Vehicle, now: Date, photoBase = ''): VehicleView {
   // "photos stripped". Same projection as the write paths (display size,
   // effective photos); the public serving gate (#169) is unchanged.
   const photoUrls = effectiveVehiclePhotos(vehicle).map(photo => vehiclePhotoUrl(photo, vehicle.tenantId, photoBase));
-  const {noteCaptures: _captures, ...visible} = vehicle;
+  const {noteCaptures: _captures, photoCaptures: _photoCaptures, ...visible} = vehicle;
   return {...visible, photoUrls, photoCount: photoUrls.length, mileage: vehicle.mileage ?? null, reconTotal: vehicle.reconCosts.reduce((sum, item) => sum + item.amount, 0),
     agingDays: Math.max(0, Math.floor((Date.parse(now.toISOString().slice(0, 10)) - Date.parse(vehicle.dateStocked)) / 86400000))};
 }

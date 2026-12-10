@@ -81,6 +81,11 @@ export interface Vehicle extends VehicleInput {
    * fresh run starts. Server-managed, like reconSteps. */
   reconHistorySteps?: ReconStep[];
   noteCaptures?: string[];
+  /** Offline photo capture (#273): hashed capture keys of uploadIds that
+   * already landed a photo on this vehicle, so a replayed finalize returns
+   * the vehicle instead of adding a duplicate. Server-managed, internal —
+   * never projected to public surfaces. */
+  photoCaptures?: string[];
   reconStartedAt?: string | null;
   readyAt?: string | null;
 }

@@ -2,14 +2,15 @@ export interface CaptureOwner { tenantId: string; userId: string }
 export type CaptureTarget = {kind: 'vehicle' | 'lead' | 'lead-capture'; id: string; label: string};
 export type CaptureDraft =
   | {kind: 'lead'; payload: Record<string, unknown>; target: CaptureTarget | null; label: string}
-  | {kind: 'note'; payload: {summary: string}; target: CaptureTarget; label: string};
+  | {kind: 'note'; payload: {summary: string}; target: CaptureTarget; label: string}
+  | {kind: 'photo'; payload: {name: string; type: string}; blob: Blob; target: CaptureTarget | null; label: string};
 export type CaptureItem = CaptureDraft & CaptureOwner & {
   captureId: string; capturedAt: string; order: number; bytes: number;
   state: 'waiting' | 'syncing' | 'attention'; attempts: number; nextAttempt: number;
   lastError?: string; lease?: string;
 };
 export type CaptureReceipt = CaptureOwner & {
-  kind: 'receipt'; captureId: string; leadId: string; duplicates: number;
+  kind: 'receipt'; captureId: string; leadId?: string; duplicates: number; note?: string;
 };
 export type CaptureRecord = CaptureItem | CaptureReceipt;
 
@@ -17,7 +18,7 @@ export interface CaptureStore {
   list(): Promise<CaptureRecord[]>;
   edit<T>(change: (items: CaptureRecord[]) => {result: T; put?: CaptureRecord[]; remove?: string[]}): Promise<T>;
 }
-export interface CaptureAck { captureId: string; lead?: {id: string}; duplicateCustomerIds?: string[] }
+export interface CaptureAck { captureId: string; lead?: {id: string}; duplicateCustomerIds?: string[]; note?: string }
 export const captureOff = 'Offline capture is off for this workspace.';
 export const connectionNeeded = 'Needs a connection — the assistant is online-only.';
 const minute = 60000;
@@ -35,6 +36,10 @@ export function captureCapacity(items: CaptureItem[], additional: CaptureItem[])
 }
 
 async function targetKey(item: CaptureItem): Promise<string> {
+  // An unassigned photo has no target to order against and must never sync
+  // until the dealer assigns a vehicle — its key is its own captureId and
+  // the sync loop skips it (see CaptureQueue.sync).
+  if (item.kind === 'photo' && !item.target) return `photo:${item.captureId}`;
   if (item.target?.kind === 'vehicle') return `vehicle:${item.target.id}`;
   if (item.target?.kind === 'lead') return `lead:${item.target.id}`;
   // Match the server's captureKey, including for previously stored notes
@@ -63,7 +68,10 @@ async function eligibleHeads(items: CaptureItem[]): Promise<Map<string, CaptureI
 
 export async function nextCaptureAttempt(items: CaptureItem[]): Promise<number> {
   const heads = await eligibleHeads(items);
-  return Math.min(...Array.from(heads.values(), item => item.state === 'attention' ? Infinity : item.nextAttempt));
+  // Unassigned photos are not schedulable — they wait for a dealer, not a
+  // deadline — so they never drive the wake timer (a zero deadline would
+  // spin the sync scheduler while the app sits online).
+  return Math.min(...Array.from(heads.values(), item => item.state === 'attention' || (item.kind === 'photo' && !item.target) ? Infinity : item.nextAttempt));
 }
 
 export class CaptureQueue {
@@ -114,11 +122,27 @@ export class CaptureQueue {
       const put = drafts.map((entry, index): CaptureItem => {
         const item: CaptureItem = {...entry, ...this.owner, capturedAt, order: lastOrder + index + 1,
           state: 'waiting', attempts: 0, nextAttempt: 0, bytes: 0};
-        item.bytes = new TextEncoder().encode(JSON.stringify(item)).byteLength;
+        // A photo's bytes are its Blob (counted toward the 200 MB queue cap
+        // at capture); everything else is its serialized record.
+        item.bytes = entry.kind === 'photo' ? entry.blob.size
+          : new TextEncoder().encode(JSON.stringify(item)).byteLength;
         return item;
       });
       captureCapacity(pending, put);
       return {result: undefined, put};
+    });
+    this.changed();
+  }
+
+  /** Assign an unassigned photo to a vehicle (a dealer decision made in the
+   * queue list once inventory is reachable). A photo in Needs attention for
+   * a deleted vehicle can be reassigned the same way. */
+  async assign(captureId: string, target: CaptureTarget): Promise<void> {
+    await this.store.edit(items => {
+      const item = this.own(items).find(candidate => candidate.captureId === captureId);
+      if (!this.active() || !item || item.kind !== 'photo' || item.state === 'syncing') return {result: undefined};
+      return {result: undefined, put: [{...item, target, label: target.label,
+        state: 'waiting' as const, attempts: 0, nextAttempt: 0, lastError: undefined}]};
     });
     this.changed();
   }
@@ -151,6 +175,9 @@ export class CaptureQueue {
       while (remaining.size || inflight.size) {
         const heads = await eligibleHeads(await this.list());
         const ready = [...heads].filter(([key, item]) => {
+          // Unassigned photos wait for a dealer decision; the engine never
+          // guesses a vehicle from a photo.
+          if (item.kind === 'photo' && !item.target) return false;
           if (failures.length || this.paused || !this.active() || inflight.has(key) || !remaining.has(item.captureId) || item.state === 'attention') return false;
           if (item.state === 'syncing') return item.nextAttempt <= this.now();
           return trigger === 'manual' || item.nextAttempt <= this.now() ||
@@ -210,6 +237,12 @@ export class CaptureQueue {
       if (item.kind === 'lead' && ack.lead) return {result: true, put: [{
         kind: 'receipt', ...this.owner, captureId: item.captureId, leadId: ack.lead.id,
         duplicates: ack.duplicateCustomerIds?.length ?? 0,
+      }]};
+      // A noted ack (e.g. a photo that landed after its vehicle sold) leaves
+      // a receipt in the item's place — same captureId key, so the put
+      // replaces the item; the queue list shows the note until dismissed.
+      if (ack.note) return {result: true, put: [{
+        kind: 'receipt', ...this.owner, captureId: item.captureId, duplicates: 0, note: ack.note,
       }]};
       return {result: true, remove: [item.captureId]};
     });
