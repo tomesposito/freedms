@@ -197,7 +197,7 @@ function paint(focus = false, preserveScroll = false): void {
     });
     button.addEventListener('click', () => { void runSkill(turn.skill!, turn, selected()); });
   });
-  const body = panel.querySelector('.assistant-body')!;
+  const body = panel.querySelector<HTMLElement>('.assistant-body')!;
   body.addEventListener('scroll', () => { pinLatest = body.scrollHeight - body.scrollTop - body.clientHeight < 120; });
   if (preserveScroll) { body.scrollTop = oldScroll; pinLatest = body.scrollHeight - body.scrollTop - body.clientHeight < 120; }
   else if (busy || turns.length || prep) { pinLatest = true; pinToLatest(body); }
@@ -491,7 +491,7 @@ if (typeof window !== 'undefined') {
   const onViewportChange = () => {
     if (!root?.isConnected || !open) return;
     applyScrollLock();
-    if (pinLatest) { const body = root.querySelector('.assistant-body'); if (body) pinToLatest(body); }
+    if (pinLatest) { const body = root.querySelector<HTMLElement>('.assistant-body'); if (body) pinToLatest(body); }
   };
   window.visualViewport?.addEventListener('resize', onViewportChange);
   window.visualViewport?.addEventListener('scroll', onViewportChange);
