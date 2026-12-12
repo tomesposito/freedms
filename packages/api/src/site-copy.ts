@@ -290,42 +290,52 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
   };
 
   // The charged marker, reconciled (#285 correction): the debit is real
-  // once charge() confirms it, so a version conflict here is retried
-  // against the current record — spreading it, so nothing the record has
+  // once charge() confirms it, so a failed marker write is retried —
+  // against the current record, spreading it, so nothing the record has
   // gained since the claim is lost — rather than surfacing a failure for
-  // a draft the dealer has paid for. A record that no longer matches the
-  // claim's facts is not ours to mark.
+  // a draft the dealer has paid for, or stranding it unmarked. A write
+  // that landed despite its error is detected on the re-read. A record
+  // that no longer matches the claim's facts is not ours to mark.
   const markCharged = async (draft: CopyDraft, startVersion: number): Promise<CopyDraft> => {
     let record = draft; let expected = startVersion;
+    let lastError: unknown;
     for (let attempt = 0; attempt < 3; attempt++) {
       const charged: CopyDraft = {...record, creditsCharged: 1, version: expected + 1, updatedAt: now.toISOString()};
       try {
         await repo.crmWrite([{record: charged, expectedVersion: expected, event: event('copy-draft.updated', draft.id, expected + 1)}]);
         return charged;
       } catch (error) {
-        if (!(error instanceof ApiError && error.code === 'CONFLICT')) throw error;
-        const current = await repo.crmGet('copy-draft', draft.id);
-        if (!current) throw error;
+        lastError = error;
+        const current = await repo.crmGet('copy-draft', draft.id).catch(() => undefined);
+        if (!current) continue;
         if (current.creditsCharged >= 1) return current;
         if (current.factsHash !== draft.factsHash || current.slot !== draft.slot || current.vehicleId !== draft.vehicleId) throw error;
         record = current; expected = current.version;
       }
     }
-    throw conflict();
+    throw lastError instanceof Error ? lastError : conflict();
+  };
+
+  // markCharged with an honest failure surface: by the time it runs, the
+  // debit is confirmed, so its failure must never be reported as "no
+  // credit was charged" (the batch catch does that for generic errors).
+  const settleMark = async (draft: CopyDraft, startVersion: number): Promise<CopyDraft> => {
+    try { return await markCharged(draft, startVersion); }
+    catch { throw new ApiError(502, 'ASSISTANT_SETTLEMENT_FAILED', 'The draft was written and one credit was charged, but the charge could not be marked on it. Do not draft it again — it becomes decidable again in a few minutes.'); }
   };
 
   // One vehicle description draft, same save-then-settle discipline as the
   // slot flow: a failed generation charges nothing and saves nothing; a
   // settlement failure voids the saved draft without sticking to the hash.
-  const draftVehicle = async (vehicle: Vehicle): Promise<CopyDraft> => {
+  const draftVehicle = async (vehicle: Vehicle, precaptured?: {claim0: DraftClaim; blocked: boolean}): Promise<CopyDraft> => {
     const facts = vehicleCopyFacts(vehicle);
     const hash = vehicleFactsHash(facts);
     const blocked = (list: CopyDraft[]) => list.some(d => d.slot === 'vehicle' && d.vehicleId === vehicle.id && d.factsHash === hash && d.status === 'waiting')
       || list.some(d => d.slot === 'vehicle' && d.vehicleId === vehicle.id && d.factsHash === hash && d.status === 'rejected' && d.creditsCharged > 0);
     const matches = (d: CopyDraft) => d.slot === 'vehicle' && d.vehicleId === vehicle.id && d.factsHash === hash;
     const baseId = `vd-${vehicle.id}-${hash}`;
-    const initialList = await repo.crmList('copy-draft');
-    if (blocked(initialList))
+    const initialList = precaptured ? undefined : await repo.crmList('copy-draft');
+    if (precaptured ? precaptured.blocked : blocked(initialList!))
       throw new ApiError(409, 'COPY_DRAFT_EXISTS', 'A draft from these same facts is already waiting, or you rejected one. Change the vehicle\'s price or mileage, then draft again.');
     // The claim this request is entitled to, captured before generation
     // (#285 correction): if the predecessor set moves while the provider
@@ -333,7 +343,10 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     // claim derived at write time differs, and this request refuses
     // instead of charging for facts a settled draft already covers. A
     // deliberate retry after approval captures the new claim and works.
-    const claim0 = draftClaim(initialList, matches, baseId);
+    // The batch path precaptures every queued vehicle's claim before the
+    // first generation starts, so the same protection covers vehicles
+    // still waiting their turn in the batch.
+    const claim0 = precaptured ? precaptured.claim0 : draftClaim(initialList!, matches, baseId);
     const meter = await deps.billing.meter(principal);
     const stop = await meter.beforeWrite(SITE_COPY_PRICE);
     if (stop) throw new ApiError(402, 'ASSISTANT_CREDITS_EXHAUSTED', stop);
@@ -377,7 +390,7 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
       throw new ApiError(402, 'ASSISTANT_SETTLEMENT_FAILED', settlement);
     }
     await meter.finish();
-    return markCharged(draft, startVersion);
+    return settleMark(draft, startVersion);
   };
   const visibleVehicle = async (id: unknown): Promise<Vehicle> => {
     if (typeof id !== 'string' || !id) throw invalid('Choose a vehicle to draft.');
@@ -456,9 +469,21 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
         failed.push({vehicleId: String(id), stockNumber: '', message: error instanceof ApiError ? error.message : 'That vehicle could not be drafted.'});
       }
     }
+    // Capture every queued vehicle's claim before the first generation
+    // starts (#285 correction): a vehicle drafted and approved elsewhere
+    // while the batch works through earlier vehicles must fail its batch
+    // item when its turn comes, not be charged a second time.
+    const preList = await repo.crmList('copy-draft');
+    const precaptured = new Map<string, {claim0: DraftClaim; blocked: boolean}>();
+    for (const vehicle of vehicles) {
+      const f = vehicleCopyFacts(vehicle); const h = vehicleFactsHash(f);
+      const m = (d: CopyDraft) => d.slot === 'vehicle' && d.vehicleId === vehicle.id && d.factsHash === h;
+      precaptured.set(vehicle.id, {claim0: draftClaim(preList, m, `vd-${vehicle.id}-${h}`),
+        blocked: preList.some(d => m(d) && d.status === 'waiting') || preList.some(d => m(d) && d.status === 'rejected' && d.creditsCharged > 0)});
+    }
     for (let i = 0; i < vehicles.length; i++) {
       const vehicle = vehicles[i];
-      try { drafted.push(await draftVehicle(vehicle)); } catch (error) {
+      try { drafted.push(await draftVehicle(vehicle, precaptured.get(vehicle.id))); } catch (error) {
         failed.push({vehicleId: vehicle.id, stockNumber: vehicle.stockNumber, message: error instanceof ApiError ? error.message : 'The draft could not be written. No credit was charged.'});
         // Out of credits: every remaining item would fail the same way —
         // account for each of them instead of dropping them silently.
@@ -546,7 +571,7 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
       throw new ApiError(402, 'ASSISTANT_SETTLEMENT_FAILED', settlement);
     }
     await meter.finish();
-    const charged = await markCharged(draft, startVersion);
+    const charged = await settleMark(draft, startVersion);
     return response(201, {data: charged});
   }
 
@@ -561,8 +586,13 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     // correction): its debit may already be real, with only the charged
     // marker outstanding. Deciding it now could strand that debit on a
     // rejected record that a later claim would mistake for an uncharged
-    // void, overwrite, and charge for again.
-    if (draft.creditsCharged === 0) throw new ApiError(409, 'COPY_DRAFT_SETTLING', 'This draft is still settling its credit charge. Give it a moment, then decide it.');
+    // void, overwrite, and charge for again. The refusal is bounded by
+    // age: settlement finishes inside the drafting request (well under
+    // five minutes), so an uncharged draft older than that is not
+    // settling — its marker write failed for good — and it becomes
+    // decidable again rather than locked forever.
+    if (draft.creditsCharged === 0 && now.getTime() - Date.parse(draft.updatedAt) < 5 * 60 * 1000)
+      throw new ApiError(409, 'COPY_DRAFT_SETTLING', 'This draft is still settling its credit charge. Give it a moment, then decide it.');
     const date = now.toISOString();
     if (action === 'reject') {
       const updated: CopyDraft = {...draft, status: 'rejected', version: draft.version + 1, updatedAt: date};

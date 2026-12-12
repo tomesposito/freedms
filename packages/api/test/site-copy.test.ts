@@ -482,3 +482,77 @@ test('a draft still settling its charge cannot be decided (#285 correction)', as
   const stored = await repositories.forTenant('A').crmGet('copy-draft', settling.id);
   assert.equal(stored?.status, 'waiting'); assert.equal(stored?.version, 1);
 });
+
+test('batch queue (#285 correction): a vehicle drafted and approved elsewhere mid-batch is not charged again by the batch', async () => {
+  const genericText = 'A 2020 Ford F-150 XLT with 62,410 miles, priced at $31,995 and ready to see on our lot.';
+  let release!: () => void; let aStarted!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { aStarted = resolve; });
+  const slow: AssistantProvider = {configured: true, converse: async messages => {
+    const prompt = messages[0]?.content?.map(b => b.text ?? '').join('') ?? '';
+    if (prompt.includes('"stockNumber":"A1"')) { aStarted(); await gate; }
+    return {role: 'assistant', content: [{text: genericText}]};
+  }};
+  const {add, admin, pool} = await setup(slow);
+  const vA = await add();
+  const vB = await add({stockNumber: 'B2', vin: '1HGCM82633A004353'});
+  await pool();
+  const batchPromise = admin('/settings/website-copy/draft-batch', 'POST', {vehicleIds: [vA.id, vB.id]});
+  await started;
+  // B is drafted and approved on its own while the batch is still on A.
+  const solo = await admin('/settings/website-copy/draft', 'POST', {vehicleId: vB.id});
+  assert.equal(solo.statusCode, 201, solo.body);
+  const soloDraft = JSON.parse(solo.body).data;
+  const soloApprove = await admin(`/settings/website-copy/drafts/${soloDraft.id}/approve`, 'POST', {version: soloDraft.version});
+  assert.equal(soloApprove.statusCode, 200, soloApprove.body);
+  release();
+  const batch = await batchPromise;
+  assert.equal(batch.statusCode, 201, batch.body);
+  const result = JSON.parse(batch.body).data;
+  assert.deepEqual(result.drafted.map((d: {vehicleId: string}) => d.vehicleId), [vA.id]);
+  assert.deepEqual(result.failed.map((f: {vehicleId: string}) => f.vehicleId), [vB.id]);
+  assert.equal(result.creditsCharged, 1);
+  assert.equal((await pool()).usedCredits, 2);
+});
+
+test('a transient charged-marker failure heals inside the request (#285 correction)', async () => {
+  const repositories = new MemoryRepositories();
+  const realForTenant = repositories.forTenant.bind(repositories);
+  let failures = 0;
+  repositories.forTenant = ((id: string) => {
+    const repo = realForTenant(id) as unknown as {crmWrite: (writes: unknown, vehicles?: unknown) => Promise<void>};
+    const realWrite = repo.crmWrite.bind(repo);
+    repo.crmWrite = async (writes: unknown, vehicles?: unknown) => {
+      const list = writes as {record: {kind: string; creditsCharged?: number}}[];
+      if (failures < 1 && list.some(w => w.record.kind === 'copy-draft' && w.record.creditsCharged === 1)) { failures++; throw new Error('transient repository failure'); }
+      return realWrite(writes, vehicles);
+    };
+    return repo;
+  }) as typeof repositories.forTenant;
+  await repositories.forTenant('A').provision({id: 'A', name: 'Dealer A', address: '412 W Main St, Rockford, IL', phone: '555-123-4567', createdAt: start.toISOString()}, {id: 'admin', name: 'Owner'}, {tenantId: 'A', userId: 'admin', role: 'admin', active: true}, {id: 'provision-A', tenantId: 'A', actorId: 'admin', aggregateId: 'A', aggregateVersion: 1, type: 'tenant.created', occurredAt: start.toISOString(), deliveryStatus: 'pending'});
+  const handler = createHandler(repositories, {decode: async () => {throw new Error('Offline only');}}, () => start, undefined, undefined, undefined, undefined, {assistantProvider: provider('Used cars in Rockford.\nWe have 1 vehicles on the lot today.'), assistantSeedLocalPlan: true});
+  const admin = (path: string, method = 'GET', body?: unknown) => handler({path, method, claims: {sub: 'admin', 'custom:tenant_id': 'A', iss: '', aud: '', exp: 0, token_use: 'id'}, body: body === undefined ? undefined : JSON.stringify(body)});
+  const added = await admin('/vehicles', 'POST', {...input});
+  assert.equal(added.statusCode, 201, added.body);
+  const drafted = await admin('/settings/website-copy/draft', 'POST', {slot: 'home-hero'});
+  assert.equal(drafted.statusCode, 201, drafted.body);
+  assert.equal(JSON.parse(drafted.body).data.creditsCharged, 1);
+  assert.equal(failures, 1);
+  const poolAfter = JSON.parse((await admin('/assistant/pool')).body).data;
+  assert.equal(poolAfter.usedCredits, 1);
+});
+
+test('an uncharged draft older than the settlement window is decidable again (#285 correction)', async () => {
+  const {add, admin, repositories} = await setup(provider('Used cars in Rockford.\nWe have 1 vehicles on the lot today.'));
+  await add();
+  const staleAt = new Date(start.getTime() - 10 * 60 * 1000).toISOString();
+  const facts = {storeName: 'Dealer A', city: 'Rockford', state: 'Illinois', address: '412 W Main St, Rockford, IL', phone: '555-123-4567', hours: 'Mon 9-6', dealerType: 'independent', vehicleCount: 1, makes: ['Ford'], yearMin: 2020, yearMax: 2020, priceMinCents: 3199500, priceMaxCents: 3199500, aboutNote: '', departments: []};
+  const stranded: CopyDraft = {id: 'sd-stranded', tenantId: 'A', kind: 'copy-draft', slot: 'home-hero', text: 'Used cars in Rockford.',
+    factsUsed: facts, factsHash: 'stranded-hash', flags: [], basis: 'Built from: 1 vehicle on the lot', status: 'waiting',
+    editedByDealer: false, creditsCharged: 0, version: 1, createdAt: staleAt, updatedAt: staleAt};
+  await repositories.forTenant('A').crmWrite([{record: stranded, expectedVersion: 0,
+    event: {id: 'seed-stranded', tenantId: 'A', actorId: 'admin', aggregateId: stranded.id, aggregateVersion: 1, type: 'copy-draft.created', occurredAt: staleAt, deliveryStatus: 'pending'}}]);
+  const rejected = await admin(`/settings/website-copy/drafts/${stranded.id}/reject`, 'POST', {version: 1});
+  assert.equal(rejected.statusCode, 200, rejected.body);
+  assert.equal(JSON.parse(rejected.body).data.status, 'rejected');
+});
