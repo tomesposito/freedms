@@ -4,6 +4,7 @@ import type { VehicleInput } from '@freedms/shared';
 import { MemoryRepositories } from '../src/memory.js';
 import { createHandler } from '../src/handler.js';
 import { slugProblem, suggestSlug } from '../src/site-slug.js';
+import { siteChatHtml } from '../src/site-chat.js';
 const start = new Date('2026-12-05T12:00:00Z');
 const input: VehicleInput = {stockNumber: 'A1', vin: '1HGCM82633A004352', year: 2020, make: 'Ford', model: 'F-150', trim: 'XLT', mileage: 62410, status: 'available', listPrice: 3199500, cost: 1111000, reconCosts: [], dateStocked: '2026-11-01', location: 'Private location', notes: 'Private notes'};
 async function setup() {
@@ -131,6 +132,41 @@ test('rename: the old slug 301s GETs for 90 days, POSTs serve, a second rename d
   assert.equal((await get('/public/demo-motors/site/')).statusCode, 404);
   const stillAlias = await get('/public/demo-cars/site/');
   assert.equal(stillAlias.statusCode, 301); assert.equal(stillAlias.headers['location'], '/public/demo-auto/site/');
+});
+test('a form rendered before two renames still delivers its lead to the rendering store after the name is reclaimed (#283)', async () => {
+  const {add, claim, get, post, repositories} = await setup();
+  const v = await add({}, 'A');
+  await claim('demo-motors', 'A');
+  const page = await get(`/public/demo-motors/site/vehicles/${v.id}`);
+  assert.equal(page.statusCode, 200, page.body);
+  const action = /<form class="lead" action="([^"]+)"/.exec(page.body)?.[1];
+  assert.ok(action, page.body);
+  // The submission URL binds to the immutable tenant id, not the slug,
+  // while navigation on the same page still presents the slug.
+  assert.equal(action, `/public/A/site/vehicles/${v.id}`);
+  assert.match(page.body, /\/public\/demo-motors\/site\/inventory/);
+  // A renames twice: demo-motors drops at once, and B claims it.
+  await claim('demo-cars', 'A'); await claim('demo-auto', 'A');
+  assert.equal((await claim('demo-motors', 'B')).statusCode, 200);
+  // The shopper submits the page she still has open: the lead lands at
+  // the store that rendered it, and the store that reclaimed the name
+  // gets nothing.
+  const lead = await post(action, {name: 'Shopper', contact: 'shopper@example.com', message: 'Still interested'});
+  assert.equal(lead.statusCode, 200, lead.body);
+  assert.equal((await repositories.forTenant('A').crmList('lead')).length, 1);
+  assert.equal((await repositories.forTenant('B').crmList('lead')).length, 0);
+  // A fresh render of B's site under the reclaimed name binds to B.
+  const bPage = await get('/public/demo-motors/site/contact');
+  assert.equal(bPage.statusCode, 200, bPage.body);
+  assert.match(bPage.body, /<form class="lead" action="\/public\/B\/site\/contact"/);
+});
+test('the chat widget posts to the tenant id and navigates by the slug (#283)', () => {
+  const html = siteChatHtml({tenantId: 'A', publicName: 'demo-motors', storeName: 'Dealer A', primary: '#ff6a00'});
+  assert.match(html, /var base="\/public\/demo-motors\/site", postBase="\/public\/A\/site"/);
+  assert.match(html, /fetch\(postBase\+'\/chat'/);
+  assert.match(html, /fetch\(postBase\+'\/chat\/lead'/);
+  // The "See this car" chip is a GET navigation and keeps the slug.
+  assert.match(html, /location\.href=base\+'\/vehicles\/'/);
 });
 test('an expired alias 404s and the name can be claimed by another store', async () => {
   const {claim, get, repositories, settings} = await setup();

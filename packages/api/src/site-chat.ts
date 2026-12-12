@@ -402,8 +402,13 @@ export async function siteChatTurn(repo: TenantRepository, tenantId: string, inf
  * or unavailable, nothing renders — the site reads exactly as before. */
 export function siteChatHtml(args: {tenantId: string; publicName?: string; storeName: string; vehicle?: Vehicle; primary: string}): string {
   const {tenantId, storeName, vehicle} = args;
-  // #267: the widget posts back to the address the shopper arrived on.
+  // #267: navigation follows the address the shopper arrived on.
+  // #283: submissions post to the immutable tenant id — a slug can be
+  // dropped by a second rename and claimed by another store, and a
+  // chat turn or callback from an already-open page must still reach
+  // the store whose page it is.
   const base = `/public/${args.publicName ?? tenantId}/site`;
+  const postBase = `/public/${tenantId}/site`;
   const greeting = vehicle
     ? `Hi — ask me about this ${e(titleOf(vehicle))}, any other car on the lot, our hours, or how to find us.`
     : 'Hi — ask me about any car on the lot, our hours, or how to find us.';
@@ -425,7 +430,7 @@ export function siteChatHtml(args: {tenantId: string; publicName?: string; store
 </section>
 <script>
 (function(){
-var base=${JSON.stringify(base)}, vehicleId=${vehicle ? JSON.stringify(vehicle.id) : 'null'}, leadVehicle=vehicleId;
+var base=${JSON.stringify(base)}, postBase=${JSON.stringify(postBase)}, vehicleId=${vehicle ? JSON.stringify(vehicle.id) : 'null'}, leadVehicle=vehicleId;
 var launcher=document.getElementById('chat-launcher'), panel=document.getElementById('chat-panel'), body=document.getElementById('chat-body'),
 input=document.getElementById('chat-input'), send=document.getElementById('chat-send'), lead=document.getElementById('chat-lead'),
 history=[], busy=false;
@@ -443,7 +448,7 @@ async function ask(){var text=input.value.trim();if(!text||busy)return;busy=true
 add(text,'user');
 var pending=add('One moment…','bot');
 try{var payload=history.slice(-20);if(payload.length&&payload[0].role!=='user')payload=payload.slice(1);
-var r=await fetch(base+'/chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({message:text,history:payload,vehicleId:vehicleId})});
+var r=await fetch(postBase+'/chat',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({message:text,history:payload,vehicleId:vehicleId})});
 var data=await r.json();if(!r.ok||!data.data)throw new Error('failed');
 pending.textContent=data.data.reply;
 history.push({role:'user',text:text},{role:'assistant',text:data.data.reply});
@@ -459,7 +464,7 @@ document.getElementById('chat-lead-send').addEventListener('click',async functio
 var name=document.getElementById('chat-lead-name').value.trim(),contact=document.getElementById('chat-lead-contact').value.trim(),
 err=document.getElementById('chat-lead-error');err.hidden=true;
 var transcript=history.map(function(t){return (t.role==='user'?'Shopper: ':'Store: ')+t.text}).join('\\n').slice(0,6000);
-try{var r=await fetch(base+'/chat/lead',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:name,contact:contact,vehicleId:leadVehicle,transcript:transcript})});
+try{var r=await fetch(postBase+'/chat/lead',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:name,contact:contact,vehicleId:leadVehicle,transcript:transcript})});
 var data=await r.json();if(!r.ok)throw new Error((data.error&&data.error.message)||'failed');
 lead.hidden=true;add('Thank you. Your message has been sent to the store.','bot');
 }catch(e2){err.textContent=e2.message||'Could not send. Please try the contact form.';err.hidden=false}});

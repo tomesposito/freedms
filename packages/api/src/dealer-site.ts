@@ -176,7 +176,14 @@ export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps,
     let all: Vehicle[] | undefined;
     const loadAvailable = async () => all ??= publiclyVisibleVehicles(await repo.list({status: 'available'}))
       .sort((a, b) => a.stockNumber.localeCompare(b.stockNumber) || a.id.localeCompare(b.id));
-    const base = `/public/${publicName}/site`, action = vehicle ? `${base}/vehicles/${vehicle.id}` : `${base}/contact`;
+    const base = `/public/${publicName}/site`;
+    // #283: submission URLs bind to the immutable tenant id, never the
+    // slug. A second rename drops the oldest slug and another store can
+    // claim it; a page a shopper still has open must keep delivering
+    // its lead to the store that rendered it. The tenant-id form is a
+    // permanent alias (D-S4), so it always resolves to this tenant.
+    // Navigation (base) keeps the readable slug.
+    const submitBase = `/public/${tenantId}/site`, action = vehicle ? `${submitBase}/vehicles/${vehicle.id}` : `${submitBase}/contact`;
     let success = false, error = '', status = 200; let values: Record<string, string> = {};
     if (method === 'POST') {
       try {
