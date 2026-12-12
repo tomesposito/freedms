@@ -561,7 +561,7 @@ test('an uncharged draft older than the settlement window is decidable again (#2
   assert.equal(JSON.parse(rejected.body).data.status, 'rejected');
 });
 
-test('a stranded settling draft is reconciled to waiting on read, then decidable (#286)', async () => {
+test('a stranded settling draft whose debit landed is reconciled to waiting on read, then decidable (#286)', async () => {
   const {add, admin, copy, repositories} = await setup(provider('Used cars in Rockford.\nWe have 1 vehicles on the lot today.'));
   await add();
   const staleAt = new Date(start.getTime() - 10 * 60 * 1000).toISOString();
@@ -569,6 +569,11 @@ test('a stranded settling draft is reconciled to waiting on read, then decidable
   const stranded: CopyDraft = {id: 'sd-stranded-settling', tenantId: 'A', kind: 'copy-draft', slot: 'home-hero', text: 'Used cars in Rockford.',
     factsUsed: facts, factsHash: 'stranded-settling-hash', flags: [], basis: 'Built from: 1 vehicle on the lot', status: 'settling',
     editedByDealer: false, creditsCharged: 0, version: 1, createdAt: staleAt, updatedAt: staleAt};
+  // The debit is in the ledger under the draft's deterministic entry id;
+  // only its marker on the draft was lost.
+  await repositories.forTenant('A').appendAssistantLedger({id: 'site-copy-sd-stranded-settling-v1', tenantId: 'A', actorId: 'admin',
+    action: 'website copy draft (home-hero)', actionClass: 'answer', credits: 1, inputTokens: 0, outputTokens: 0,
+    cacheReadTokens: 0, cacheWriteTokens: 0, cycleStart: '2026-12-05', createdAt: staleAt});
   await repositories.forTenant('A').crmWrite([{record: stranded, expectedVersion: 0,
     event: {id: 'seed-stranded-settling', tenantId: 'A', actorId: 'admin', aggregateId: stranded.id, aggregateVersion: 1, type: 'copy-draft.created', occurredAt: staleAt, deliveryStatus: 'pending'}}]);
   // The read completes the lost marker before reporting the draft.
@@ -580,6 +585,22 @@ test('a stranded settling draft is reconciled to waiting on read, then decidable
   const rejected = await admin(`/settings/website-copy/drafts/${stranded.id}/reject`, 'POST', {version: 2});
   assert.equal(rejected.statusCode, 200, rejected.body);
   assert.equal(JSON.parse(rejected.body).data.status, 'rejected');
+});
+
+test('a stranded settling draft with no debit in the ledger is voided on read, never marked charged (#286)', async () => {
+  const {add, copy, repositories} = await setup(provider('Used cars in Rockford.\nWe have 1 vehicles on the lot today.'));
+  await add();
+  const staleAt = new Date(start.getTime() - 10 * 60 * 1000).toISOString();
+  const facts = {storeName: 'Dealer A', city: 'Rockford', state: 'Illinois', address: '412 W Main St, Rockford, IL', phone: '555-123-4567', hours: 'Mon 9-6', dealerType: 'independent', vehicleCount: 1, makes: ['Ford'], yearMin: 2020, yearMax: 2020, priceMinCents: 3199500, priceMaxCents: 3199500, aboutNote: '', departments: []};
+  const stranded: CopyDraft = {id: 'sd-stranded-unpaid', tenantId: 'A', kind: 'copy-draft', slot: 'home-hero', text: 'Used cars in Rockford.',
+    factsUsed: facts, factsHash: 'stranded-unpaid-hash', flags: [], basis: 'Built from: 1 vehicle on the lot', status: 'settling',
+    editedByDealer: false, creditsCharged: 0, version: 1, createdAt: staleAt, updatedAt: staleAt};
+  await repositories.forTenant('A').crmWrite([{record: stranded, expectedVersion: 0,
+    event: {id: 'seed-stranded-unpaid', tenantId: 'A', actorId: 'admin', aggregateId: stranded.id, aggregateVersion: 1, type: 'copy-draft.created', occurredAt: staleAt, deliveryStatus: 'pending'}}]);
+  const page = await copy();
+  assert.equal(page.draftsWaiting.some((d: {id: string}) => d.id === stranded.id), false);
+  const stored = await repositories.forTenant('A').crmGet('copy-draft', stranded.id);
+  assert.equal(stored?.status, 'rejected'); assert.equal(stored?.creditsCharged, 0);
 });
 
 test('a marker that never lands leaves the draft settling: unlisted, undecidable, blocking a re-draft (#286)', async () => {

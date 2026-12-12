@@ -40,7 +40,7 @@ export interface AssistantMeter {
   reserve?(action: string, price: {actionClass: 'answer'; credits: number}): Promise<string | undefined>;
   releaseReservation?(): Promise<void>;
   noteRefundOwed?(): Promise<void>;
-  charge(action: string, price: Pick<AssistantLedgerEntry, 'actionClass' | 'credits'>, usage?: AssistantTokenUsage, photoBackgroundUsage?: PhotoBackgroundUsage): Promise<string | undefined>;
+  charge(action: string, price: Pick<AssistantLedgerEntry, 'actionClass' | 'credits'>, usage?: AssistantTokenUsage, photoBackgroundUsage?: PhotoBackgroundUsage, entryId?: string): Promise<string | undefined>;
   recordUsage?(usage: AssistantTokenUsage, photoBackgroundUsage?: PhotoBackgroundUsage): Promise<void>;
   finish(): Promise<number>;
 }
@@ -180,6 +180,28 @@ export class AssistantBilling implements AssistantEntitlement {
         actionClass: 'refund', credits: -reservation.credits, ...zeroUsage, createdAt: this.now().toISOString()});
     }
   }
+  /** #286: did a ledger entry with this exact id land? Callers that charge
+   * with a deterministic entry id (website-copy draft settlement) use this
+   * to reconcile an ambiguous charge outcome against the ledger instead of
+   * assuming it. Checks the current cycle and the cycle containing `at`
+   * (a stranded entry may sit in the cycle that was current when it was
+   * attempted). Returns undefined when the outcome cannot be established
+   * (no plan, or a ledger read failed) — never a guess. */
+  async entryLanded(actor: Actor, entryId: string, at: Date): Promise<boolean | undefined> {
+    const plan = await this.plan(actor).catch(() => undefined);
+    if (!plan) return undefined;
+    const starts = new Set<string>();
+    const current = await this.ensureCycle(plan).catch(() => undefined);
+    if (current) starts.add(current.cycleStart);
+    if (plan.paidPeriodStart) starts.add(plan.paidPeriodStart);
+    starts.add(assistantCycleDates(plan.cycleAnchor, at).cycleStart);
+    for (const cycleStart of starts) {
+      const rows = await this.repository.assistantLedger(cycleStart).catch(() => undefined);
+      if (!rows) return undefined;
+      if (rows.some(row => row.id === entryId)) return true;
+    }
+    return false;
+  }
   async siteChatMeter(actor: Actor): Promise<AssistantMeter | undefined> {
     // Reconcile before the eligibility check: a pool emptied by an
     // unrefunded debit is exactly the one whose refund must land first.
@@ -213,8 +235,8 @@ export class AssistantBilling implements AssistantEntitlement {
     let markerWritten = false;
     const currentCycleStart = () => this.currentCycleStartFor(actor);
     const entryFor = (action: string, price: Pick<AssistantLedgerEntry, 'actionClass' | 'credits'>,
-      usage = zeroUsage, photoBackgroundUsage?: PhotoBackgroundUsage): AssistantLedgerEntry => ({
-      id: randomUUID(), tenantId: actor.tenantId, actorId: actor.userId, action, ...price, ...usage,
+      usage = zeroUsage, photoBackgroundUsage?: PhotoBackgroundUsage, entryId?: string): AssistantLedgerEntry => ({
+      id: entryId ?? randomUUID(), tenantId: actor.tenantId, actorId: actor.userId, action, ...price, ...usage,
       ...(photoBackgroundUsage ? {photoBackgroundUsage} : {}), cycleStart: pool.cycleStart, createdAt: this.now().toISOString(),
     });
     const commit = async (entry: AssistantLedgerEntry): Promise<boolean> => {
@@ -248,8 +270,8 @@ export class AssistantBilling implements AssistantEntitlement {
         }
         return stop(price);
       },
-      charge: async (action, price, usage, photoBackgroundUsage) => {
-        if (await commit(entryFor(action, price, usage, photoBackgroundUsage))) return;
+      charge: async (action, price, usage, photoBackgroundUsage, entryId) => {
+        if (await commit(entryFor(action, price, usage, photoBackgroundUsage, entryId))) return;
         return action === 'answer'
           ? withheld
           : `The action ${action} DID execute successfully, but its credit settlement could not be confirmed. No further actions ran. Review the completed action before retrying.`;
