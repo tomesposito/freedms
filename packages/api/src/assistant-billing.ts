@@ -39,6 +39,7 @@ export interface AssistantMeter {
   beforeWrite(price: {credits: number}): Promise<string | undefined>;
   reserve?(action: string, price: {actionClass: 'answer'; credits: number}): Promise<string | undefined>;
   releaseReservation?(): Promise<void>;
+  noteRefundOwed?(): Promise<void>;
   charge(action: string, price: Pick<AssistantLedgerEntry, 'actionClass' | 'credits'>, usage?: AssistantTokenUsage, photoBackgroundUsage?: PhotoBackgroundUsage): Promise<string | undefined>;
   recordUsage?(usage: AssistantTokenUsage, photoBackgroundUsage?: PhotoBackgroundUsage): Promise<void>;
   finish(): Promise<number>;
@@ -132,7 +133,58 @@ export class AssistantBilling implements AssistantEntitlement {
     const {pool} = await this.snapshot(actor);
     return pool.balanceCredits + (pool.overageEnabled ? pool.overageCapCredits : 0) >= ANSWER_PRICE.credits ? pool : undefined;
   }
+  /** #284: commit one ledger entry with the lost-ack dedupe the ledger
+   * already carries: retry only CONFLICTs, with the same id, against the
+   * entry's own cycle; an entry found durable by id counts as committed. */
+  private async commitEntry(actor: Actor, entry: AssistantLedgerEntry): Promise<boolean> {
+    try {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const plan = await this.plan(actor);
+        const cycle = await this.repository.assistantCycle(entry.cycleStart);
+        if (!plan || !cycle) throw new Error('Billing state unavailable');
+        try {
+          await this.repository.commitAssistantLedger([entry], cycle, plan.version);
+        } catch (error) {
+          // A lost acknowledgement may mean the entry is already durable.
+          if (!(await this.repository.assistantLedger(entry.cycleStart)).some(row => row.id === entry.id)) {
+            if (!(error instanceof ApiError) || error.code !== 'CONFLICT' || attempt === 4) throw error;
+            continue;
+          }
+        }
+        return true;
+      }
+    } catch { return false; }
+    return false;
+  }
+  private async currentCycleStartFor(actor: Actor): Promise<string | undefined> {
+    const plan = await this.plan(actor);
+    if (!plan) return undefined;
+    return (await this.ensureCycle(plan)).cycleStart;
+  }
+  /** #284 reconciliation: a `website-chat-answer-refund-pending` marker is
+   * the durable record that a refund is owed (written before the refund
+   * commit is attempted, and before the usage write in site-chat, so a
+   * process that dies mid-settlement still leaves the debt visible). On
+   * the next meter for the tenant, any marker in the current cycle whose
+   * refund never landed is settled here, exactly once, by refund id. */
+  private async reconcilePendingRefunds(actor: Actor, cycleStart: string): Promise<void> {
+    const rows = await this.repository.assistantLedger(cycleStart);
+    const byId = new Map(rows.map(row => [row.id, row]));
+    for (const marker of rows) {
+      if (marker.action !== 'website-chat-answer-refund-pending') continue;
+      const refundId = marker.id.slice(0, -'-pending'.length);
+      if (byId.has(refundId)) continue;
+      const reservation = byId.get(refundId.slice(0, -'-refund'.length));
+      if (!reservation) continue;
+      await this.commitEntry(actor, {...reservation, id: refundId, action: 'website-chat-answer-refund',
+        actionClass: 'refund', credits: -reservation.credits, ...zeroUsage, createdAt: this.now().toISOString()});
+    }
+  }
   async siteChatMeter(actor: Actor): Promise<AssistantMeter | undefined> {
+    // Reconcile before the eligibility check: a pool emptied by an
+    // unrefunded debit is exactly the one whose refund must land first.
+    const cycleStart = await this.currentCycleStartFor(actor).catch(() => undefined);
+    if (cycleStart) await this.reconcilePendingRefunds(actor, cycleStart).catch(() => { /* Never block the chat on reconciliation. */ });
     const pool = await this.siteChatPool(actor);
     if (!pool) return undefined;
     return this.buildMeter(actor, pool, async () => {
@@ -157,37 +209,32 @@ export class AssistantBilling implements AssistantEntitlement {
     // cleared only after the refund commit is confirmed.
     let refundEntry: AssistantLedgerEntry | undefined;
     let refundSettled = false;
-    const currentCycleStart = async (): Promise<string | undefined> => {
-      const plan = await this.plan(actor);
-      if (!plan) return undefined;
-      return (await this.ensureCycle(plan)).cycleStart;
-    };
+    let releasing: Promise<void> | undefined;
+    let markerWritten = false;
+    const currentCycleStart = () => this.currentCycleStartFor(actor);
     const entryFor = (action: string, price: Pick<AssistantLedgerEntry, 'actionClass' | 'credits'>,
       usage = zeroUsage, photoBackgroundUsage?: PhotoBackgroundUsage): AssistantLedgerEntry => ({
       id: randomUUID(), tenantId: actor.tenantId, actorId: actor.userId, action, ...price, ...usage,
       ...(photoBackgroundUsage ? {photoBackgroundUsage} : {}), cycleStart: pool.cycleStart, createdAt: this.now().toISOString(),
     });
     const commit = async (entry: AssistantLedgerEntry): Promise<boolean> => {
+      if (!await this.commitEntry(actor, entry)) return false;
+      total += entry.credits; pool.balanceCredits -= entry.credits;
+      return true;
+    };
+    // #284: the pending marker is a zero-credit usage entry appended
+    // directly to the ledger (appendAssistantLedger does not transact on
+    // the billing-cycle item, so writing it never overlaps a settlement
+    // commit). It is the durable record that this refund is owed.
+    const ensureMarker = async () => {
+      const entry = reservation;
+      if (!entry || markerWritten) return;
       try {
-        for (let attempt = 0; attempt < 5; attempt++) {
-          // Retry only the ledger with the same id, against the entry's original cycle.
-          const plan = await this.plan(actor);
-          const cycle = await this.repository.assistantCycle(entry.cycleStart);
-          if (!plan || !cycle) throw new Error('Billing state unavailable');
-          try {
-            await this.repository.commitAssistantLedger([entry], cycle, plan.version);
-          } catch (error) {
-            // A lost acknowledgement may mean the entry is already durable.
-            if (!(await this.repository.assistantLedger(entry.cycleStart)).some(row => row.id === entry.id)) {
-              if (!(error instanceof ApiError) || error.code !== 'CONFLICT' || attempt === 4) throw error;
-              continue;
-            }
-          }
-          total += entry.credits; pool.balanceCredits -= entry.credits;
-          return true;
-        }
-      } catch { return false; }
-      return false;
+        await this.repository.appendAssistantLedger({id: `${entry.id}-refund-pending`, tenantId: entry.tenantId, actorId: entry.actorId,
+          action: 'website-chat-answer-refund-pending', actionClass: 'usage', credits: 0, ...zeroUsage,
+          cycleStart: entry.cycleStart, createdAt: this.now().toISOString()});
+      } catch { /* A duplicate marker means it is already durable. */ }
+      markerWritten = true;
     };
     const withheld = 'The assistant could not settle the answer charge. The answer has been withheld.';
     const meter: AssistantMeter = {
@@ -216,30 +263,47 @@ export class AssistantBilling implements AssistantEntitlement {
           const entry = entryFor(action, price);
           if (!await commit(entry)) return withheld;
           reservation = entry;
+          // A meter can reserve again after a release; the new reservation
+          // gets its own refund state, not the previous one's settled flag.
+          refundEntry = undefined; refundSettled = false; markerWritten = false;
         } finally { reserving = false; }
       },
+      noteRefundOwed: async () => { await ensureMarker(); },
       releaseReservation: async () => {
         const entry = reservation;
         if (!entry || refundSettled) return;
-        refundEntry ??= {...entryFor('website-chat-answer-refund', {actionClass: 'refund', credits: -entry.credits}),
-          id: `${entry.id}-refund`, cycleStart: entry.cycleStart};
-        try {
-          if (await commit(refundEntry)) { refundSettled = true; reservation = undefined; return; }
-          // #284 rollover: the original cycle may no longer accept commits
-          // (a Stripe renewal supersedes it, and a refund posted there would
-          // not credit the dealer's current pool anyway). Retry the SAME
-          // refund id against the current cycle — nothing landed in the old
-          // cycle, or commit() would have confirmed it above — so the
-          // balance is restored exactly once, in the cycle that counts.
-          const current = await currentCycleStart().catch(() => undefined);
-          if (current && current !== refundEntry.cycleStart) {
-            const moved = {...refundEntry, cycleStart: current};
-            if (await commit(moved)) { refundEntry = moved; refundSettled = true; reservation = undefined; return; }
-          }
-        } catch { /* An unconfirmed refund must not replace the shopper's response. */ }
-        // Unconfirmed: keep the reservation and the stable refund entry so
-        // a later releaseReservation() call retries the same refund id
-        // instead of silently dropping the dealer's credit.
+        // Concurrent releases share one attempt, so the in-memory total
+        // is adjusted once even though the ledger dedupes by id anyway.
+        if (releasing) return releasing;
+        releasing = (async () => {
+          refundEntry ??= {...entryFor('website-chat-answer-refund', {actionClass: 'refund', credits: -entry.credits}),
+            id: `${entry.id}-refund`, cycleStart: entry.cycleStart};
+          try {
+            await ensureMarker();
+            if (await commit(refundEntry)) { refundSettled = true; reservation = undefined; return; }
+            // #284 rollover: the original cycle may no longer accept commits
+            // (a Stripe renewal supersedes it, and a refund posted there would
+            // not credit the dealer's current pool anyway). Move to the current
+            // cycle only on positive evidence the refund is not already in the
+            // original cycle: ledger ids are per-cycle records in Dynamo, so
+            // posting on a failed verification read could credit it twice. A
+            // failed read keeps the refund pending for a later retry instead.
+            const landed = await this.repository.assistantLedger(refundEntry.cycleStart)
+              .then(rows => rows.some(row => row.id === refundEntry!.id), () => undefined);
+            if (landed) { refundSettled = true; reservation = undefined; return; }
+            if (landed === false) {
+              const current = await currentCycleStart().catch(() => undefined);
+              if (current && current !== refundEntry.cycleStart) {
+                const moved = {...refundEntry, cycleStart: current};
+                if (await commit(moved)) { refundEntry = moved; refundSettled = true; reservation = undefined; return; }
+              }
+            }
+          } catch { /* An unconfirmed refund must not replace the shopper's response. */ }
+          // Unconfirmed: the marker stays in the ledger and the reservation
+          // stays in memory, so a later release on this meter — or the
+          // reconciliation pass on the next meter — retries the same id.
+        })().finally(() => { releasing = undefined; });
+        return releasing;
       },
       recordUsage: async (usage, photoBackgroundUsage) => {
         if (photoBackgroundUsage || Object.values(usage).some(tokens => tokens !== 0))

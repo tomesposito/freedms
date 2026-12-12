@@ -103,7 +103,7 @@ test('site chat reserves immediately, refunds once, and settles delivery for one
   assert.equal((await billing.pool(actor)).usedCredits, 0);
   assert.equal(await first.finish(), 0);
   const rows = await repo.assistantLedger('2026-01-01');
-  assert.equal(rows.length, 2);
+  assert.equal(rows.length, 3, 'answer, the #284 pending-refund marker, and the refund');
   assert.equal(rows.filter(row => row.actionClass === 'refund').length, 1);
   const usage = (await billing.usage(actor)).byUser.find(row => row.userId === shopper.userId);
   assert.equal(usage?.actions, 1);
@@ -157,13 +157,80 @@ test('#284: a refund released after a paid renewal supersedes its cycle lands in
   await meter.releaseReservation();
   await meter.releaseReservation();
   const january = await s.repo.assistantLedger('2026-01-01');
-  assert.deepEqual(january.map(row => row.actionClass), ['answer'], 'no refund is posted to the superseded cycle');
+  assert.deepEqual(january.map(row => row.actionClass).sort(), ['answer', 'usage'], 'only the answer and its #284 pending marker sit in the superseded cycle — no refund is posted there');
   const february = await s.repo.assistantLedger('2026-02-01');
   const refunds = february.filter(row => row.actionClass === 'refund');
   assert.equal(refunds.length, 1);
   assert.equal(refunds[0].id, `${january[0].id}-refund`);
   assert.equal(refunds[0].credits, -1);
   assert.equal((await s.billing.pool(s.actor)).usedCredits, -1, 'the current pool is credited exactly once');
+});
+
+test('#284: concurrent releases share one attempt and a second reservation gets its own refund', async () => {
+  const s = await setup(); await s.plan(); await s.balance(2);
+  const shopper = {tenantId: s.actor.tenantId, userId: 'website-chat', role: 'staff' as const};
+  const meter = await s.billing.siteChatMeter(shopper);
+  assert.ok(meter?.reserve && meter.releaseReservation);
+  assert.equal(await meter.reserve('website-chat-answer', ANSWER_PRICE), undefined);
+  await Promise.all([meter.releaseReservation(), meter.releaseReservation()]);
+  assert.equal(await meter.finish(), 0, 'concurrent releases must not double-count the refund in the meter total');
+  assert.equal(await meter.reserve('website-chat-answer', ANSWER_PRICE), undefined);
+  await meter.releaseReservation();
+  assert.equal(await meter.finish(), 0);
+  const rows = await s.repo.assistantLedger('2026-01-01');
+  assert.equal(rows.filter(row => row.actionClass === 'refund').length, 2);
+  assert.equal(new Set(rows.filter(row => row.actionClass === 'refund').map(row => row.id)).size, 2, 'each reservation refunds under its own id');
+  assert.equal((await s.billing.pool(s.actor)).usedCredits, 0);
+});
+
+test('#284: a refund lost with its meter is reconciled by the next meter, from the durable marker', async () => {
+  const s = await setup(); await s.plan(); await s.balance(1);
+  const shopper = {tenantId: s.actor.tenantId, userId: 'website-chat', role: 'staff' as const};
+  const commit = s.repo.commitAssistantLedger;
+  s.repo.commitAssistantLedger = async (entries, cycle, version) => {
+    if (entries.some(row => row.actionClass === 'refund')) throw new Error('offline');
+    return commit(entries, cycle, version);
+  };
+  const first = await s.billing.siteChatMeter(shopper);
+  assert.ok(first?.reserve && first.releaseReservation && first.noteRefundOwed);
+  assert.equal(await first.reserve('website-chat-answer', ANSWER_PRICE), undefined);
+  await first.noteRefundOwed();
+  await first.releaseReservation();
+  let rows = await s.repo.assistantLedger('2026-01-01');
+  assert.equal(rows.filter(row => row.actionClass === 'refund').length, 0);
+  assert.equal(rows.filter(row => row.action === 'website-chat-answer-refund-pending').length, 1, 'the owed refund survives the meter as a ledger marker');
+  s.repo.commitAssistantLedger = commit;
+  // The first meter is gone (its process ended). Creating the next meter
+  // reconciles the marker before the eligibility check, even though the
+  // unrefunded debit had emptied the pool.
+  const second = await s.billing.siteChatMeter(shopper);
+  assert.ok(second, 'reconciliation restored the pool, so the chat is available again');
+  rows = await s.repo.assistantLedger('2026-01-01');
+  assert.equal(rows.filter(row => row.actionClass === 'refund').length, 1);
+  assert.equal((await s.billing.pool(s.actor)).usedCredits, 0);
+});
+
+test('#284: an unreadable original cycle blocks the cross-cycle fallback instead of risking a double credit', async () => {
+  const s = await setup();
+  await s.plan({stripeSubscriptionId: 'sub_A', paidPeriodStart: '2026-01-01', paidPeriodEnd: '2026-02-01'});
+  await s.repo.saveAssistantCycle({id: '2026-01-01', tenantId: 'A', cycleStart: '2026-01-01', cycleEnd: '2026-02-01', billedUserCount: 1, allotmentCredits: 1, topUpCredits: 0, version: 1}, 0);
+  const shopper = {tenantId: s.actor.tenantId, userId: 'website-chat', role: 'staff' as const};
+  const meter = await s.billing.siteChatMeter(shopper);
+  assert.ok(meter?.reserve && meter.releaseReservation);
+  assert.equal(await meter.reserve('website-chat-answer', ANSWER_PRICE), undefined);
+  await s.plan({paidPeriodStart: '2026-02-01', paidPeriodEnd: '2026-03-01'});
+  await s.repo.saveAssistantCycle({id: '2026-02-01', tenantId: 'A', cycleStart: '2026-02-01', cycleEnd: '2026-03-01', billedUserCount: 1, allotmentCredits: 1, topUpCredits: 0, version: 1}, 0);
+  const ledger = s.repo.assistantLedger;
+  let unreadable = true;
+  s.repo.assistantLedger = async (...args) => { if (unreadable) throw new Error('read offline'); return ledger(...args); };
+  await meter.releaseReservation();
+  s.repo.assistantLedger = ledger;
+  assert.equal((await s.repo.assistantLedger('2026-02-01')).filter(row => row.actionClass === 'refund').length, 0,
+    'with the original cycle unreadable, the refund stays pending rather than risking a second credit in the new cycle');
+  await meter.releaseReservation();
+  const february = await s.repo.assistantLedger('2026-02-01');
+  assert.equal(february.filter(row => row.actionClass === 'refund').length, 1, 'once readable, the same release lands the refund in the current cycle');
+  assert.equal((await s.repo.assistantLedger('2026-01-01')).filter(row => row.actionClass === 'refund').length, 0);
 });
 
 test('concurrent site chat meters admit exactly one turn for the last credit', async () => {

@@ -333,6 +333,14 @@ export async function runSiteChat(args: {
     // retry. But neither may starve the other either: an uncapped refund
     // first could eat the whole settlement reserve and lose the turn's
     // usage, and an uncapped usage record could delay the dealer's refund.
+    // #284: record the owed refund durably BEFORE the usage write. The
+    // marker is a direct ledger append, not a cycle settlement commit, so
+    // it does not overlap the writes below; if this process dies while
+    // the usage write is stalled, the next meter's reconciliation pass
+    // settles the refund from the marker instead of losing it.
+    if (!delivered && meter.noteRefundOwed) {
+      try { await withinAssistantBudget(() => meter.noteRefundOwed!(), totalRemaining()); } catch { /* The release below still attempts the refund. */ }
+    }
     let usageWrite: Promise<void> | undefined;
     if (meter.recordUsage && Object.values(usage).some(tokens => tokens !== 0)) {
       const refundOwed = !delivered && !!meter.releaseReservation;

@@ -175,6 +175,7 @@ test('store info answers come from website settings; failed turns are free', asy
   assert.deepEqual(rows.map(row => [row.action, row.actionClass, row.credits]).sort(), [
     ['website-chat-answer', 'answer', 1],
     ['website-chat-answer-refund', 'refund', -1],
+    ['website-chat-answer-refund-pending', 'usage', 0],
   ].sort());
 
   const {add, chat, enableChat, pool} = await setup();
