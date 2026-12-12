@@ -465,22 +465,26 @@ test('approval during a twin generation (#285 correction): the still-generating 
   assert.equal((await copy()).draftsWaiting.length, 0);
 });
 
-test('a draft still settling its charge cannot be decided (#285 correction)', async () => {
+test('a draft still settling its charge cannot be decided, whatever its age (#285 correction, #286)', async () => {
   const {add, admin, repositories} = await setup(provider('Used cars in Rockford.\nWe have 1 vehicles on the lot today.'));
   await add();
   const facts = {storeName: 'Dealer A', city: 'Rockford', state: 'Illinois', address: '412 W Main St, Rockford, IL', phone: '555-123-4567', hours: 'Mon 9-6', dealerType: 'independent', vehicleCount: 1, makes: ['Ford'], yearMin: 2020, yearMax: 2020, priceMinCents: 3199500, priceMaxCents: 3199500, aboutNote: '', departments: []};
+  // Even a settling draft older than the settlement window refuses: the
+  // state, not the clock, decides reviewability (#286). Reconciliation
+  // on the read surface is what moves a stranded one to waiting.
+  const staleAt = new Date(start.getTime() - 10 * 60 * 1000).toISOString();
   const settling: CopyDraft = {id: 'sd-settling', tenantId: 'A', kind: 'copy-draft', slot: 'home-hero', text: 'Used cars in Rockford.',
-    factsUsed: facts, factsHash: 'settling-hash', flags: [], basis: 'Built from: 1 vehicle on the lot', status: 'waiting',
-    editedByDealer: false, creditsCharged: 0, version: 1, createdAt: start.toISOString(), updatedAt: start.toISOString()};
+    factsUsed: facts, factsHash: 'settling-hash', flags: [], basis: 'Built from: 1 vehicle on the lot', status: 'settling',
+    editedByDealer: false, creditsCharged: 0, version: 1, createdAt: staleAt, updatedAt: staleAt};
   await repositories.forTenant('A').crmWrite([{record: settling, expectedVersion: 0,
-    event: {id: 'seed-settling', tenantId: 'A', actorId: 'admin', aggregateId: settling.id, aggregateVersion: 1, type: 'copy-draft.created', occurredAt: start.toISOString(), deliveryStatus: 'pending'}}]);
+    event: {id: 'seed-settling', tenantId: 'A', actorId: 'admin', aggregateId: settling.id, aggregateVersion: 1, type: 'copy-draft.created', occurredAt: staleAt, deliveryStatus: 'pending'}}]);
   for (const [action, body] of [['approve', {version: 1, slotVersion: 0}], ['reject', {version: 1}], ['edit', {version: 1, text: 'Edited while settling.'}]] as const) {
     const r = await admin(`/settings/website-copy/drafts/${settling.id}/${action}`, 'POST', body);
     assert.equal(r.statusCode, 409, `${action}: ${r.body}`);
     assert.match(r.body, /COPY_DRAFT_SETTLING/, `${action}: ${r.body}`);
   }
   const stored = await repositories.forTenant('A').crmGet('copy-draft', settling.id);
-  assert.equal(stored?.status, 'waiting'); assert.equal(stored?.version, 1);
+  assert.equal(stored?.status, 'settling'); assert.equal(stored?.version, 1);
 });
 
 test('batch queue (#285 correction): a vehicle drafted and approved elsewhere mid-batch is not charged again by the batch', async () => {
@@ -555,4 +559,63 @@ test('an uncharged draft older than the settlement window is decidable again (#2
   const rejected = await admin(`/settings/website-copy/drafts/${stranded.id}/reject`, 'POST', {version: 1});
   assert.equal(rejected.statusCode, 200, rejected.body);
   assert.equal(JSON.parse(rejected.body).data.status, 'rejected');
+});
+
+test('a stranded settling draft is reconciled to waiting on read, then decidable (#286)', async () => {
+  const {add, admin, copy, repositories} = await setup(provider('Used cars in Rockford.\nWe have 1 vehicles on the lot today.'));
+  await add();
+  const staleAt = new Date(start.getTime() - 10 * 60 * 1000).toISOString();
+  const facts = {storeName: 'Dealer A', city: 'Rockford', state: 'Illinois', address: '412 W Main St, Rockford, IL', phone: '555-123-4567', hours: 'Mon 9-6', dealerType: 'independent', vehicleCount: 1, makes: ['Ford'], yearMin: 2020, yearMax: 2020, priceMinCents: 3199500, priceMaxCents: 3199500, aboutNote: '', departments: []};
+  const stranded: CopyDraft = {id: 'sd-stranded-settling', tenantId: 'A', kind: 'copy-draft', slot: 'home-hero', text: 'Used cars in Rockford.',
+    factsUsed: facts, factsHash: 'stranded-settling-hash', flags: [], basis: 'Built from: 1 vehicle on the lot', status: 'settling',
+    editedByDealer: false, creditsCharged: 0, version: 1, createdAt: staleAt, updatedAt: staleAt};
+  await repositories.forTenant('A').crmWrite([{record: stranded, expectedVersion: 0,
+    event: {id: 'seed-stranded-settling', tenantId: 'A', actorId: 'admin', aggregateId: stranded.id, aggregateVersion: 1, type: 'copy-draft.created', occurredAt: staleAt, deliveryStatus: 'pending'}}]);
+  // The read completes the lost marker before reporting the draft.
+  const page = await copy();
+  const shown = page.draftsWaiting.find((d: {id: string}) => d.id === stranded.id);
+  assert.equal(shown?.status, 'waiting'); assert.equal(shown?.creditsCharged, 1); assert.equal(shown?.version, 2);
+  const stored = await repositories.forTenant('A').crmGet('copy-draft', stranded.id);
+  assert.equal(stored?.status, 'waiting'); assert.equal(stored?.creditsCharged, 1); assert.equal(stored?.version, 2);
+  const rejected = await admin(`/settings/website-copy/drafts/${stranded.id}/reject`, 'POST', {version: 2});
+  assert.equal(rejected.statusCode, 200, rejected.body);
+  assert.equal(JSON.parse(rejected.body).data.status, 'rejected');
+});
+
+test('a marker that never lands leaves the draft settling: unlisted, undecidable, blocking a re-draft (#286)', async () => {
+  const repositories = new MemoryRepositories();
+  const realForTenant = repositories.forTenant.bind(repositories);
+  repositories.forTenant = ((id: string) => {
+    const repo = realForTenant(id) as unknown as {crmWrite: (writes: unknown, vehicles?: unknown) => Promise<void>};
+    const realWrite = repo.crmWrite.bind(repo);
+    repo.crmWrite = async (writes: unknown, vehicles?: unknown) => {
+      const list = writes as {record: {kind: string; creditsCharged?: number}}[];
+      if (list.some(w => w.record.kind === 'copy-draft' && w.record.creditsCharged === 1)) throw new Error('repository failure');
+      return realWrite(writes, vehicles);
+    };
+    return repo;
+  }) as typeof repositories.forTenant;
+  await repositories.forTenant('A').provision({id: 'A', name: 'Dealer A', address: '412 W Main St, Rockford, IL', phone: '555-123-4567', createdAt: start.toISOString()}, {id: 'admin', name: 'Owner'}, {tenantId: 'A', userId: 'admin', role: 'admin', active: true}, {id: 'provision-A', tenantId: 'A', actorId: 'admin', aggregateId: 'A', aggregateVersion: 1, type: 'tenant.created', occurredAt: start.toISOString(), deliveryStatus: 'pending'});
+  const handler = createHandler(repositories, {decode: async () => {throw new Error('Offline only');}}, () => start, undefined, undefined, undefined, undefined, {assistantProvider: provider('Used cars in Rockford.\nWe have 1 vehicles on the lot today.'), assistantSeedLocalPlan: true});
+  const admin = (path: string, method = 'GET', body?: unknown) => handler({path, method, claims: {sub: 'admin', 'custom:tenant_id': 'A', iss: '', aud: '', exp: 0, token_use: 'id'}, body: body === undefined ? undefined : JSON.stringify(body)});
+  const added = await admin('/vehicles', 'POST', {...input});
+  assert.equal(added.statusCode, 201, added.body);
+  const drafted = await admin('/settings/website-copy/draft', 'POST', {slot: 'home-hero'});
+  // The debit is real and the failure surface says so — never "no credit
+  // was charged" for a confirmed debit.
+  assert.equal(drafted.statusCode, 502, drafted.body);
+  assert.match(drafted.body, /ASSISTANT_SETTLEMENT_FAILED/);
+  assert.match(drafted.body, /one credit was charged/);
+  const poolAfter = JSON.parse((await admin('/assistant/pool')).body).data;
+  assert.equal(poolAfter.usedCredits, 1);
+  const stored = (await repositories.forTenant('A').crmList('copy-draft'))[0];
+  assert.equal(stored.status, 'settling'); assert.equal(stored.creditsCharged, 0);
+  // Not reported as waiting, not decidable, and it blocks a re-draft of
+  // the same facts instead of letting a second charge through.
+  const page = JSON.parse((await admin('/settings/website-copy')).body).data;
+  assert.equal(page.draftsWaiting.length, 0); assert.equal(page.tiles.draftsWaiting, 0);
+  const decide = await admin(`/settings/website-copy/drafts/${stored.id}/approve`, 'POST', {version: stored.version, slotVersion: 0});
+  assert.equal(decide.statusCode, 409, decide.body); assert.match(decide.body, /COPY_DRAFT_SETTLING/);
+  const redraft = await admin('/settings/website-copy/draft', 'POST', {slot: 'home-hero'});
+  assert.equal(redraft.statusCode, 409, redraft.body); assert.match(redraft.body, /COPY_DRAFT_EXISTS/);
 });
