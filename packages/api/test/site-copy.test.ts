@@ -4,7 +4,8 @@ import type { VehicleInput } from '@freedms/shared';
 import { MemoryRepositories } from '../src/memory.js';
 import { createHandler } from '../src/handler.js';
 import type { AssistantProvider } from '../src/assistant-provider.js';
-import { groundingFlags, cityOf, stateOf } from '../src/site-copy.js';
+import { groundingFlags, cityOf, stateOf, draftClaim } from '../src/site-copy.js';
+import type { CopyDraft } from '@freedms/shared';
 
 const start = new Date('2026-12-05T12:00:00Z');
 const input: VehicleInput = {stockNumber: 'A1', vin: '1HGCM82633A004352', year: 2020, make: 'Ford', model: 'F-150', trim: 'XLT', mileage: 62410, status: 'available', listPrice: 3199500, cost: 1111000, reconCosts: [], dateStocked: '2026-11-01', location: 'Lot', notes: 'Private notes never in facts'};
@@ -325,4 +326,94 @@ test('grounding check: numbers from the fact set pass, invented ones flag', () =
   // A multi-word city that matches the store address is not flagged.
   const diego = {...facts, city: 'San Diego', address: '1 Main St, San Diego, CA'};
   assert.deepEqual(groundingFlags('Used cars in San Diego, 14 vehicles.', diego), []);
+});
+
+// --- #285: concurrent drafts for the same facts charge once ---------------
+
+/** A provider that holds both generations open until both requests are in
+ * flight, so the two draft requests genuinely race at the write. */
+function barrierProvider(text: string): AssistantProvider {
+  let calls = 0; let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const fallback = setTimeout(() => release(), 5000); fallback.unref?.();
+  return {configured: true, converse: async () => {
+    calls++;
+    if (calls === 2) release();
+    await gate;
+    return {role: 'assistant', content: [{text}]};
+  }};
+}
+
+test('concurrent store drafts (#285): two requests for the same facts — one draft, one charge', async () => {
+  const {add, admin, copy, pool} = await setup(barrierProvider('Used cars in Rockford.\nWe have 1 vehicles on the lot today.'));
+  await add();
+  await pool(); // Warm the billing cycle, as any real drafting session has.
+  const [r1, r2] = await Promise.all([
+    admin('/settings/website-copy/draft', 'POST', {slot: 'home-hero'}),
+    admin('/settings/website-copy/draft', 'POST', {slot: 'home-hero'}),
+  ]);
+  assert.deepEqual([r1.statusCode, r2.statusCode].sort(), [201, 409], `${r1.body} / ${r2.body}`);
+  const loser = r1.statusCode === 409 ? r1 : r2;
+  assert.match(loser.body, /COPY_DRAFT_EXISTS/);
+  assert.equal((await pool()).usedCredits, 1);
+  assert.equal((await copy()).tiles.draftsWaiting, 1);
+});
+
+test('concurrent vehicle drafts (#285): two requests for the same facts — one draft, one charge, waiting draft never overwritten', async () => {
+  const {add, admin, copy, pool} = await setup(barrierProvider(descText));
+  const v = await add();
+  await pool(); // Warm the billing cycle, as any real drafting session has.
+  const [r1, r2] = await Promise.all([
+    admin('/settings/website-copy/draft', 'POST', {vehicleId: v.id}),
+    admin('/settings/website-copy/draft', 'POST', {vehicleId: v.id}),
+  ]);
+  assert.deepEqual([r1.statusCode, r2.statusCode].sort(), [201, 409], `${r1.body} / ${r2.body}`);
+  assert.equal((await pool()).usedCredits, 1);
+  const waiting = (await copy()).draftsWaiting;
+  assert.equal(waiting.length, 1);
+  assert.equal(waiting[0].text, descText);
+});
+
+test('drafting the same facts again after approval (#285): a new generation draft, charged once more', async () => {
+  const {add, admin, pool} = await setup(provider('Used cars in Rockford.\nWe have 1 vehicles on the lot today.'));
+  await add();
+  const first = JSON.parse((await admin('/settings/website-copy/draft', 'POST', {slot: 'home-hero'})).body).data;
+  assert.match(first.id, /^sd-home-hero-/);
+  await admin(`/settings/website-copy/drafts/${first.id}/approve`, 'POST', {version: first.version, slotVersion: 0});
+  const second = await admin('/settings/website-copy/draft', 'POST', {slot: 'home-hero'});
+  assert.equal(second.statusCode, 201, second.body);
+  const secondDraft = JSON.parse(second.body).data;
+  assert.equal(secondDraft.id, `${first.id}-g1`);
+  assert.equal(secondDraft.status, 'waiting');
+  assert.equal((await pool()).usedCredits, 2);
+});
+
+test('vehicle draft after approval (#285): generation id instead of a random one', async () => {
+  const {add, admin, pool} = await setup(provider(descText));
+  const v = await add();
+  const first = JSON.parse((await admin('/settings/website-copy/draft', 'POST', {vehicleId: v.id})).body).data;
+  assert.match(first.id, /^vd-/);
+  await admin(`/settings/website-copy/drafts/${first.id}/approve`, 'POST', {version: first.version});
+  const second = await admin('/settings/website-copy/draft', 'POST', {vehicleId: v.id});
+  assert.equal(second.statusCode, 201, second.body);
+  assert.equal(JSON.parse(second.body).data.id, `${first.id}-g1`);
+  assert.equal((await pool()).usedCredits, 2);
+});
+
+test('draft claim (#285): voided predecessors are the only overwrite; approvals advance the generation', () => {
+  const stub = (patch: Partial<CopyDraft>): CopyDraft => ({id: 'x', tenantId: 'A', kind: 'copy-draft', slot: 'home-hero', text: 't',
+    factsUsed: {} as CopyDraft['factsUsed'], factsHash: 'h', flags: [], basis: 'b', status: 'waiting', editedByDealer: false,
+    creditsCharged: 0, version: 1, createdAt: start.toISOString(), updatedAt: start.toISOString(), ...patch});
+  const same = (d: CopyDraft) => d.factsHash === 'h';
+  assert.deepEqual(draftClaim([], same, 'sd-home-hero-h'), {id: 'sd-home-hero-h', startVersion: 1});
+  assert.equal(draftClaim([stub({status: 'approved'})], same, 'sd-home-hero-h').id, 'sd-home-hero-h-g1');
+  assert.equal(draftClaim([stub({status: 'approved'}), stub({id: 'y', status: 'approved'})], same, 'sd-home-hero-h').id, 'sd-home-hero-h-g2');
+  const voided = stub({id: 'voided-1', status: 'rejected', creditsCharged: 0, version: 2});
+  const claim = draftClaim([voided], same, 'sd-home-hero-h');
+  assert.equal(claim.id, 'voided-1'); assert.equal(claim.startVersion, 3); assert.equal(claim.overwrite, voided);
+  // A charged rejection is not a void: it does not become the claim target.
+  const chargedReject = stub({id: 'rej-1', status: 'rejected', creditsCharged: 1, version: 2});
+  assert.equal(draftClaim([chargedReject], same, 'sd-home-hero-h').overwrite, undefined);
+  // Drafts for other fact sets never count.
+  assert.equal(draftClaim([stub({status: 'approved', factsHash: 'other'})], same, 'sd-home-hero-h').id, 'sd-home-hero-h');
 });

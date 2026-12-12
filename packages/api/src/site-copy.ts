@@ -230,6 +230,25 @@ export function vehicleGroundingFlags(draft: string, facts: VehicleCopyFacts): s
   return flags;
 }
 
+/** Atomic draft claim (#285): the id a new draft for a fact set must write
+ * under, derived from the drafts already stored for those facts. A voided
+ * predecessor (rejected with no charge — a settlement failure) is the only
+ * replaceable state and is overwritten in place. Otherwise the id is the
+ * deterministic base id for the first generation, and base + generation
+ * count of approved predecessors after that. Two concurrent requests read
+ * the same predecessors, derive the same id and expected version, and
+ * collide on the conditional write — the loser is refused before any
+ * charge, where a random id let both persist and both debit. */
+export interface DraftClaim { id: string; startVersion: number; overwrite?: CopyDraft }
+export function draftClaim(list: CopyDraft[], matches: (draft: CopyDraft) => boolean, baseId: string): DraftClaim {
+  const matching = list.filter(matches);
+  const voided = matching.filter(d => d.status === 'rejected' && d.creditsCharged === 0)
+    .sort((a, b) => b.version - a.version || b.updatedAt.localeCompare(a.updatedAt))[0];
+  if (voided) return {id: voided.id, startVersion: voided.version + 1, overwrite: voided};
+  const approved = matching.filter(d => d.status === 'approved').length;
+  return {id: approved === 0 ? baseId : `${baseId}-g${approved}`, startVersion: 1};
+}
+
 export function vehicleDraftPrompt(facts: VehicleCopyFacts): string {
   // Only the eight public fields go to the model — not the vehicle's
   // internal id or record version, and never notes, cost, or recon data.
@@ -257,6 +276,19 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
   const event = (type: 'site-copy-slot.created' | 'site-copy-slot.updated' | 'copy-draft.created' | 'copy-draft.updated', aggregateId: string, aggregateVersion: number) =>
     ({id: randomUUID(), tenantId: principal.tenantId, actorId: principal.userId, aggregateId, aggregateVersion, type, occurredAt: now.toISOString(), deliveryStatus: 'pending' as const});
 
+  // The claim write is the atomic step (#285): a version conflict here
+  // means a concurrent request claimed the same facts first. It is refused
+  // as a duplicate draft, and it is never charged — charging only happens
+  // after a successful claim.
+  const writeClaim = async (draft: CopyDraft, startVersion: number, overwrite: CopyDraft | undefined, existsMessage: string): Promise<void> => {
+    try {
+      await repo.crmWrite([{record: draft, expectedVersion: startVersion - 1, event: event(overwrite ? 'copy-draft.updated' : 'copy-draft.created', draft.id, startVersion)}]);
+    } catch (error) {
+      if (error instanceof ApiError && error.code === 'CONFLICT') throw new ApiError(409, 'COPY_DRAFT_EXISTS', existsMessage);
+      throw error;
+    }
+  };
+
   // One vehicle description draft, same save-then-settle discipline as the
   // slot flow: a failed generation charges nothing and saves nothing; a
   // settlement failure voids the saved draft without sticking to the hash.
@@ -283,24 +315,25 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
       if (usage !== zeroUsage) await meter.recordUsage?.(usage);
       throw new ApiError(502, 'ASSISTANT_PROVIDER_FAILED', 'The draft could not be written. No credit was charged.');
     }
-    if (blocked(await repo.crmList('copy-draft')))
+    const listNow = await repo.crmList('copy-draft');
+    if (blocked(listNow))
       throw new ApiError(409, 'COPY_DRAFT_EXISTS', 'A draft from these same facts is already waiting, or you rejected one. Change the vehicle\'s price or mileage, then draft again.');
     const date = now.toISOString();
-    // Deterministic id per vehicle+facts: two concurrent draft requests
-    // for the same facts collide on the create's version check instead
-    // of both saving and both charging. An approved record under that id
-    // means this exact text was already approved once — a fresh draft
-    // then gets a random id. A voided (uncharged) record is overwritten
-    // in place.
+    // Atomic claim keyed by vehicle + facts (#285): both concurrent
+    // requests derive the same claim, and only one conditional write
+    // lands. A waiting predecessor is never replaceable — the blocked
+    // check above refuses while one waits; only a voided (uncharged)
+    // record is overwritten in place, and an approved predecessor moves
+    // the claim to the next generation id instead of a random one.
     const baseId = `vd-${vehicle.id}-${hash}`;
-    const prior = await repo.crmGet('copy-draft', baseId);
-    const overwrite = prior && prior.status !== 'approved' ? prior : undefined;
-    const draftId = overwrite || !prior ? baseId : randomUUID();
-    const startVersion = overwrite ? overwrite.version + 1 : 1;
+    const claim = draftClaim(listNow, d => d.slot === 'vehicle' && d.vehicleId === vehicle.id && d.factsHash === hash, baseId);
+    const draftId = claim.id;
+    const startVersion = claim.startVersion;
+    const overwrite = claim.overwrite;
     const draft: CopyDraft = {id: draftId, tenantId: principal.tenantId, kind: 'copy-draft', slot: 'vehicle', vehicleId: vehicle.id, vehicleFacts: facts, text: generated,
       factsUsed: facts, factsHash: hash, flags: vehicleGroundingFlags(generated, facts), basis: vehicleBasisLine(facts),
       status: 'waiting', editedByDealer: false, creditsCharged: 0, version: startVersion, createdAt: overwrite?.createdAt ?? date, updatedAt: date};
-    await repo.crmWrite([{record: draft, expectedVersion: startVersion - 1, event: event(overwrite ? 'copy-draft.updated' : 'copy-draft.created', draft.id, startVersion)}]);
+    await writeClaim(draft, startVersion, overwrite, 'A draft from these same facts is already waiting, or you rejected one. Change the vehicle\'s price or mileage, then draft again.');
     const settlement = await meter.charge(`website copy draft (vehicle ${facts.stockNumber})`, SITE_COPY_PRICE, usage);
     if (settlement) {
       const voided: CopyDraft = {...draft, status: 'rejected', version: startVersion + 1, updatedAt: now.toISOString()};
@@ -450,26 +483,32 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     }
     // Recheck at write time: a concurrent draft for the same facts may have
     // landed (or been rejected) while this one was generating.
-    if (blocked(await repo.crmList('copy-draft')))
+    const listNow = await repo.crmList('copy-draft');
+    if (blocked(listNow))
       throw new ApiError(409, 'COPY_DRAFT_EXISTS', 'A draft from these same facts is already waiting, or you rejected one. Change a store fact or your inventory, then draft again.');
     // Save first, then settle: a failed record write can never leave a
-    // debit behind for a draft that does not exist.
+    // debit behind for a draft that does not exist. The save is the atomic
+    // claim (#285): a deterministic id keyed by slot + facts, so two
+    // concurrent requests collide on this write and only the winner is
+    // charged — a random id let both persist and both debit.
     const date = now.toISOString();
-    const draft: CopyDraft = {id: randomUUID(), tenantId: principal.tenantId, kind: 'copy-draft', slot, text: generated,
+    const claim = draftClaim(listNow, d => d.slot === slot && d.factsHash === hash, `sd-${slot}-${hash}`);
+    const startVersion = claim.startVersion;
+    const draft: CopyDraft = {id: claim.id, tenantId: principal.tenantId, kind: 'copy-draft', slot, text: generated,
       factsUsed: facts, factsHash: hash, flags: groundingFlags(generated, facts), basis: basisLine(facts),
-      status: 'waiting', editedByDealer: false, creditsCharged: 0, version: 1, createdAt: date, updatedAt: date};
-    await repo.crmWrite([{record: draft, expectedVersion: 0, event: event('copy-draft.created', draft.id, 1)}]);
+      status: 'waiting', editedByDealer: false, creditsCharged: 0, version: startVersion, createdAt: claim.overwrite?.createdAt ?? date, updatedAt: date};
+    await writeClaim(draft, startVersion, claim.overwrite, 'A draft from these same facts is already waiting, or you rejected one. Change a store fact or your inventory, then draft again.');
     const settlement = await meter.charge(`website copy draft (${slot})`, SITE_COPY_PRICE, usage);
     if (settlement) {
       // Settlement unconfirmed: void the draft (uncharged marker, so it
       // does not stick to the facts hash) and surface the failure.
-      const voided: CopyDraft = {...draft, status: 'rejected', version: 2, updatedAt: now.toISOString()};
-      await repo.crmWrite([{record: voided, expectedVersion: 1, event: event('copy-draft.updated', draft.id, 2)}]).catch(() => undefined);
+      const voided: CopyDraft = {...draft, status: 'rejected', version: startVersion + 1, updatedAt: now.toISOString()};
+      await repo.crmWrite([{record: voided, expectedVersion: startVersion, event: event('copy-draft.updated', draft.id, startVersion + 1)}]).catch(() => undefined);
       throw new ApiError(402, 'ASSISTANT_SETTLEMENT_FAILED', settlement);
     }
     await meter.finish();
-    const charged: CopyDraft = {...draft, creditsCharged: 1, version: 2, updatedAt: now.toISOString()};
-    await repo.crmWrite([{record: charged, expectedVersion: 1, event: event('copy-draft.updated', draft.id, 2)}]);
+    const charged: CopyDraft = {...draft, creditsCharged: 1, version: startVersion + 1, updatedAt: now.toISOString()};
+    await repo.crmWrite([{record: charged, expectedVersion: startVersion, event: event('copy-draft.updated', draft.id, startVersion + 1)}]);
     return response(201, {data: charged});
   }
 
