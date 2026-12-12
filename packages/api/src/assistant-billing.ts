@@ -187,10 +187,14 @@ export class AssistantBilling implements AssistantEntitlement {
    * (a stranded entry may sit in the cycle that was current when it was
    * attempted). Returns undefined when the outcome cannot be established
    * (no plan, or a ledger read failed) — never a guess. */
-  async entryLanded(actor: Actor, entryId: string, at: Date): Promise<boolean | undefined> {
+  async entryLanded(actor: Actor, entryId: string, at: Date, cycleStart?: string): Promise<boolean | undefined> {
     const plan = await this.plan(actor).catch(() => undefined);
     if (!plan) return undefined;
     const starts = new Set<string>();
+    // The exact cycle key recorded on the claim at charge time comes
+    // first: Stripe cycles key their ledgers by full ISO timestamps, so
+    // a reconstructed date-only key would miss the real ledger.
+    if (cycleStart) starts.add(cycleStart);
     const current = await this.ensureCycle(plan).catch(() => undefined);
     if (current) starts.add(current.cycleStart);
     if (plan.paidPeriodStart) starts.add(plan.paidPeriodStart);

@@ -340,22 +340,19 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
 
   // Charge for a claimed draft, reconciled (#286): charge() reporting
   // failure does not prove the debit is absent — its acknowledgement can
-  // be lost after the entry lands. So an ambiguous outcome is settled
-  // against the ledger by entry id, never assumed. Landed: mark the
-  // draft charged (voiding it would let a retry debit twice). Provably
-  // absent: void the claim uncharged. Unestablishable: leave the draft
-  // 'settling' for read-time reconciliation and say the charge is
-  // unconfirmed — never "no credit was charged".
+  // be lost after the entry lands, and even an absent entry does not
+  // rule out a commit still in flight. So in-request, only a landed
+  // entry is acted on (mark the draft charged; voiding it would let a
+  // retry debit twice). Every other ambiguous outcome leaves the draft
+  // 'settling': read-time reconciliation, past the settlement window —
+  // by when an in-flight commit has long landed or never will — is the
+  // only place a claim is voided for a missing entry. The failure is
+  // reported as unconfirmed, never as "no credit was charged".
   const settleCharge = async (draft: CopyDraft, startVersion: number, meter: AssistantMeter, action: string, usage: typeof zeroUsage): Promise<CopyDraft> => {
     const settlement = await meter.charge(action, SITE_COPY_PRICE, usage, undefined, draftChargeEntryId(draft));
     if (!settlement) { await meter.finish(); return settleMark(draft, startVersion); }
-    const landed = await deps.billing.entryLanded(principal, draftChargeEntryId(draft), new Date(draft.createdAt)).catch(() => undefined);
+    const landed = await deps.billing.entryLanded(principal, draftChargeEntryId(draft), new Date(draft.createdAt), draft.chargeCycleStart).catch(() => undefined);
     if (landed) { await meter.finish(); return settleMark(draft, startVersion); }
-    if (landed === false) {
-      const voided: CopyDraft = {...draft, status: 'rejected', version: startVersion + 1, updatedAt: now.toISOString()};
-      await repo.crmWrite([{record: voided, expectedVersion: startVersion, event: event('copy-draft.updated', draft.id, startVersion + 1)}]).catch(() => undefined);
-      throw new ApiError(402, 'ASSISTANT_SETTLEMENT_FAILED', settlement);
-    }
     throw new ApiError(502, 'ASSISTANT_SETTLEMENT_UNCONFIRMED', 'The draft was written, but its credit charge could not be confirmed either way. Do not draft it again — it settles itself in a few minutes.');
   };
 
@@ -385,6 +382,10 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     const meter = await deps.billing.meter(principal);
     const stop = await meter.beforeWrite(SITE_COPY_PRICE);
     if (stop) throw new ApiError(402, 'ASSISTANT_CREDITS_EXHAUSTED', stop);
+    // The exact ledger cycle this claim's debit will land in, recorded
+    // on the claim so later reconciliation reads the right ledger even
+    // after a cycle rollover (#286 correction).
+    const chargeCycleStart = (await deps.billing.pool(principal).catch(() => undefined))?.cycleStart;
     let usage = zeroUsage;
     let generated: string;
     try {
@@ -416,7 +417,7 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     const overwrite = claim.overwrite;
     const draft: CopyDraft = {id: draftId, tenantId: principal.tenantId, kind: 'copy-draft', slot: 'vehicle', vehicleId: vehicle.id, vehicleFacts: facts, text: generated,
       factsUsed: facts, factsHash: hash, flags: vehicleGroundingFlags(generated, facts), basis: vehicleBasisLine(facts),
-      status: 'settling', editedByDealer: false, creditsCharged: 0, version: startVersion, createdAt: overwrite?.createdAt ?? date, updatedAt: date};
+      status: 'settling', editedByDealer: false, creditsCharged: 0, chargeCycleStart, version: startVersion, createdAt: overwrite?.createdAt ?? date, updatedAt: date};
     await writeClaim(draft, startVersion, overwrite, 'A draft from these same facts is already waiting, or you rejected one. Change the vehicle\'s price or mileage, then draft again.');
     return settleCharge(draft, startVersion, meter, `website copy draft (vehicle ${facts.stockNumber})`, usage);
   };
@@ -446,7 +447,7 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     const drafts: CopyDraft[] = [];
     for (const d of rawDrafts) {
       if (d.status !== 'settling' || now.getTime() - Date.parse(d.updatedAt) < SETTLING_WINDOW_MS) { drafts.push(d); continue; }
-      const landed = await deps.billing.entryLanded(principal, draftChargeEntryId(d), new Date(d.createdAt)).catch(() => undefined);
+      const landed = await deps.billing.entryLanded(principal, draftChargeEntryId(d), new Date(d.createdAt), d.chargeCycleStart).catch(() => undefined);
       if (landed === undefined) { drafts.push(d); continue; }
       const reconciled: CopyDraft = landed
         ? {...d, status: 'waiting', creditsCharged: 1, version: d.version + 1, updatedAt: now.toISOString()}
@@ -587,6 +588,7 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     const meter = await deps.billing.meter(principal);
     const stop = await meter.beforeWrite(SITE_COPY_PRICE);
     if (stop) throw new ApiError(402, 'ASSISTANT_CREDITS_EXHAUSTED', stop);
+    const chargeCycleStart = (await deps.billing.pool(principal).catch(() => undefined))?.cycleStart;
     let usage = zeroUsage;
     let generated: string;
     try {
@@ -618,7 +620,7 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     const startVersion = claim.startVersion;
     const draft: CopyDraft = {id: claim.id, tenantId: principal.tenantId, kind: 'copy-draft', slot, text: generated,
       factsUsed: facts, factsHash: hash, flags: groundingFlags(generated, facts), basis: basisLine(facts),
-      status: 'settling', editedByDealer: false, creditsCharged: 0, version: startVersion, createdAt: claim.overwrite?.createdAt ?? date, updatedAt: date};
+      status: 'settling', editedByDealer: false, creditsCharged: 0, chargeCycleStart, version: startVersion, createdAt: claim.overwrite?.createdAt ?? date, updatedAt: date};
     await writeClaim(draft, startVersion, claim.overwrite, 'A draft from these same facts is already waiting, or you rejected one. Change a store fact or your inventory, then draft again.');
     const charged = await settleCharge(draft, startVersion, meter, `website copy draft (${slot})`, usage);
     return response(201, {data: charged});
