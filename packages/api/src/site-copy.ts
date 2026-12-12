@@ -275,6 +275,12 @@ interface Deps { provider: AssistantProvider; billing: AssistantBilling }
 
 export async function siteCopy(request: ApiRequest, principal: Principal, repo: TenantRepository, now: Date, deps: Deps): Promise<ApiResponse> {
   if (principal.role !== 'admin') throw new ApiError(403, 'FORBIDDEN', 'Only administrators can manage website copy.');
+  // Claim timestamps tick with real elapsed time (#286 correction): a
+  // long sequential batch must not stamp its last claims with the
+  // request-start time, or the settlement window would already be half
+  // spent — or over — before those claims exist.
+  const startedAtMs = Date.now();
+  const tick = () => new Date(now.getTime() + Math.max(0, Date.now() - startedAtMs));
   const method = request.method.toUpperCase();
   const path = request.path.replace(/\/$/, '');
   const event = (type: 'site-copy-slot.created' | 'site-copy-slot.updated' | 'copy-draft.created' | 'copy-draft.updated', aggregateId: string, aggregateVersion: number) =>
@@ -382,10 +388,13 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     const meter = await deps.billing.meter(principal);
     const stop = await meter.beforeWrite(SITE_COPY_PRICE);
     if (stop) throw new ApiError(402, 'ASSISTANT_CREDITS_EXHAUSTED', stop);
-    // The exact ledger cycle this claim's debit will land in, recorded
-    // on the claim so later reconciliation reads the right ledger even
-    // after a cycle rollover (#286 correction).
-    const chargeCycleStart = (await deps.billing.pool(principal).catch(() => undefined))?.cycleStart;
+    // The exact ledger cycle this claim's debit will land in — the
+    // meter's own pool key, not a separate lookup — recorded on the
+    // claim so later reconciliation reads the right ledger even after
+    // a cycle rollover (#286 correction). No cycle key, no claim: a
+    // claim that cannot be reconciled exactly is never written.
+    const chargeCycleStart = meter.cycleStart?.();
+    if (!chargeCycleStart) throw new ApiError(502, 'ASSISTANT_SETTLEMENT_UNCONFIRMED', 'The draft could not be written. No credit was charged.');
     let usage = zeroUsage;
     let generated: string;
     try {
@@ -402,7 +411,7 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     const listNow = await repo.crmList('copy-draft');
     if (blocked(listNow))
       throw new ApiError(409, 'COPY_DRAFT_EXISTS', 'A draft from these same facts is already waiting, or you rejected one. Change the vehicle\'s price or mileage, then draft again.');
-    const date = now.toISOString();
+    const date = tick().toISOString();
     // Atomic claim keyed by vehicle + facts (#285): both concurrent
     // requests derive the same claim, and only one conditional write
     // lands. A waiting predecessor is never replaceable — the blocked
@@ -588,7 +597,8 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     const meter = await deps.billing.meter(principal);
     const stop = await meter.beforeWrite(SITE_COPY_PRICE);
     if (stop) throw new ApiError(402, 'ASSISTANT_CREDITS_EXHAUSTED', stop);
-    const chargeCycleStart = (await deps.billing.pool(principal).catch(() => undefined))?.cycleStart;
+    const chargeCycleStart = meter.cycleStart?.();
+    if (!chargeCycleStart) throw new ApiError(502, 'ASSISTANT_SETTLEMENT_UNCONFIRMED', 'The draft could not be written. No credit was charged.');
     let usage = zeroUsage;
     let generated: string;
     try {
@@ -613,7 +623,7 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     // claim (#285): a deterministic id keyed by slot + facts, so two
     // concurrent requests collide on this write and only the winner is
     // charged — a random id let both persist and both debit.
-    const date = now.toISOString();
+    const date = tick().toISOString();
     const claim = draftClaim(listNow, matches, `sd-${slot}-${hash}`);
     if (claim.id !== claim0.id || claim.startVersion !== claim0.startVersion)
       throw new ApiError(409, 'COPY_DRAFT_EXISTS', 'A draft from these same facts is already waiting, or you rejected one. Change a store fact or your inventory, then draft again.');

@@ -35,6 +35,9 @@ export function proratedAssistantCredits(credits: number, added: number, cycleSt
 }
 type Actor = Pick<Principal, 'tenantId' | 'userId' | 'role'>;
 export interface AssistantMeter {
+  /** The exact ledger cycle key this meter's charges land in (#286):
+   * the pool snapshot the meter debits against, refreshed by beforeWrite. */
+  cycleStart?: () => string;
   stop(price: {credits: number}): string | undefined;
   beforeWrite(price: {credits: number}): Promise<string | undefined>;
   reserve?(action: string, price: {actionClass: 'answer'; credits: number}): Promise<string | undefined>;
@@ -264,6 +267,7 @@ export class AssistantBilling implements AssistantEntitlement {
     };
     const withheld = 'The assistant could not settle the answer charge. The answer has been withheld.';
     const meter: AssistantMeter = {
+      cycleStart: () => pool.cycleStart,
       // Reads use the last balance, reduced after each settlement. Writes refresh the fence.
       stop,
       beforeWrite: async price => {
