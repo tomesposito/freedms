@@ -289,6 +289,31 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     }
   };
 
+  // The charged marker, reconciled (#285 correction): the debit is real
+  // once charge() confirms it, so a version conflict here is retried
+  // against the current record — spreading it, so nothing the record has
+  // gained since the claim is lost — rather than surfacing a failure for
+  // a draft the dealer has paid for. A record that no longer matches the
+  // claim's facts is not ours to mark.
+  const markCharged = async (draft: CopyDraft, startVersion: number): Promise<CopyDraft> => {
+    let record = draft; let expected = startVersion;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const charged: CopyDraft = {...record, creditsCharged: 1, version: expected + 1, updatedAt: now.toISOString()};
+      try {
+        await repo.crmWrite([{record: charged, expectedVersion: expected, event: event('copy-draft.updated', draft.id, expected + 1)}]);
+        return charged;
+      } catch (error) {
+        if (!(error instanceof ApiError && error.code === 'CONFLICT')) throw error;
+        const current = await repo.crmGet('copy-draft', draft.id);
+        if (!current) throw error;
+        if (current.creditsCharged >= 1) return current;
+        if (current.factsHash !== draft.factsHash || current.slot !== draft.slot || current.vehicleId !== draft.vehicleId) throw error;
+        record = current; expected = current.version;
+      }
+    }
+    throw conflict();
+  };
+
   // One vehicle description draft, same save-then-settle discipline as the
   // slot flow: a failed generation charges nothing and saves nothing; a
   // settlement failure voids the saved draft without sticking to the hash.
@@ -297,8 +322,18 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     const hash = vehicleFactsHash(facts);
     const blocked = (list: CopyDraft[]) => list.some(d => d.slot === 'vehicle' && d.vehicleId === vehicle.id && d.factsHash === hash && d.status === 'waiting')
       || list.some(d => d.slot === 'vehicle' && d.vehicleId === vehicle.id && d.factsHash === hash && d.status === 'rejected' && d.creditsCharged > 0);
-    if (blocked(await repo.crmList('copy-draft')))
+    const matches = (d: CopyDraft) => d.slot === 'vehicle' && d.vehicleId === vehicle.id && d.factsHash === hash;
+    const baseId = `vd-${vehicle.id}-${hash}`;
+    const initialList = await repo.crmList('copy-draft');
+    if (blocked(initialList))
       throw new ApiError(409, 'COPY_DRAFT_EXISTS', 'A draft from these same facts is already waiting, or you rejected one. Change the vehicle\'s price or mileage, then draft again.');
+    // The claim this request is entitled to, captured before generation
+    // (#285 correction): if the predecessor set moves while the provider
+    // runs — a twin request's draft is approved, a void is replaced — the
+    // claim derived at write time differs, and this request refuses
+    // instead of charging for facts a settled draft already covers. A
+    // deliberate retry after approval captures the new claim and works.
+    const claim0 = draftClaim(initialList, matches, baseId);
     const meter = await deps.billing.meter(principal);
     const stop = await meter.beforeWrite(SITE_COPY_PRICE);
     if (stop) throw new ApiError(402, 'ASSISTANT_CREDITS_EXHAUSTED', stop);
@@ -325,8 +360,9 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     // check above refuses while one waits; only a voided (uncharged)
     // record is overwritten in place, and an approved predecessor moves
     // the claim to the next generation id instead of a random one.
-    const baseId = `vd-${vehicle.id}-${hash}`;
-    const claim = draftClaim(listNow, d => d.slot === 'vehicle' && d.vehicleId === vehicle.id && d.factsHash === hash, baseId);
+    const claim = draftClaim(listNow, matches, baseId);
+    if (claim.id !== claim0.id || claim.startVersion !== claim0.startVersion)
+      throw new ApiError(409, 'COPY_DRAFT_EXISTS', 'A draft from these same facts is already waiting, or you rejected one. Change the vehicle\'s price or mileage, then draft again.');
     const draftId = claim.id;
     const startVersion = claim.startVersion;
     const overwrite = claim.overwrite;
@@ -341,12 +377,7 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
       throw new ApiError(402, 'ASSISTANT_SETTLEMENT_FAILED', settlement);
     }
     await meter.finish();
-    const charged: CopyDraft = {...draft, creditsCharged: 1, version: startVersion + 1, updatedAt: now.toISOString()};
-    // The debit is real and the draft exists; one retry on the marker
-    // write before surfacing a failure for a draft the dealer can use.
-    await repo.crmWrite([{record: charged, expectedVersion: startVersion, event: event('copy-draft.updated', draft.id, startVersion + 1)}])
-      .catch(() => repo.crmWrite([{record: charged, expectedVersion: startVersion, event: event('copy-draft.updated', draft.id, startVersion + 1)}]));
-    return charged;
+    return markCharged(draft, startVersion);
   };
   const visibleVehicle = async (id: unknown): Promise<Vehicle> => {
     if (typeof id !== 'string' || !id) throw invalid('Choose a vehicle to draft.');
@@ -462,8 +493,14 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     // stick to the hash.
     const blocked = (list: CopyDraft[]) => list.some(d => d.slot === slot && d.factsHash === hash && d.status === 'waiting')
       || list.some(d => d.slot === slot && d.factsHash === hash && d.status === 'rejected' && d.creditsCharged > 0);
-    if (blocked(await repo.crmList('copy-draft')))
+    const matches = (d: CopyDraft) => d.slot === slot && d.factsHash === hash;
+    const initialList = await repo.crmList('copy-draft');
+    if (blocked(initialList))
       throw new ApiError(409, 'COPY_DRAFT_EXISTS', 'A draft from these same facts is already waiting, or you rejected one. Change a store fact or your inventory, then draft again.');
+    // Claim captured before generation, as in the vehicle flow (#285
+    // correction): a predecessor set that moves mid-generation refuses
+    // this request instead of charging twice for the same facts.
+    const claim0 = draftClaim(initialList, matches, `sd-${slot}-${hash}`);
     const meter = await deps.billing.meter(principal);
     const stop = await meter.beforeWrite(SITE_COPY_PRICE);
     if (stop) throw new ApiError(402, 'ASSISTANT_CREDITS_EXHAUSTED', stop);
@@ -492,7 +529,9 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     // concurrent requests collide on this write and only the winner is
     // charged — a random id let both persist and both debit.
     const date = now.toISOString();
-    const claim = draftClaim(listNow, d => d.slot === slot && d.factsHash === hash, `sd-${slot}-${hash}`);
+    const claim = draftClaim(listNow, matches, `sd-${slot}-${hash}`);
+    if (claim.id !== claim0.id || claim.startVersion !== claim0.startVersion)
+      throw new ApiError(409, 'COPY_DRAFT_EXISTS', 'A draft from these same facts is already waiting, or you rejected one. Change a store fact or your inventory, then draft again.');
     const startVersion = claim.startVersion;
     const draft: CopyDraft = {id: claim.id, tenantId: principal.tenantId, kind: 'copy-draft', slot, text: generated,
       factsUsed: facts, factsHash: hash, flags: groundingFlags(generated, facts), basis: basisLine(facts),
@@ -507,8 +546,7 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
       throw new ApiError(402, 'ASSISTANT_SETTLEMENT_FAILED', settlement);
     }
     await meter.finish();
-    const charged: CopyDraft = {...draft, creditsCharged: 1, version: startVersion + 1, updatedAt: now.toISOString()};
-    await repo.crmWrite([{record: charged, expectedVersion: startVersion, event: event('copy-draft.updated', draft.id, startVersion + 1)}]);
+    const charged = await markCharged(draft, startVersion);
     return response(201, {data: charged});
   }
 
@@ -519,6 +557,12 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     const b = parseBody(request.body); onlyKeys(b, action === 'edit' ? ['version', 'text'] : action === 'approve' ? ['version', 'slotVersion'] : ['version']);
     if (b.version !== draft.version) throw conflict();
     if (draft.status !== 'waiting') throw new ApiError(409, 'COPY_DRAFT_CLOSED', 'This draft has already been decided.');
+    // A waiting draft with no charge on it is still settling (#285
+    // correction): its debit may already be real, with only the charged
+    // marker outstanding. Deciding it now could strand that debit on a
+    // rejected record that a later claim would mistake for an uncharged
+    // void, overwrite, and charge for again.
+    if (draft.creditsCharged === 0) throw new ApiError(409, 'COPY_DRAFT_SETTLING', 'This draft is still settling its credit charge. Give it a moment, then decide it.');
     const date = now.toISOString();
     if (action === 'reject') {
       const updated: CopyDraft = {...draft, status: 'rejected', version: draft.version + 1, updatedAt: date};

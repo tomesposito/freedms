@@ -331,47 +331,60 @@ test('grounding check: numbers from the fact set pass, invented ones flag', () =
 // --- #285: concurrent drafts for the same facts charge once ---------------
 
 /** A provider that holds both generations open until both requests are in
- * flight, so the two draft requests genuinely race at the write. */
-function barrierProvider(text: string): AssistantProvider {
+ * flight, so the two draft requests genuinely race at the write. Each call
+ * returns its own text, so the surviving draft can be tied to the winner. */
+function barrierProvider(texts: string[]): AssistantProvider & {calls: () => number} {
   let calls = 0; let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const fallback = setTimeout(() => release(), 5000); fallback.unref?.();
-  return {configured: true, converse: async () => {
+  return {configured: true, calls: () => calls, converse: async () => {
     calls++;
     if (calls === 2) release();
     await gate;
-    return {role: 'assistant', content: [{text}]};
+    return {role: 'assistant', content: [{text: texts[Math.min(calls - 1, texts.length - 1)]}]};
   }};
 }
 
 test('concurrent store drafts (#285): two requests for the same facts — one draft, one charge', async () => {
-  const {add, admin, copy, pool} = await setup(barrierProvider('Used cars in Rockford.\nWe have 1 vehicles on the lot today.'));
+  const texts = ['Used cars in Rockford.\nWe have 1 vehicles on the lot today.', 'Used cars in Rockford.\nWe have 1 vehicles on the lot today at our store.'];
+  const racing = barrierProvider(texts);
+  const {add, admin, copy, pool} = await setup(racing);
   await add();
   await pool(); // Warm the billing cycle, as any real drafting session has.
   const [r1, r2] = await Promise.all([
     admin('/settings/website-copy/draft', 'POST', {slot: 'home-hero'}),
     admin('/settings/website-copy/draft', 'POST', {slot: 'home-hero'}),
   ]);
+  assert.equal(racing.calls(), 2);
   assert.deepEqual([r1.statusCode, r2.statusCode].sort(), [201, 409], `${r1.body} / ${r2.body}`);
   const loser = r1.statusCode === 409 ? r1 : r2;
   assert.match(loser.body, /COPY_DRAFT_EXISTS/);
+  const winner = JSON.parse((r1.statusCode === 201 ? r1 : r2).body).data;
   assert.equal((await pool()).usedCredits, 1);
-  assert.equal((await copy()).tiles.draftsWaiting, 1);
+  const waiting = (await copy()).draftsWaiting;
+  assert.equal(waiting.length, 1);
+  assert.equal(waiting[0].id, winner.id);
+  assert.equal(waiting[0].text, winner.text);
 });
 
 test('concurrent vehicle drafts (#285): two requests for the same facts — one draft, one charge, waiting draft never overwritten', async () => {
-  const {add, admin, copy, pool} = await setup(barrierProvider(descText));
+  const altText = 'This 2020 Ford F-150 XLT has 62,410 miles and is priced at $31,995. Stock A1, ready to see on our lot today.';
+  const racing = barrierProvider([descText, altText]);
+  const {add, admin, copy, pool} = await setup(racing);
   const v = await add();
   await pool(); // Warm the billing cycle, as any real drafting session has.
   const [r1, r2] = await Promise.all([
     admin('/settings/website-copy/draft', 'POST', {vehicleId: v.id}),
     admin('/settings/website-copy/draft', 'POST', {vehicleId: v.id}),
   ]);
+  assert.equal(racing.calls(), 2);
   assert.deepEqual([r1.statusCode, r2.statusCode].sort(), [201, 409], `${r1.body} / ${r2.body}`);
   assert.equal((await pool()).usedCredits, 1);
   const waiting = (await copy()).draftsWaiting;
   assert.equal(waiting.length, 1);
-  assert.equal(waiting[0].text, descText);
+  const winner = JSON.parse((r1.statusCode === 201 ? r1 : r2).body).data;
+  assert.equal(waiting[0].id, winner.id);
+  assert.equal(waiting[0].text, winner.text);
 });
 
 test('drafting the same facts again after approval (#285): a new generation draft, charged once more', async () => {
@@ -416,4 +429,56 @@ test('draft claim (#285): voided predecessors are the only overwrite; approvals 
   assert.equal(draftClaim([chargedReject], same, 'sd-home-hero-h').overwrite, undefined);
   // Drafts for other fact sets never count.
   assert.equal(draftClaim([stub({status: 'approved', factsHash: 'other'})], same, 'sd-home-hero-h').id, 'sd-home-hero-h');
+});
+
+test('approval during a twin generation (#285 correction): the still-generating request refuses instead of charging again', async () => {
+  // The second converse call is held open while the first request drafts,
+  // settles, and is approved. Releasing it must not let it claim the next
+  // generation for facts the approved draft already covers.
+  let calls = 0; let release!: () => void; let secondStarted!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { secondStarted = resolve; });
+  const gated: AssistantProvider = {configured: true, converse: async () => {
+    calls++;
+    if (calls === 2) { secondStarted(); await gate; }
+    return {role: 'assistant', content: [{text: 'Used cars in Rockford.\nWe have 1 vehicles on the lot today.'}]};
+  }};
+  const {add, admin, copy, pool} = await setup(gated);
+  await add();
+  await pool();
+  const p1 = admin('/settings/website-copy/draft', 'POST', {slot: 'home-hero'});
+  const p2 = admin('/settings/website-copy/draft', 'POST', {slot: 'home-hero'});
+  await started;
+  let waiting: {id: string; version: number; creditsCharged: number}[] = [];
+  for (let i = 0; i < 100; i++) {
+    waiting = (await copy()).draftsWaiting.filter((d: {creditsCharged: number}) => d.creditsCharged === 1);
+    if (waiting.length) break;
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.equal(waiting.length, 1);
+  const approved = await admin(`/settings/website-copy/drafts/${waiting[0].id}/approve`, 'POST', {version: waiting[0].version, slotVersion: 0});
+  assert.equal(approved.statusCode, 200, approved.body);
+  release();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.deepEqual([r1.statusCode, r2.statusCode].sort(), [201, 409], `${r1.body} / ${r2.body}`);
+  assert.equal((await pool()).usedCredits, 1);
+  assert.equal((await copy()).draftsWaiting.length, 0);
+});
+
+test('a draft still settling its charge cannot be decided (#285 correction)', async () => {
+  const {add, admin, repositories} = await setup(provider('Used cars in Rockford.\nWe have 1 vehicles on the lot today.'));
+  await add();
+  const facts = {storeName: 'Dealer A', city: 'Rockford', state: 'Illinois', address: '412 W Main St, Rockford, IL', phone: '555-123-4567', hours: 'Mon 9-6', dealerType: 'independent', vehicleCount: 1, makes: ['Ford'], yearMin: 2020, yearMax: 2020, priceMinCents: 3199500, priceMaxCents: 3199500, aboutNote: '', departments: []};
+  const settling: CopyDraft = {id: 'sd-settling', tenantId: 'A', kind: 'copy-draft', slot: 'home-hero', text: 'Used cars in Rockford.',
+    factsUsed: facts, factsHash: 'settling-hash', flags: [], basis: 'Built from: 1 vehicle on the lot', status: 'waiting',
+    editedByDealer: false, creditsCharged: 0, version: 1, createdAt: start.toISOString(), updatedAt: start.toISOString()};
+  await repositories.forTenant('A').crmWrite([{record: settling, expectedVersion: 0,
+    event: {id: 'seed-settling', tenantId: 'A', actorId: 'admin', aggregateId: settling.id, aggregateVersion: 1, type: 'copy-draft.created', occurredAt: start.toISOString(), deliveryStatus: 'pending'}}]);
+  for (const [action, body] of [['approve', {version: 1, slotVersion: 0}], ['reject', {version: 1}], ['edit', {version: 1, text: 'Edited while settling.'}]] as const) {
+    const r = await admin(`/settings/website-copy/drafts/${settling.id}/${action}`, 'POST', body);
+    assert.equal(r.statusCode, 409, `${action}: ${r.body}`);
+    assert.match(r.body, /COPY_DRAFT_SETTLING/, `${action}: ${r.body}`);
+  }
+  const stored = await repositories.forTenant('A').crmGet('copy-draft', settling.id);
+  assert.equal(stored?.status, 'waiting'); assert.equal(stored?.version, 1);
 });
