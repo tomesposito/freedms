@@ -150,6 +150,18 @@ export class AssistantBilling implements AssistantEntitlement {
         ? pool.overageEnabled ? 'The assistant reached the monthly overage cap. Raise the cap or wait for the next cycle to continue.' : 'The assistant credit pool is exhausted. Add credits or wait for the next cycle to continue.' : undefined;
     let reservation: AssistantLedgerEntry | undefined;
     let reserving = false;
+    // #284: the refund entry is built once, with an id derived from the
+    // reservation id, so a failed release can be retried — by this call or
+    // a later reconciliation call on the same meter — and the ledger's
+    // commit-by-id dedupe still lands it exactly once. The reservation is
+    // cleared only after the refund commit is confirmed.
+    let refundEntry: AssistantLedgerEntry | undefined;
+    let refundSettled = false;
+    const currentCycleStart = async (): Promise<string | undefined> => {
+      const plan = await this.plan(actor);
+      if (!plan) return undefined;
+      return (await this.ensureCycle(plan)).cycleStart;
+    };
     const entryFor = (action: string, price: Pick<AssistantLedgerEntry, 'actionClass' | 'credits'>,
       usage = zeroUsage, photoBackgroundUsage?: PhotoBackgroundUsage): AssistantLedgerEntry => ({
       id: randomUUID(), tenantId: actor.tenantId, actorId: actor.userId, action, ...price, ...usage,
@@ -208,11 +220,26 @@ export class AssistantBilling implements AssistantEntitlement {
       },
       releaseReservation: async () => {
         const entry = reservation;
-        if (!entry) return;
-        reservation = undefined;
+        if (!entry || refundSettled) return;
+        refundEntry ??= {...entryFor('website-chat-answer-refund', {actionClass: 'refund', credits: -entry.credits}),
+          id: `${entry.id}-refund`, cycleStart: entry.cycleStart};
         try {
-          await commit({...entryFor('website-chat-answer-refund', {actionClass: 'refund', credits: -entry.credits}), cycleStart: entry.cycleStart});
+          if (await commit(refundEntry)) { refundSettled = true; reservation = undefined; return; }
+          // #284 rollover: the original cycle may no longer accept commits
+          // (a Stripe renewal supersedes it, and a refund posted there would
+          // not credit the dealer's current pool anyway). Retry the SAME
+          // refund id against the current cycle — nothing landed in the old
+          // cycle, or commit() would have confirmed it above — so the
+          // balance is restored exactly once, in the cycle that counts.
+          const current = await currentCycleStart().catch(() => undefined);
+          if (current && current !== refundEntry.cycleStart) {
+            const moved = {...refundEntry, cycleStart: current};
+            if (await commit(moved)) { refundEntry = moved; refundSettled = true; reservation = undefined; return; }
+          }
         } catch { /* An unconfirmed refund must not replace the shopper's response. */ }
+        // Unconfirmed: keep the reservation and the stable refund entry so
+        // a later releaseReservation() call retries the same refund id
+        // instead of silently dropping the dealer's credit.
       },
       recordUsage: async (usage, photoBackgroundUsage) => {
         if (photoBackgroundUsage || Object.values(usage).some(tokens => tokens !== 0))

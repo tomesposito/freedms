@@ -114,6 +114,58 @@ test('site chat reserves immediately, refunds once, and settles delivery for one
   assert.equal((await billing.pool(actor)).usedCredits, 1);
 });
 
+test('#284: a failed refund commit is kept and lands exactly once on retry, with the same refund id', async () => {
+  const s = await setup(); await s.plan(); await s.balance(1);
+  const shopper = {tenantId: s.actor.tenantId, userId: 'website-chat', role: 'staff' as const};
+  const meter = await s.billing.siteChatMeter(shopper);
+  assert.ok(meter?.reserve && meter.releaseReservation);
+  const commit = s.repo.commitAssistantLedger;
+  let failRefunds = true; const refundIds: string[] = [];
+  s.repo.commitAssistantLedger = async (entries, cycle, version) => {
+    if (entries.some(row => row.actionClass === 'refund')) { refundIds.push(entries[0].id); if (failRefunds) throw new Error('offline'); }
+    return commit(entries, cycle, version);
+  };
+  assert.equal(await meter.reserve('website-chat-answer', ANSWER_PRICE), undefined);
+  await meter.releaseReservation();
+  assert.equal((await s.billing.pool(s.actor)).usedCredits, 1, 'a failed refund must not silently drop the debit');
+  assert.equal((await s.repo.assistantLedger('2026-01-01')).filter(row => row.actionClass === 'refund').length, 0);
+  failRefunds = false;
+  await meter.releaseReservation();
+  await meter.releaseReservation();
+  s.repo.commitAssistantLedger = commit;
+  assert.equal((await s.billing.pool(s.actor)).usedCredits, 0);
+  const rows = await s.repo.assistantLedger('2026-01-01');
+  const refunds = rows.filter(row => row.actionClass === 'refund');
+  assert.equal(refunds.length, 1);
+  const answer = rows.find(row => row.actionClass === 'answer')!;
+  assert.equal(refunds[0].id, `${answer.id}-refund`);
+  assert.ok(refundIds.length >= 2 && refundIds.every(id => id === refunds[0].id), 'every retry carries the same refund id');
+  assert.equal(await meter.finish(), 0);
+});
+
+test('#284: a refund released after a paid renewal supersedes its cycle lands in the current cycle exactly once', async () => {
+  const s = await setup();
+  await s.plan({stripeSubscriptionId: 'sub_A', paidPeriodStart: '2026-01-01', paidPeriodEnd: '2026-02-01'});
+  await s.repo.saveAssistantCycle({id: '2026-01-01', tenantId: 'A', cycleStart: '2026-01-01', cycleEnd: '2026-02-01', billedUserCount: 1, allotmentCredits: 1, topUpCredits: 0, version: 1}, 0);
+  const shopper = {tenantId: s.actor.tenantId, userId: 'website-chat', role: 'staff' as const};
+  const meter = await s.billing.siteChatMeter(shopper);
+  assert.ok(meter?.reserve && meter.releaseReservation);
+  assert.equal(await meter.reserve('website-chat-answer', ANSWER_PRICE), undefined);
+  // Renewal: the January paid cycle is superseded before the turn settles.
+  await s.plan({paidPeriodStart: '2026-02-01', paidPeriodEnd: '2026-03-01'});
+  await s.repo.saveAssistantCycle({id: '2026-02-01', tenantId: 'A', cycleStart: '2026-02-01', cycleEnd: '2026-03-01', billedUserCount: 1, allotmentCredits: 1, topUpCredits: 0, version: 1}, 0);
+  await meter.releaseReservation();
+  await meter.releaseReservation();
+  const january = await s.repo.assistantLedger('2026-01-01');
+  assert.deepEqual(january.map(row => row.actionClass), ['answer'], 'no refund is posted to the superseded cycle');
+  const february = await s.repo.assistantLedger('2026-02-01');
+  const refunds = february.filter(row => row.actionClass === 'refund');
+  assert.equal(refunds.length, 1);
+  assert.equal(refunds[0].id, `${january[0].id}-refund`);
+  assert.equal(refunds[0].credits, -1);
+  assert.equal((await s.billing.pool(s.actor)).usedCredits, -1, 'the current pool is credited exactly once');
+});
+
 test('concurrent site chat meters admit exactly one turn for the last credit', async () => {
   const {billing, actor, plan, balance} = await setup();
   await plan(); await balance(1);
