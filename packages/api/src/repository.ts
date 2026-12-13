@@ -200,6 +200,22 @@ export function migrationHistoryEntry({rows, columns: _columns, ...report}: Migr
   return {...report, totalRows: rows.length};
 }
 
+// Count the separate report, epoch, history, migration event, record/event
+// pairs, vehicle guards and all maintained indexes. Inlining saves one slot.
+export function migrationItemCount(records: MigrationRecord[], guards: number) {
+  const groups = new Set<Vehicle['status']>();
+  let equity = 0, leadEpoch = 0;
+  for (const record of records) {
+    if (!('kind' in record)) {
+      if (record.status !== 'sold') groups.add(record.status);
+    } else {
+      if (record.kind === 'lead' || record.kind === 'customer') leadEpoch = 1;
+      if (record.kind === 'lead' || (record.kind === 'deal' && record.status === 'sold')) equity++;
+    }
+  }
+  return 4 + 2 * records.length + guards + groups.size + equity + leadEpoch;
+}
+
 export function assertMigrationCommit(tenantId: string, {report, event, writes, guards}: MigrationCommit): void {
   assertScope(tenantId, report, event);
   requireId(report.id);
@@ -228,9 +244,9 @@ export function assertMigrationCommit(tenantId: string, {report, event, writes, 
   // Every imported open deal must be guarded: an unguarded deal write is
   // exactly the race this field exists to close.
   if (guarded.size !== dealVehicleIds.size) throw new Error('Invalid migration guard');
-  // The Dynamo transaction holds 4 fixed items plus a record and an event
-  // per write plus one condition check per guard, capped at 100 items.
-  if (guards.length && 4 + 2 * writes.length + guards.length > 100) throw new Error('Invalid migration batch');
+  // Preserve the guarded deal batch limit. Other batches can inline the report.
+  const limit = guards.length ? 100 : 101;
+  if (migrationItemCount(writes.map(w => w.record), guards.length) > limit) throw new Error('Invalid migration batch');
 }
 
 export interface VehicleWrite { record: Vehicle; expectedVersion: number; event: OutboxEvent }

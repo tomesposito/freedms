@@ -1,4 +1,4 @@
-import { equityMining } from './equity-mining.js';
+import { equityMining, soldCandidate, type SoldCandidate, type EquityPointerKind } from './equity-mining.js';
 import { assembleFeedRun, splitFeedRun, type FeedDestinationSnapshot } from './feed-snapshot.js';
 import type { MigrationImport } from '@freedms/shared';
 import { type VehicleQuery, compareStock, publicSearch, assertMigrationCommit, migrationHistoryEntry } from './repository.js';
@@ -19,7 +19,10 @@ import type { Customer, CrmEntity, Deal, Lead, RepairOrder, ServiceAppointment, 
 import { assertBillingLink, type AssistantBillingLink, assertAssistantCommit, assertAssistantPlan, assertAssistantWaitlist, assertAssistantWaitlistRemoved, assertAssistantCycle, assertAssistantLedger, assertMcpGrant, assertIdea, assertMfa, assertWebhookEndpoint, assertFeedConfig, assertVehicleWrites, assertCrmWrites, assertEvent, assertScope, matches, commandSearchSelection, vehiclePage, leadPage, countLeads, serviceBoardKinds, serviceBoardSelection, salesReportSelection, forecastSelection, accountingBalanceSelection, type ForecastRows, type LeadPage, type RepositoryFactory, type TenantRepository } from './repository.js';
 import { ApiError, conflict, requireId, requireCycleStart } from './errors.js';
 const forecastKinds = new Set<CrmEntity['kind']>(['deal', 'service-appointment', 'part', 'parts-sale', 'repair-order']);
-interface State { billingLink?: AssistantBillingLink; stripeReceipts: Set<string>; assistantPlan?: AssistantPlan; assistantWaitlist?: AssistantWaitlistEntry; assistantCycles: Map<string, AssistantCycle>; assistantLedger: Map<string, AssistantLedgerEntry>; mcpGrants: Map<string, McpGrant>; mcpRegistrations: Map<string, McpRegistration>; mcpAttempts: Map<string, {bucket: number; count: number}>; siteChatAttempts?: {bucket: number; count: number}; ideas: Map<string, Idea>; accessRequests: Map<string, AccessRequest>; leadPageEpoch: number; leadPageCache: Map<string, LeadPage>; accountingEpoch: number; accountingCache: Map<string, AccountBalance[]>; forecastEpoch: number; forecastCache: Map<string, ForecastRows>; serviceBoardEpoch: number; mfa: Map<string, MfaRecord>; webhookEndpoints: Map<string, WebhookEndpoint>; webhookDeliveries: Map<string, WebhookDelivery>; feedConfig?: FeedConfig; feedPointers: Map<string, {runId: string; createdAt: string; fingerprint: string}>; feedRuns: Map<string, FeedRun>; feedDestinations: Map<string, Map<FeedDestinationSnapshot['destination'], FeedDestinationSnapshot>>; imports: Map<string, InventoryImport>; migrations: Map<string, MigrationImport>; migrationVersion: number; analytics: Map<string, AnalyticsRecord>; usage: Map<string, QuickEntryUsage>; crm: Map<string, CrmEntity>; crmByKind: Map<CrmEntity['kind'], Map<string, CrmEntity>>; partNumbers: Map<string, string>; tenant?: Tenant; users: Map<string, User>; memberships: Map<string, Membership>; vehicles: Map<string, Vehicle>; availableByStock: string[]; byStatus: Map<Vehicle['status'], Set<string>>; events: Map<string, OutboxEvent>; eventIds: string[]; eventOffsets: Map<string, number> }
+interface State {
+  equitySold: Map<string, SoldCandidate>;
+  equityPointers: Map<EquityPointerKind, Map<string, Set<string>>>;
+  billingLink?: AssistantBillingLink; stripeReceipts: Set<string>; assistantPlan?: AssistantPlan; assistantWaitlist?: AssistantWaitlistEntry; assistantCycles: Map<string, AssistantCycle>; assistantLedger: Map<string, AssistantLedgerEntry>; mcpGrants: Map<string, McpGrant>; mcpRegistrations: Map<string, McpRegistration>; mcpAttempts: Map<string, {bucket: number; count: number}>; siteChatAttempts?: {bucket: number; count: number}; ideas: Map<string, Idea>; accessRequests: Map<string, AccessRequest>; leadPageEpoch: number; leadPageCache: Map<string, LeadPage>; accountingEpoch: number; accountingCache: Map<string, AccountBalance[]>; forecastEpoch: number; forecastCache: Map<string, ForecastRows>; serviceBoardEpoch: number; mfa: Map<string, MfaRecord>; webhookEndpoints: Map<string, WebhookEndpoint>; webhookDeliveries: Map<string, WebhookDelivery>; feedConfig?: FeedConfig; feedPointers: Map<string, {runId: string; createdAt: string; fingerprint: string}>; feedRuns: Map<string, FeedRun>; feedDestinations: Map<string, Map<FeedDestinationSnapshot['destination'], FeedDestinationSnapshot>>; imports: Map<string, InventoryImport>; migrations: Map<string, MigrationImport>; migrationVersion: number; analytics: Map<string, AnalyticsRecord>; usage: Map<string, QuickEntryUsage>; crm: Map<string, CrmEntity>; crmByKind: Map<CrmEntity['kind'], Map<string, CrmEntity>>; partNumbers: Map<string, string>; tenant?: Tenant; users: Map<string, User>; memberships: Map<string, Membership>; vehicles: Map<string, Vehicle>; availableByStock: string[]; byStatus: Map<Vehicle['status'], Set<string>>; events: Map<string, OutboxEvent>; eventIds: string[]; eventOffsets: Map<string, number> }
 export class MemoryRepositories implements RepositoryFactory {
   private states = new Map<string, State>();
   private webhookDrainCursors = new Map<string, string>();
@@ -75,7 +78,7 @@ export class MemoryRepositories implements RepositoryFactory {
   forTenant(tenantId: string): TenantRepository {
     requireId(tenantId);
     let state = this.states.get(tenantId);
-    if (!state) { state = {stripeReceipts: new Set(), assistantCycles: new Map(), assistantLedger: new Map(), mcpGrants: new Map(), mcpRegistrations: new Map(), mcpAttempts: new Map(), ideas: new Map(), accessRequests: new Map(), leadPageEpoch: 0, leadPageCache: new Map(), accountingEpoch: 0, accountingCache: new Map(), forecastEpoch: 0, forecastCache: new Map(), serviceBoardEpoch: 0, mfa: new Map(), webhookEndpoints: new Map(), webhookDeliveries: new Map(), feedPointers: new Map(), feedRuns: new Map(), feedDestinations: new Map(), imports: new Map(), migrations: new Map(), migrationVersion: 0, analytics: new Map(), usage: new Map(), crm: new Map(), crmByKind: new Map(), partNumbers: new Map(), users: new Map(), memberships: new Map(), vehicles: new Map(), availableByStock: [], byStatus: new Map(), events: new Map(), eventIds: [], eventOffsets: new Map()}; this.states.set(tenantId, state); }
+    if (!state) { state = {equitySold: new Map(), equityPointers: new Map(), stripeReceipts: new Set(), assistantCycles: new Map(), assistantLedger: new Map(), mcpGrants: new Map(), mcpRegistrations: new Map(), mcpAttempts: new Map(), ideas: new Map(), accessRequests: new Map(), leadPageEpoch: 0, leadPageCache: new Map(), accountingEpoch: 0, accountingCache: new Map(), forecastEpoch: 0, forecastCache: new Map(), serviceBoardEpoch: 0, mfa: new Map(), webhookEndpoints: new Map(), webhookDeliveries: new Map(), feedPointers: new Map(), feedRuns: new Map(), feedDestinations: new Map(), imports: new Map(), migrations: new Map(), migrationVersion: 0, analytics: new Map(), usage: new Map(), crm: new Map(), crmByKind: new Map(), partNumbers: new Map(), users: new Map(), memberships: new Map(), vehicles: new Map(), availableByStock: [], byStatus: new Map(), events: new Map(), eventIds: [], eventOffsets: new Map()}; this.states.set(tenantId, state); }
     const s = state;
     // Keep search in stock order at write time so even an empty query stops at the limit.
     const stockPosition = (v: Vehicle) => {
@@ -112,10 +115,32 @@ export class MemoryRepositories implements RepositoryFactory {
       }
       s.events.set(event.id, structuredClone(event));
     };
+    function* equityDetails<K extends EquityPointerKind>(kind: K, customers: Iterable<string>) {
+      const pointers = s.equityPointers.get(kind), bucket = s.crmByKind.get(kind);
+      for (const customer of customers) {
+        for (const id of pointers?.get(customer) ?? []) yield bucket!.get(id) as Extract<CrmEntity, {kind: K}>;
+      }
+    }
     const storeCrm = (record: CrmEntity) => {
       const stored = structuredClone(record);
       let bucket = s.crmByKind.get(record.kind);
       if (!bucket) { bucket = new Map(); s.crmByKind.set(record.kind, bucket); }
+      if (stored.kind === 'deal') {
+        if (stored.status === 'sold') s.equitySold.set(stored.id, soldCandidate(stored));
+        else s.equitySold.delete(stored.id);
+      } else if (stored.kind === 'lead' || stored.kind === 'repair-order' || stored.kind === 'service-appointment') {
+        const old = bucket.get(stored.id) as Lead | RepairOrder | ServiceAppointment | undefined;
+        const pointers = s.equityPointers.get(stored.kind) ?? new Map<string, Set<string>>();
+        s.equityPointers.set(stored.kind, pointers);
+        if (old && old.customerId !== stored.customerId) {
+          const previous = pointers.get(old.customerId);
+          previous?.delete(stored.id);
+          if (!previous?.size) pointers.delete(old.customerId);
+        }
+        const ids = pointers.get(stored.customerId) ?? new Set<string>();
+        ids.add(stored.id);
+        pointers.set(stored.customerId, ids);
+      }
       // Both maps share the stored clone; replacing a key preserves insertion order.
       s.crm.set(`${record.kind}#${record.id}`, stored);
       bucket.set(record.id, stored);
@@ -449,11 +474,12 @@ export class MemoryRepositories implements RepositoryFactory {
         return structuredClone(page);
       },
       equityMining: async query => structuredClone(await equityMining(query, {
-        deals: (s.crmByKind.get('deal')?.values() ?? []) as Iterable<Deal>,
-        leads: (s.crmByKind.get('lead')?.values() ?? []) as Iterable<Lead>,
-        repairOrders: (s.crmByKind.get('repair-order')?.values() ?? []) as Iterable<RepairOrder>,
-        appointments: (s.crmByKind.get('service-appointment')?.values() ?? []) as Iterable<ServiceAppointment>,
-        customer: async id => s.crmByKind.get('customer')?.get(id) as Customer | undefined,
+        customers: (s.crmByKind.get('customer')?.values() ?? []) as Iterable<Customer>,
+        sold: s.equitySold,
+        leads: ids => equityDetails('lead', ids),
+        repairOrders: ids => equityDetails('repair-order', ids),
+        appointments: ids => equityDetails('service-appointment', ids),
+        deal: async id => s.crmByKind.get('deal')?.get(id) as Deal | undefined,
         vehicle: async id => s.vehicles.get(id),
       })),
       crmList: async kind => structuredClone([...(s.crmByKind.get(kind)?.values() ?? [])]) as never,

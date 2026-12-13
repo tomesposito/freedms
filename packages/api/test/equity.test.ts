@@ -1,6 +1,7 @@
 import {readFileSync} from 'node:fs';
-import {GetCommand, QueryCommand, type DynamoDBDocumentClient} from '@aws-sdk/lib-dynamodb';
+import {GetCommand, QueryCommand, PutCommand, TransactWriteCommand, type DynamoDBDocumentClient} from '@aws-sdk/lib-dynamodb';
 import {DynamoRepositories} from '../src/dynamo.js';
+import type {MigrationCommit} from '../src/repository.js';
 import {crm} from '../src/crm.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -287,6 +288,71 @@ test('indexed joins return the exact payload for repeat customers with several d
   assert.equal(searched.declinedTotal, 0); assert.equal(searched.summary.soldDeals, 3);
 });
 
+function equityDynamo(partitions: Map<string, Map<string, unknown>>, pageSize = 1) {
+  const reads = {pk: 'TENANT#A', failWrite: '', gets: [] as string[], queries: [] as string[]};
+  const dynamo = new DynamoRepositories('table', {send: async (command: GetCommand | QueryCommand | PutCommand | TransactWriteCommand) => {
+    const rows = partitions.get(reads.pk)!;
+    if (command instanceof TransactWriteCommand) {
+      const items = command.input.TransactItems!;
+      assert.ok(items.length <= 100);
+      for (const {Put, Delete, ConditionCheck} of items) {
+        const key = (Put?.Item ?? Delete?.Key ?? ConditionCheck?.Key)!;
+        assert.equal(key.PK, reads.pk);
+        if (Put && key.SK === reads.failWrite) throw new Error('index write failed');
+        if (ConditionCheck && key.SK.startsWith('VEHICLE#')) continue;
+        if (ConditionCheck) {
+          assert.equal((rows.get(key.SK) as CrmEntity).version, ConditionCheck.ExpressionAttributeValues![':v']);
+        } else if (Delete) rows.delete(key.SK);
+        else rows.set(key.SK, key.data);
+      }
+      return {};
+    }
+    if (command instanceof PutCommand) {
+      const {PK, SK, data} = command.input.Item!;
+      assert.equal(PK, reads.pk);
+      assert.equal(SK, 'EQUITY-INDEX#ready');
+      assert.equal(data, true);
+      rows.set(SK, data);
+      return {};
+    }
+    assert.equal(command.input.ConsistentRead, true);
+    if (command instanceof GetCommand) {
+      const {PK, SK} = command.input.Key!;
+      assert.equal(PK, reads.pk);
+      assert.match(SK, /^(EQUITY-INDEX|VEHICLE|DEAL|LEAD|REPAIR-ORDER|SERVICE-APPOINTMENT|LEADLIST|SERVICEBOARD)#/);
+      reads.gets.push(SK);
+      return rows.has(SK) ? {Item: {data: rows.get(SK)}} : {};
+    }
+    assert.ok(command instanceof QueryCommand);
+    const input = command.input;
+    assert.equal(input.KeyConditionExpression, 'PK = :pk AND begins_with(SK, :prefix)');
+    const {':pk': PK, ':prefix': prefix} = input.ExpressionAttributeValues!;
+    assert.equal(PK, reads.pk);
+    assert.equal(input.Limit, 100);
+    assert.equal(input.FilterExpression, undefined);
+    reads.queries.push(prefix);
+    if (!prefix.startsWith('EQUITY-') && prefix !== 'CUSTOMER#') {
+      assert.equal(rows.has('EQUITY-INDEX#ready'), false);
+      assert.match(prefix, /^(DEAL|LEAD|REPAIR-ORDER|SERVICE-APPOINTMENT)#$/);
+      assert.ok(input.ProjectionExpression);
+    }
+    const keys = [...rows.keys()].filter(key => key.startsWith(prefix)).sort();
+    const offset = input.ExclusiveStartKey ? keys.indexOf(input.ExclusiveStartKey.SK) + 1 : 0;
+    if (input.ExclusiveStartKey) {
+      assert.equal(input.ExclusiveStartKey.PK, reads.pk);
+      assert.ok(offset > 0);
+    }
+    const fields = input.ProjectionExpression?.split(', ').map(path => input.ExpressionAttributeNames![path.split('.')[1]]);
+    if (prefix === 'CUSTOMER#') assert.deepEqual(fields, ['id', 'tenantId', 'name', 'consent']);
+    const Items = keys.slice(offset, offset + pageSize).map(SK => {
+      const row = rows.get(SK) as Record<string, unknown>;
+      return fields ? {data: Object.fromEntries(fields.map(field => [field, row[field]]))} : {SK, data: row};
+    });
+    return {Items, LastEvaluatedKey: offset + pageSize < keys.length ? {PK, SK: keys[offset + pageSize - 1]} : undefined};
+  }} as unknown as DynamoDBDocumentClient);
+  return {reads, dynamo};
+}
+
 test('equity payload matches the stage-1 golden byte for byte', async () => {
   const {repositories, save, deal, vehicle, lead} = await setup();
   const date = '2021-06-01T12:00:00.000Z';
@@ -311,8 +377,8 @@ test('equity payload matches the stage-1 golden byte for byte', async () => {
     await save({id, tenantId: 'A', version: 1, createdAt: date, updatedAt: date, kind: 'service-appointment', customerId: 'customer', vehicleId: 'vehicle', status, scheduledStart} as ServiceAppointment);
   }
   // Use the same seeded records as offline Dynamo rows, with a cursor after
-  // every evaluated item, including items excluded by a filter.
-  const partitions = new Map<string, Map<string, CrmEntity | Vehicle>>();
+  // every evaluated item, including the projected backfill pages.
+  const partitions = new Map<string, Map<string, unknown>>();
   for (const tenantId of ['A', 'B']) {
     const repo = repositories.forTenant(tenantId);
     const rows = new Map();
@@ -322,44 +388,11 @@ test('equity payload matches the stage-1 golden byte for byte', async () => {
     for (const row of await repo.list({})) rows.set(`VEHICLE#${row.id}`, row);
     partitions.set(`TENANT#${tenantId}`, rows);
   }
-  let expectedPK: string;
-  let filteredPages = 0;
-  const dynamo = new DynamoRepositories('table', {send: async (command: GetCommand | QueryCommand) => {
-    assert.equal(command.input.ConsistentRead, true);
-    if (command instanceof GetCommand) {
-      const {PK, SK} = command.input.Key!;
-      assert.equal(PK, expectedPK);
-      assert.match(SK, /^(CUSTOMER|VEHICLE)#/);
-      const data = partitions.get(PK)!.get(SK);
-      return data ? {Item: {data}} : {};
-    }
-    assert.ok(command instanceof QueryCommand);
-    assert.equal(command.input.KeyConditionExpression, 'PK = :pk AND begins_with(SK, :prefix)');
-    const {':pk': PK, ':prefix': prefix, ':status': status} = command.input.ExpressionAttributeValues!;
-    assert.equal(PK, expectedPK);
-    assert.ok(command.input.Limit && command.input.Limit <= 100);
-    assert.match(prefix, /^(DEAL|LEAD|REPAIR-ORDER|SERVICE-APPOINTMENT)#$/);
-    const rows = partitions.get(PK)!;
-    const keys = [...rows.keys()].filter(key => key.startsWith(prefix)).sort();
-    const offset = command.input.ExclusiveStartKey ? keys.indexOf(command.input.ExclusiveStartKey.SK) + 1 : 0;
-    if (command.input.ExclusiveStartKey) {
-      assert.equal(command.input.ExclusiveStartKey.PK, expectedPK);
-      assert.ok(offset > 0);
-    }
-    const SK = keys[offset];
-    if (!SK) return {};
-    const row = rows.get(SK)!;
-    const rowStatus = 'status' in row ? row.status : undefined;
-    const matches = !status || (status === 'sold' ? rowStatus === status : rowStatus !== status);
-    const fields = command.input.ProjectionExpression?.split(', ').map(path => command.input.ExpressionAttributeNames![path.split('.')[1]]);
-    const data = fields ? Object.fromEntries(fields.map(field => [field, (row as unknown as Record<string, unknown>)[field]])) : row;
-    if (!matches) filteredPages++;
-    return {Items: matches ? [{data}] : [], ...(offset + 1 < keys.length ? {LastEvaluatedKey: {PK, SK}} : {})};
-  }} as unknown as DynamoDBDocumentClient);
+  const {reads, dynamo} = equityDynamo(partitions);
   for (const [label, tenantId, search] of [['all', 'A', undefined], ['match', 'A', 'jAM'], ['miss', 'A', 'private'], ['other', 'B', undefined]] as const) {
     const fixture = new URL(`./fixtures/equity-stage1-${label === 'match' ? 'all' : label}.json`, import.meta.url);
     const body = readFileSync(fixture, 'utf8');
-    expectedPK = `TENANT#${tenantId}`;
+    reads.pk = `TENANT#${tenantId}`;
     for (const factory of [repositories, dynamo]) {
       const result = await crm({method: 'GET', path: '/equity-mining', query: search ? {search} : undefined},
         {tenantId, userId: `user${tenantId}`, role: 'staff'}, factory.forTenant(tenantId), now);
@@ -367,5 +400,133 @@ test('equity payload matches the stage-1 golden byte for byte', async () => {
       assert.equal(result.body, body, `${factory.constructor.name}: ${label}`);
     }
   }
-  assert.ok(filteredPages > 0);
+  assert.ok(reads.queries.includes('EQUITY-SOLD#'));
+  assert.ok(reads.queries.includes('EQUITY-BY-CUSTOMER#customer#LEAD#'));
+  assert.ok(reads.gets.includes('DEAL#old'));
+  assert.ok(!reads.gets.includes('DEAL#working') && !reads.gets.includes('DEAL#orphan'));
+  for (const rows of partitions.values()) assert.equal(rows.get('EQUITY-INDEX#ready'), true);
+});
+
+test('ready equity index reads details only for the match across 201 sold customers', async () => {
+  const {repositories, vehicle, lead, deal} = await setup();
+  const customer = (await repositories.forTenant('A').crmGet('customer', lead.customerId))!;
+  const sold = await deal('template');
+  const rows = new Map<string, unknown>();
+  for (let i = 0; i <= 200; i++) {
+    const customerId = `c${i}`, vehicleId = `v${i}`, leadId = `l${i}`;
+    const base = {tenantId: 'A', version: 1, customerId, vehicleId, createdAt: '2025-01-01T00:00:00Z'};
+    rows.set('CUSTOMER#' + customerId, {...customer, id: customerId, name: i ? 'Other' : 'Jamie'});
+    rows.set('VEHICLE#' + vehicleId, {...vehicle, id: vehicleId});
+    rows.set('LEAD#' + leadId, {...lead, id: leadId, customerId});
+    rows.set(`DEAL#d${i}`, {...sold, id: `d${i}`, customerId, vehicleId, leadId});
+    rows.set(`REPAIR-ORDER#r${i}`, {...base, id: `r${i}`, vehicleDescription: 'Civic',
+      recommendations: [{id: 'rec', status: 'declined', description: 'Service', estimatedPriceCents: 15000}]});
+    rows.set(`SERVICE-APPOINTMENT#a${i}`, {...base, id: `a${i}`, status: 'scheduled', scheduledStart: '2026-09-01T12:00:00Z'});
+  }
+  const {reads, dynamo} = equityDynamo(new Map([['TENANT#A', rows]]), 100);
+  const repo = dynamo.forTenant('A');
+  const warm = await repo.equityMining({search: 'jam', now});
+  for (const prefix of ['DEAL#', 'LEAD#', 'REPAIR-ORDER#', 'SERVICE-APPOINTMENT#']) {
+    assert.equal(reads.queries.filter(q => q === prefix).length, 3);
+  }
+  reads.queries.length = reads.gets.length = 0;
+  const result = await repo.equityMining({search: 'jam', now});
+  assert.deepEqual(result, warm);
+  assert.deepEqual(result.summary, {soldDeals: 201, oldestSaleMonths: 44});
+  assert.equal(result.declinedTotal, 1);
+  assert.equal(result.declinedWork[0].leadId, 'l0');
+  assert.deepEqual(result.data.map(row => row.dealId), ['d0']);
+  assert.equal(result.counts.servicedRecently, 1);
+  assert.deepEqual(reads.queries, ['CUSTOMER#', 'CUSTOMER#', 'CUSTOMER#', 'EQUITY-SOLD#', 'EQUITY-SOLD#', 'EQUITY-SOLD#',
+    'EQUITY-BY-CUSTOMER#c0#REPAIR-ORDER#', 'EQUITY-BY-CUSTOMER#c0#SERVICE-APPOINTMENT#', 'EQUITY-BY-CUSTOMER#c0#LEAD#']);
+  assert.deepEqual(reads.gets, ['EQUITY-INDEX#ready', 'REPAIR-ORDER#r0', 'SERVICE-APPOINTMENT#a0', 'LEAD#l0', 'DEAL#d0', 'VEHICLE#v0']);
+});
+
+test('equity indexes follow sold transitions, customer moves and migration creates in both repositories', async () => {
+  const {repositories, vehicle, lead, deal} = await setup();
+  const customer = (await repositories.forTenant('A').crmGet('customer', lead.customerId))!;
+  const sold = await deal('sale', {customerId: 'one', leadId: 'linked'});
+  const rows = new Map<string, unknown>([['EQUITY-INDEX#ready', true], ['VEHICLE#' + vehicle.id, vehicle]]);
+  const {dynamo} = equityDynamo(new Map([['TENANT#A', rows]]));
+  for (const factory of [new MemoryRepositories(), dynamo]) {
+    const repo = factory.forTenant('A');
+    const event = {id: 'vehicle', actorId: 'userA', tenantId: 'A', aggregateId: vehicle.id, aggregateVersion: 1,
+      occurredAt: now.toISOString(), deliveryStatus: 'pending' as const, type: 'vehicle.created' as const};
+    if (factory instanceof MemoryRepositories) await repo.create(vehicle, event);
+    const save = async (record: CrmEntity) => repo.crmWrite([{record, expectedVersion: record.version - 1,
+      event: {...event, id: record.id + record.version, aggregateId: record.id, aggregateVersion: record.version,
+        type: `${record.kind}.${record.version === 1 ? 'created' : 'updated'}` as 'lead.created'}}]);
+    await save({...customer, id: 'one', name: 'First'});
+    await save({...customer, id: 'two', name: 'Second'});
+    const linked = {...lead, id: 'linked', customerId: 'one'};
+    const totals = {count: 2};
+    await repo.commitMigration({expectedVersion: 0, guards: [{vehicleId: vehicle.id, expectedVersion: vehicle.version}],
+      report: {id: 'import', tenantId: 'A', actorId: 'userA', createdAt: now.toISOString(), entity: 'deals', rows: [], columns: [], expected: totals, actual: totals},
+      event: {...event, id: 'import', aggregateId: 'import', type: 'migration.imported'},
+      writes: [{record: linked, event: {...event, id: linked.id, aggregateId: linked.id, type: 'lead.created'}},
+        {record: sold, event: {...event, id: sold.id, aggregateId: sold.id, type: 'deal.created'}}]});
+    const mine = (search = '') => repo.equityMining({now, search});
+    assert.equal((await mine()).data[0].leadId, 'linked');
+    await save({...sold, status: 'working', version: 2});
+    assert.equal((await mine()).summary.soldDeals, 0);
+    await save({...sold, version: 3});
+    assert.equal((await mine()).summary.soldDeals, 1);
+    const base = {tenantId: 'A', version: 1, customerId: 'one', vehicleId: vehicle.id, createdAt: '2025-01-01T00:00:00Z'};
+    const ro = {...base, kind: 'repair-order', id: 'ro', recommendations: [{id: 'rec', status: 'pending'}]} as RepairOrder;
+    const appt = {...base, kind: 'service-appointment', id: 'appt', status: 'scheduled', scheduledStart: base.createdAt} as ServiceAppointment;
+    await save(ro);
+    await save(appt);
+    assert.equal((await mine()).data[0].service.visitsSinceSale, 2);
+    for (const record of [linked, ro, appt]) {
+      await save({...record, customerId: 'two', version: 2});
+      if (factory === dynamo) {
+        const suffix = `#${record.kind.toUpperCase()}#${record.id}`;
+        assert.ok(!rows.has('EQUITY-BY-CUSTOMER#one' + suffix));
+        assert.deepEqual(rows.get('EQUITY-BY-CUSTOMER#two' + suffix), {id: record.id});
+      }
+    }
+    const first = await mine('first');
+    assert.equal(first.data[0].leadId, null);
+    assert.equal(first.data[0].service.visitsSinceSale, 0);
+    assert.equal(first.declinedTotal, 0);
+    assert.equal((await mine('second')).declinedWork[0].leadId, 'linked');
+  }
+});
+
+test('a failed backfill leaves equity unready and the next call rebuilds it', async () => {
+  const {deal, lead} = await setup();
+  const rows = new Map<string, unknown>([['DEAL#sale', await deal('sale')], ['LEAD#' + lead.id, lead]]);
+  const {reads, dynamo} = equityDynamo(new Map([['TENANT#A', rows]]));
+  const repo = dynamo.forTenant('A');
+  reads.failWrite = `EQUITY-BY-CUSTOMER#${lead.customerId}#LEAD#${lead.id}`;
+  await assert.rejects(repo.equityMining({now, search: ''}), /index write failed/);
+  assert.ok(rows.has('EQUITY-SOLD#sale'));
+  assert.ok(!rows.has('EQUITY-INDEX#ready'));
+  assert.ok(!reads.queries.includes('CUSTOMER#'));
+  reads.failWrite = '';
+  await repo.equityMining({now, search: ''});
+  assert.equal(rows.get('EQUITY-INDEX#ready'), true);
+  assert.equal(reads.queries.filter(prefix => prefix === 'DEAL#').length, 2);
+});
+
+test('lead imports fit 32 records and their pointers in a single 100-item transaction', async () => {
+  const {lead} = await setup();
+  const rows = new Map<string, unknown>();
+  const {dynamo} = equityDynamo(new Map([['TENANT#A', rows]]));
+  const event = {id: 'import', actorId: 'userA', tenantId: 'A', aggregateId: 'import', aggregateVersion: 1,
+    occurredAt: now.toISOString(), deliveryStatus: 'pending' as const, type: 'migration.imported' as const};
+  function batch(count: number): MigrationCommit {
+    return {event, expectedVersion: 0, guards: [],
+      report: {id: 'import', tenantId: 'A', actorId: 'userA', createdAt: now.toISOString(), entity: 'leads',
+        rows: [], columns: [], expected: {count}, actual: {count}},
+      writes: Array.from({length: count}, (_, i) => ({record: {...lead, id: 'l' + i},
+        event: {...event, id: 'event' + i, aggregateId: 'l' + i, type: 'lead.created'}}))};
+  }
+  for (const factory of [new MemoryRepositories(), dynamo]) {
+    const repo = factory.forTenant('A');
+    await assert.rejects(repo.commitMigration(batch(33)), /Invalid migration batch/);
+    await repo.commitMigration(batch(32));
+  }
+  assert.equal(rows.size, 100);
+  assert.equal([...rows.keys()].filter(key => key.startsWith('EQUITY-BY-CUSTOMER#')).length, 32);
 });

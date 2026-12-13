@@ -58,24 +58,24 @@ export function addOwnershipMonths(value: string, months: number): string {
   const end = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
   date.setUTCDate(Math.min(day, end)); return date.toISOString();
 }
-export function saleDate(deal: Deal): string {
+export function saleDate(deal: Pick<Deal, 'history' | 'updatedAt'>): string {
   return deal.history.filter(h => h.status === 'sold').map(h => h.timestamp).sort().at(-1) ?? deal.updatedAt;
 }
 export function ownershipLead(deal: Deal, leads: Lead[]): Lead | undefined {
   const candidates = leads.filter(l => l.customerId === deal.customerId);
   return candidates.find(l => l.id === deal.leadId) ?? candidates.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))[0];
 }
-function wholeOwnershipMonths(sold: string, now: Date) {
+export function ownershipMonthsForSaleDate(sold: string, now: Date) {
   const date = new Date(sold);
   let monthsOwned = Math.max(0, (now.getUTCFullYear() - date.getUTCFullYear()) * 12 + now.getUTCMonth() - date.getUTCMonth());
   if (monthsOwned && Date.parse(addOwnershipMonths(sold, monthsOwned)) > now.getTime()) monthsOwned--;
   return monthsOwned;
 }
 export function ownershipMonths(deal: Deal, now: Date) {
-  return wholeOwnershipMonths(saleDate(deal), now);
+  return ownershipMonthsForSaleDate(saleDate(deal), now);
 }
 export function ownershipSignals(deal: Deal, vehicle: Vehicle | undefined, now: Date) {
-  const sold = saleDate(deal), monthsOwned = wholeOwnershipMonths(sold, now);
+  const sold = saleDate(deal), monthsOwned = ownershipMonthsForSaleDate(sold, now);
   // Age uses the current UTC year, not the sale year. No odometer is recorded.
   const vehicleAgeYears = vehicle ? Math.max(0, now.getUTCFullYear() - vehicle.year) : null;
   const p = deal.pencils.find(p => p.id === deal.workingPencilId);

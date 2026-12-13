@@ -8,7 +8,7 @@ import { choice, customerInput, normalizedPhone, source, stage } from './crm-val
 import { ApiError, missing, requireId } from './errors.js';
 import { parseBody, response, type ApiRequest } from './handler.js';
 import { IMPORT_BODY_LIMIT, parseImportCsv, previewInventory } from './import.js';
-import type { MigrationRecord, MigrationVehicleGuard, TenantRepository } from './repository.js';
+import { migrationItemCount, type MigrationRecord, type MigrationVehicleGuard, type TenantRepository } from './repository.js';
 import { dollarCents, invalid, object, onlyKeys, text, vin } from './validation.js';
 import { enterRecon, reconTemplateSteps } from './recon.js';
 import type { VinDecoder } from './vin.js';
@@ -237,6 +237,10 @@ async function prepare(entity: MigrationEntity, body: Record<string, unknown>, p
     }
   }
   actual.count = records.length;
+  // One customer pointer per lead. The report can share the history item.
+  if (entity === 'leads' && migrationItemCount(records, 0) > 101) {
+    throw invalid('This leads file is too large to approve safely in one batch. Split the CSV into smaller files.');
+  }
   // DynamoDB caps a transaction at 100 items: epoch, report, history and the
   // migration event (4) plus a record and event per row (2 each) plus one
   // condition check per guarded vehicle. Reject a deals batch that cannot be

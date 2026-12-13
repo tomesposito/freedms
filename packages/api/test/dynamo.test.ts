@@ -61,8 +61,8 @@ test('Dynamo CRM reads remain partition-bound and customer/lead/event writes for
   const writes = [{record: customer, expectedVersion: 0, event: {...event, id: 'ec', aggregateId: 'c', type: 'customer.created' as const}}, {record: lead, expectedVersion: 0, event: {...event, id: 'el', aggregateId: 'l', type: 'lead.created' as const}}];
   await repo.crmWrite(writes);
   const transaction = commands.at(-1) as TransactWriteCommand;
-  assert.equal(transaction.input.TransactItems?.length, 5);
-  assert.deepEqual(transaction.input.TransactItems?.map(i => i.Put?.Item?.SK), ['LEADLIST#EPOCH', 'CUSTOMER#c', 'EVENT#ec', 'LEAD#l', 'EVENT#el']);
+  assert.equal(transaction.input.TransactItems?.length, 6);
+  assert.deepEqual(transaction.input.TransactItems?.map(i => i.Put?.Item?.SK), ['EQUITY-BY-CUSTOMER#c#LEAD#l', 'LEADLIST#EPOCH', 'CUSTOMER#c', 'EVENT#ec', 'LEAD#l', 'EVENT#el']);
   assert.ok(transaction.input.TransactItems?.every(i => i.Put?.Item?.PK === 'TENANT#A' && i.Put?.ConditionExpression === 'attribute_not_exists(PK)'));
   await repo.crmWrite([{...writes[1], record: {...lead, version: 2}, expectedVersion: 1, event: {...writes[1].event, aggregateVersion: 2, type: 'lead.updated'}}]);
   const update = commands.at(-1) as TransactWriteCommand;
@@ -92,9 +92,9 @@ test('Dynamo desking/settings use scoped keys and mixed sold writes are one cond
   const vehicles = [{record: {...vehicle, version: 2, status: 'sold' as const}, expectedVersion: 1, event: {...event, id: 'ev', aggregateVersion: 2, type: 'vehicle.updated' as const}}];
   await repo.crmWrite(writes, vehicles);
   const items = (commands.at(-1) as TransactWriteCommand).input.TransactItems!;
-  assert.equal(items.length, 8); assert.ok(items.every(i => (i.Put?.Item ?? i.Delete?.Key)?.PK === 'TENANT#A'));
+  assert.equal(items.length, 10); assert.ok(items.every(i => (i.Put?.Item ?? i.Delete?.Key)?.PK === 'TENANT#A'));
   assert.ok(items.some(i => i.Delete?.Key?.SK.startsWith('AVAILABLE#')));
-  assert.deepEqual(items.filter(i => i.Put && !i.Put.Item?.SK.startsWith('EVENT#')).map(i => i.Put?.ExpressionAttributeValues?.[':v']), [undefined, 1, 2, 1]);
+  assert.deepEqual(items.filter(i => i.Put && !i.Put.Item?.SK.startsWith('EVENT#')).map(i => i.Put?.ExpressionAttributeValues?.[':v']), [undefined, undefined, undefined, 1, 2, 1]);
   const count = commands.length;
   await assert.rejects(repo.crmWrite([{...settingsWrite, record: {...settings, tenantId: 'B'}}]), /scope/);
   await assert.rejects(repo.crmWrite(writes, [{...vehicles[0], record: {...vehicles[0].record, tenantId: 'B'}}]), /scope/);
@@ -303,7 +303,7 @@ test('Dynamo service epoch uses a consistent Get and one conditional Put in the 
     stored = version;
     await repo.crmWrite([boardOrder,{...boardOrder,id:'second'}].map(record=>({record,expectedVersion:0,event:{...event,id:`event-${record.id}`,aggregateId:record.id,type:'repair-order.created'}})));
     const items = (commands.at(-1) as TransactWriteCommand).input.TransactItems!;
-    assert.equal(items.length,5);
+    assert.equal(items.length,7);
     const epochs = items.filter(i=>i.Put?.Item?.SK==='SERVICEBOARD#EPOCH');
     assert.equal(epochs.length,1);
     assert.deepEqual(epochs[0].Put?.Item,{PK:'TENANT#A',SK:'SERVICEBOARD#EPOCH',data:{version:(version ?? 0)+1}});
@@ -314,7 +314,7 @@ test('Dynamo service epoch uses a consistent Get and one conditional Put in the 
   const lead: import('@freedms/shared').Lead = {kind:'lead',id:'lead',tenantId:'A',version:1,createdAt:vehicle.createdAt,updatedAt:vehicle.updatedAt,customerId:'c',vehicleId:null,vehicleDescription:'',source:'walk-in',sourceDetail:'',stage:'new',assigneeId:null,followUps:[],activities:[]};
   await repo.crmWrite([{record:lead,expectedVersion:0,event:{...event,aggregateId:lead.id,type:'lead.created'}}]);
   assert.equal(commands.length,2);
-  assert.deepEqual((commands[1] as TransactWriteCommand).input.TransactItems?.map(i=>i.Put?.Item?.SK),['LEADLIST#EPOCH','LEAD#lead','EVENT#e']);
+  assert.deepEqual((commands[1] as TransactWriteCommand).input.TransactItems?.map(i=>i.Put?.Item?.SK),['EQUITY-BY-CUSTOMER#c#LEAD#lead','LEADLIST#EPOCH','LEAD#lead','EVENT#e']);
 });
 
 test('Dynamo sales read filters each deal page before advancing, including empty pages', async () => {

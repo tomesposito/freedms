@@ -1,7 +1,7 @@
-import { equityMining, type EquityLead, type EquityRepairOrder, type EquityAppointment } from './equity-mining.js';
+import { equityMining, soldCandidate, type EquityPointerKind, type EquityCustomer, type EquityDeal, type SoldCandidate } from './equity-mining.js';
 import { assembleFeedRun, splitFeedRun, type FeedDestinationSnapshot } from './feed-snapshot.js';
 import type { MigrationImport, MigrationHistory } from '@freedms/shared';
-import { compareStock, publicSearch, assertMigrationCommit, migrationHistoryEntry } from './repository.js';
+import { compareStock, publicSearch, assertMigrationCommit, migrationItemCount, migrationHistoryEntry } from './repository.js';
 import { WEBHOOK_DRAIN_PAGE_SIZE, webhookCandidates, type WebhookDrainScope } from './repository.js';
 import { assertAssistantBalance } from './assistant-settlement.js';
 import type { AssistantPlan, AssistantCycle, AssistantLedgerEntry, AssistantWaitlistEntry } from '@freedms/shared';
@@ -20,6 +20,18 @@ import type { Customer, Deal, Lead, CrmEntity, User, Membership, OutboxEvent, Te
 import { assertBillingLink, type AssistantBillingLink, assertAssistantCommit, assertAssistantPlan, assertAssistantWaitlist, assertAssistantWaitlistRemoved, assertAssistantCycle, assertAssistantLedger, assertMcpGrant, assertIdea, assertMfa, assertWebhookEndpoint, assertFeedConfig, assertVehicleWrites, assertCrmWrites, assertEvent, assertScope, matches, commandSearchSelection, vehiclePage, leadPage, countLeads, serviceBoardKinds, serviceBoardSelection, salesReportSelection, forecastSelection, accountingBalanceSelection, type VehicleQuery, type LeadPage, type RepositoryFactory, type TenantRepository } from './repository.js';
 import { ApiError, conflict, requireId, requireCycleStart } from './errors.js';
 type Status = Vehicle['status'];
+const equityMarker = 'EQUITY-INDEX#ready';
+const soldPrefix = 'EQUITY-SOLD#';
+const pointerKinds = ['lead', 'repair-order', 'service-appointment'] as const;
+const pointerPrefix = (kind: EquityPointerKind, customerId: string) =>
+  `EQUITY-BY-CUSTOMER#${requireId(customerId)}#${kind.toUpperCase()}#`;
+type PointerRecord = Pick<Lead, 'id' | 'tenantId' | 'version' | 'customerId'> & {kind: EquityPointerKind};
+type IndexedRecord = (EquityDeal & {kind: 'deal'}) | PointerRecord;
+function equityRow(record: IndexedRecord) {
+  if (record.kind === 'deal') return record.status === 'sold'
+    ? {SK: soldPrefix + record.id, data: soldCandidate(record)} : undefined;
+  return {SK: pointerPrefix(record.kind, record.customerId) + record.id, data: {id: record.id}};
+}
 const statusMarker = 'STATUS-INDEX#ready';
 const prefixFor = (status: Status) => status === 'available' ? 'AVAILABLE#' : `STATUS#${status}#`;
 const refsField = (status: Status) => status === 'available' ? 'availableRefs' : status === 'reserved' ? 'reservedRefs' : 'reconRefs';
@@ -42,6 +54,56 @@ export class DynamoRepositories implements RepositoryFactory {
   private leadPageCache = new Map<string, LeadPage>();
   // Opt in at hosted entrypoints; legacy repository consumers retain their row layout.
   constructor(private table: string, private client = DynamoDBDocumentClient.from(new DynamoDBClient({})), private subjectBindings = false) {}
+  private equityBackfills = new Map<string, Promise<void>>();
+  private async *equityRows<T>(PK: string, prefix: string, fields: (keyof T & string)[] = []) {
+    const names: Record<string, string> = {'#data': 'data'};
+    const projection = fields.map((field, i) => {
+      names[`#field${i}`] = field;
+      return `#data.#field${i}`;
+    }).join(', ');
+    let cursor: Record<string, unknown> | undefined;
+    do {
+      const page = await this.client.send(new QueryCommand({TableName: this.table,
+        KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
+        ExpressionAttributeValues: {':pk': PK, ':prefix': prefix},
+        ...(projection ? {ProjectionExpression: projection, ExpressionAttributeNames: names} : {}),
+        Limit: 100, ConsistentRead: true, ExclusiveStartKey: cursor}));
+      for (const item of page.Items ?? []) yield {SK: item.SK as string, data: item.data as T};
+      cursor = page.LastEvaluatedKey;
+    } while (cursor);
+  }
+  private async ensureEquityIndex(tenantId: string, PK: string) {
+    const TableName = this.table;
+    const marker = await this.client.send(new GetCommand({TableName, Key: {PK, SK: equityMarker}, ConsistentRead: true}));
+    if (marker.Item?.data) return;
+    const write = async (record: IndexedRecord) => {
+      assertScope(tenantId, record);
+      const row = equityRow(record);
+      if (!row) return;
+      // A concurrent CRM edit maintains its own row. Never resurrect an old pointer or sale.
+      try {
+        await this.client.send(new TransactWriteCommand({TransactItems: [
+          {ConditionCheck: {TableName, Key: {PK, SK: `${record.kind.toUpperCase()}#${record.id}`},
+            ConditionExpression: '#d.#v = :v', ExpressionAttributeNames: {'#d': 'data', '#v': 'version'},
+            ExpressionAttributeValues: {':v': record.version}}},
+          {Put: {TableName, Item: {PK, ...row}}}
+        ]}));
+      } catch (error) {
+        if (!(error instanceof Error && error.name === 'TransactionCanceledException' &&
+          (error as {CancellationReasons?: {Code?: string}[]}).CancellationReasons?.[0]?.Code === 'ConditionalCheckFailed')) throw error;
+      }
+    };
+    for await (const {data} of this.equityRows<EquityDeal>(PK, 'DEAL#',
+      ['id', 'tenantId', 'version', 'status', 'customerId', 'leadId', 'vehicleId', 'updatedAt', 'history'])) {
+      await write({...data, kind: 'deal'});
+    }
+    for (const kind of pointerKinds) {
+      for await (const {data} of this.equityRows<PointerRecord>(PK, kind.toUpperCase() + '#', ['id', 'tenantId', 'version', 'customerId'])) {
+        await write({...data, kind});
+      }
+    }
+    await this.client.send(new PutCommand({TableName, Item: {PK, SK: equityMarker, data: true}}));
+  }
   private backfills = new Map<string, Promise<void>>();
   // Keep the operator entrypoint. Concurrent requests on this instance share
   // the same build. Across instances conditional writes make retries safe.
@@ -758,12 +820,17 @@ export class DynamoRepositories implements RepositoryFactory {
           groups.get(record.status)!.push(statusRef(record));
         }
         const metadata = Object.fromEntries([...groups].map(([status, refs]) => [refsField(status), refs.sort(compareRefs)]));
-        // 47 vehicles + events use 94 slots. With three groups, keep the report
-        // alongside the history summary so the transaction still fits in 100.
-        const inlineReport = 4 + 2 * writes.length + groups.size > 100;
+        const equity = writes.flatMap(({record}) => {
+          if (!('kind' in record) || record.kind === 'customer') return [];
+          const row = equityRow(record);
+          return row ? [put(row.SK, row.data)] : [];
+        });
+        // Store the report alongside history for full batches (47 vehicles or 32 leads).
+        const inlineReport = migrationItemCount(writes.map(w => w.record), guards.length) > 100;
         if (inlineReport) Object.assign(metadata, {report});
         const items = [
           ...guardChecks,
+          ...equity,
           ...[...groups].map(([status, refs]) => put(groupKey(status, refs, report.id), refs)),
           epochPut('MIGRATION#EPOCH', expectedVersion),
           ...(inlineReport ? [] : [put(`MIGRATION-REPORT#${report.id}`, report)]),
@@ -976,48 +1043,42 @@ export class DynamoRepositories implements RepositoryFactory {
         if (this.leadPageCache.size > 4) this.leadPageCache.delete(this.leadPageCache.keys().next().value!);
         return structuredClone(page);
       },
-      equityMining: query => {
-        const client = this.client, table = this.table;
-        // The primary keys have no status, customer, or date component.
-        // These queries still evaluate the tenant's matching kind prefixes.
-        async function* rows<T extends {tenantId: string}>(
-          prefix: string, fields: readonly (keyof T & string)[], status?: {operator: '=' | '<>'; value: string},
-        ) {
-          const names: Record<string, string> = {'#data': 'data'};
-          const projection = fields.map((field, i) => {
-            const alias = `#field${i}`;
-            names[alias] = field;
-            return `#data.${alias}`;
-          }).join(', ');
-          if (status) names['#status'] = 'status';
-          let cursor: Record<string, unknown> | undefined;
-          do {
-            const result = await client.send(new QueryCommand({TableName: table,
-              KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
-              ExpressionAttributeNames: names,
-              ExpressionAttributeValues: {':pk': PK, ':prefix': prefix, ...(status ? {':status': status.value} : {})},
-              ...(projection ? {ProjectionExpression: projection} : {}),
-              ...(status ? {FilterExpression: `#data.#status ${status.operator} :status`} : {}),
-              Limit: 100, ConsistentRead: true, ExclusiveStartKey: cursor}));
-            for (const item of result.Items ?? []) {
-              const row = item.data as T;
-              assertScope(tenantId, row);
-              yield row;
-            }
-            cursor = result.LastEvaluatedKey;
-          } while (cursor);
+      equityMining: async query => {
+        let pending = this.equityBackfills.get(PK);
+        if (!pending) {
+          pending = this.ensureEquityIndex(tenantId, PK).finally(() => this.equityBackfills.delete(PK));
+          this.equityBackfills.set(PK, pending);
+        }
+        await pending;
+        const rows = this.equityRows.bind(this);
+        async function* customers() {
+          for await (const {data} of rows<EquityCustomer>(PK, 'CUSTOMER#', ['id', 'tenantId', 'name', 'consent'])) {
+            assertScope(tenantId, data);
+            yield data;
+          }
+        }
+        async function* sold(): AsyncGenerator<[string, SoldCandidate]> {
+          for await (const {SK, data} of rows<SoldCandidate>(PK, soldPrefix)) yield [SK.slice(soldPrefix.length), data];
         }
         const scopedGet = async <T extends {tenantId: string}>(prefix: string, id: string) => {
           const row = await get<T>(`${prefix}#${requireId(id)}`);
           if (row) assertScope(tenantId, row);
           return row;
         };
+        async function* details<K extends EquityPointerKind>(kind: K, ids: Iterable<string>) {
+          for (const customerId of ids) {
+            for await (const {data} of rows<{id: string}>(PK, pointerPrefix(kind, customerId))) {
+              const record = await scopedGet<Extract<CrmEntity, {kind: EquityPointerKind}> & {kind: K}>(kind.toUpperCase(), data.id);
+              if (record?.customerId === customerId) yield record;
+            }
+          }
+        }
         return equityMining(query, {
-          deals: rows<Deal>('DEAL#', [], {operator: '=', value: 'sold'}),
-          leads: rows<EquityLead>('LEAD#', ['id', 'tenantId', 'customerId', 'createdAt']),
-          repairOrders: rows<EquityRepairOrder>('REPAIR-ORDER#', ['id', 'tenantId', 'customerId', 'createdAt', 'vehicleId', 'vehicleDescription', 'recommendations']),
-          appointments: rows<EquityAppointment>('SERVICE-APPOINTMENT#', ['tenantId', 'customerId', 'vehicleId', 'status', 'scheduledStart'], {operator: '<>', value: 'no-show'}),
-          customer: id => scopedGet<Customer>('CUSTOMER', id),
+          customers: customers(), sold: sold(),
+          leads: ids => details('lead', ids),
+          repairOrders: ids => details('repair-order', ids),
+          appointments: ids => details('service-appointment', ids),
+          deal: id => scopedGet<Deal>('DEAL', id),
           vehicle: id => scopedGet<Vehicle>('VEHICLE', id),
         });
       },
@@ -1026,8 +1087,16 @@ export class DynamoRepositories implements RepositoryFactory {
       crmWrite: async (writes, vehicles = []) => {
         assertVehicleWrites(tenantId, vehicles, writes);
         assertCrmWrites(tenantId, writes);
-        // Reserve part numbers in the same transaction, including concurrent creates/renames.
         const reservations: NonNullable<TransactWriteCommandInput['TransactItems']> = [];
+        for (const {record, expectedVersion} of writes) {
+          if (record.kind !== 'deal' && record.kind !== 'lead' && record.kind !== 'repair-order' && record.kind !== 'service-appointment') continue;
+          const old = expectedVersion ? await get<IndexedRecord>(`${record.kind.toUpperCase()}#${requireId(record.id)}`) : undefined;
+          const row = equityRow(record);
+          if (row) reservations.push(expectedVersion ? {Put: {TableName: this.table, Item: {PK, ...row}}} : put(row.SK, row.data));
+          const previous = old && equityRow(old);
+          if (previous && previous.SK !== row?.SK) reservations.push(remove(previous.SK));
+        }
+        // Reserve part numbers in the same transaction, including concurrent creates/renames.
         for (const {record, expectedVersion} of writes) if (record.kind === 'part') {
           const old = expectedVersion ? await get<Extract<CrmEntity, {kind: 'part'}>>(`PART#${record.id}`) : undefined;
           if (!old || old.partNumber !== record.partNumber) {
@@ -1085,9 +1154,11 @@ export class DynamoRepositories implements RepositoryFactory {
             ExpressionAttributeNames: {'#d': 'data', '#t': 'tenantId', '#e': 'expiresAt'},
             ExpressionAttributeValues: {':tenant': tenantId, ':now': record.updatedAt}}});
         }
-        await transact([...slugItems, ...reservations, ...vehicles.flatMap(({record, expectedVersion, event}) => [put(`VEHICLE#${requireId(record.id)}`, record, '#d.#v = :v', expectedVersion), eventPut(event)]), ...writes.flatMap(({record, expectedVersion, event}) => [
+        const items = [...slugItems, ...reservations, ...vehicles.flatMap(({record, expectedVersion, event}) => [put(`VEHICLE#${requireId(record.id)}`, record, '#d.#v = :v', expectedVersion), eventPut(event)]), ...writes.flatMap(({record, expectedVersion, event}) => [
           put(`${record.kind.toUpperCase()}#${requireId(record.id)}`, record,
-            expectedVersion ? '#d.#v = :v' : 'attribute_not_exists(PK)', expectedVersion || undefined), eventPut(event)])]);
+            expectedVersion ? '#d.#v = :v' : 'attribute_not_exists(PK)', expectedVersion || undefined), eventPut(event)])];
+        if (items.length > 100) throw new Error('Invalid CRM transaction');
+        await transact(items);
       },
       membership: id => get<Membership>(`MEMBER#${requireId(id)}`),
       tenant: () => get<Tenant>('PROFILE'),
@@ -1122,7 +1193,7 @@ export class DynamoRepositories implements RepositoryFactory {
         if (acceptance) assertCrmWrites(tenantId, [acceptance]);
         assertScope(tenantId, membership); assertEvent(tenantId, 1, event, 'tenant.created');
         if (tenant.id !== tenantId || membership.userId !== user.id) throw new Error('Invalid provisioning scope');
-        await transact([...(this.subjectBindings ? [subjectPut(user.id)] : []), put('PROFILE', tenant), put(statusMarker, true), put(`USER#${requireId(user.id)}`, user), put(`MEMBER#${user.id}`, membership), eventPut(event), ...(acceptance ? [put(`${acceptance.record.kind.toUpperCase()}#${acceptance.record.id}`, acceptance.record), eventPut(acceptance.event)] : [])]);
+        await transact([...(this.subjectBindings ? [subjectPut(user.id)] : []), put('PROFILE', tenant), put(statusMarker, true), put(equityMarker, true), put(`USER#${requireId(user.id)}`, user), put(`MEMBER#${user.id}`, membership), eventPut(event), ...(acceptance ? [put(`${acceptance.record.kind.toUpperCase()}#${acceptance.record.id}`, acceptance.record), eventPut(acceptance.event)] : [])]);
       }
     };
   }
