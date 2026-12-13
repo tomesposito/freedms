@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AuthClaims } from '@freedms/shared';
 import { BedrockAssistantProvider, UnconfiguredAssistantProvider, assistantModelsFromEnv, assistantProviderFromEnv, type AssistantMessage, type AssistantProvider } from '../src/assistant-provider.js';
-import { ASSISTANT_TURN_BUDGET_MS, ASSISTANT_SETTLEMENT_RESERVE_MS, assistantToolSpecs, runAssistant } from '../src/assistant.js';
+import { ASSISTANT_TURN_BUDGET_MS, ASSISTANT_SETTLEMENT_RESERVE_MS, assistantToolSpecs, mutationEvidence, runAssistant, unsupportedMutationClaim } from '../src/assistant.js';
 import { createHandler } from '../src/handler.js';
 import { MemoryRepositories } from '../src/memory.js';
 import { executeTool } from '../src/mcp/execute.js';
@@ -328,6 +328,469 @@ test('guard regressions from re-review: specific object wins, and-claims, single
   const provider = new ScriptedProvider([call('create_vehicle', vehicle), reply('I updated the record for the customer.')]), s = await setup(provider);
   const unrelated = JSON.parse((await s.chat()).body).data;
   assert.match(unrelated.reply, /Part of my draft answer/);
+});
+test('price claims must match mutation evidence: same vehicle, a set price, the stated amount (#288)', async () => {
+  const s = await setup(new UnconfiguredAssistantProvider());
+  const mk = async (stockNumber: string, listPrice: number) => {
+    const created = await s.handle({method: 'POST', path: '/vehicles', claims, body: JSON.stringify({...vehicle, stockNumber, listPrice})});
+    return JSON.parse(created.body).data as {id: string; version: number};
+  };
+  const carA = await mk('STOCK-98', 100000), carB = await mk('STOCK-99', 120000);
+  const update = (target: {id: string; version: number}, stockNumber: string, listPrice: number, mileage: number | null) =>
+    call('update_vehicle', {...vehicle, stockNumber, listPrice, mileage, id: target.id, version: target.version});
+  const run = (steps: AssistantMessage[]) => runAssistant(user, new ScriptedProvider(steps), claims, s.handle);
+  // A real price cut on a different vehicle does not support the claim.
+  const other = await run([update(carB, 'STOCK-99', 80000, null), reply('I updated the price on STOCK-98 to $800.')]);
+  assert.match(other.reply, /Part of my draft answer/);
+  // A mileage-only update on the named vehicle does not support a price
+  // claim stating a new amount the write never set.
+  const mileage = await run([update(carA, 'STOCK-98', 100000, 42000), reply('I reduced the price on STOCK-98 to $800.')]);
+  assert.match(mileage.reply, /Part of my draft answer/);
+  // The stated amount must equal the price the write actually set (carA is now at version 2).
+  const wrongAmount = await run([update({...carA, version: 2}, 'STOCK-98', 90000, 42000), reply('I updated the price on STOCK-98 to $800.')]);
+  assert.match(wrongAmount.reply, /Part of my draft answer/);
+  // Same vehicle, same amount: the claim passes (carA is now at version 3).
+  const matching = await run([update({...carA, version: 3}, 'STOCK-98', 80000, 42000), reply('I updated the price on STOCK-98 to $800.')]);
+  assert.equal(matching.reply, 'I updated the price on STOCK-98 to $800.');
+  // A discount claim naming a vehicle is likewise bound to that vehicle's
+  // evidence: a price write on STOCK-99 (now at version 2) proves nothing
+  // about STOCK-98.
+  const discount = await run([update({...carB, version: 2}, 'STOCK-99', 70000, null), reply('I approved a $200 discount on STOCK-98.')]);
+  assert.match(discount.reply, /Part of my draft answer/);
+});
+test('set_working_pencil sets no price and cannot support a price claim (#288)', async () => {
+  const stub = async () => ({statusCode: 200, headers: {}, body: JSON.stringify({data: {id: 'deal-1', vehicleId: 'veh-1', vehicle: {stockNumber: 'STOCK-98'}, pencils: [{id: 'p1', price: 80000}], workingPencilId: 'p1'}})});
+  const result = await runAssistant(user, new ScriptedProvider([call('set_working_pencil', {id: 'deal-1', version: 1, pencilId: 'p1'}), reply('I updated the price on STOCK-98 to $800.')]), claims, stub);
+  assert.match(result.reply, /Part of my draft answer/);
+});
+test('evidence matching edge cases from review: numeric stocks, split clauses, two cars, from/to amounts (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const ev = (stockNumbers: string[], prices: number[]) => [{tool: 'update_vehicle', ids: [] as string[], stockNumbers, prices}];
+  // A numeric stock number named in the claim must match that car's evidence.
+  assert.equal(unsupportedMutationClaim('I updated the price on stock 1042 to $800.', writes, ev(['1043'], [80000])), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on stock 1042 to $800.', writes, ev(['1042'], [80000])), false);
+  // A vehicle named in its own comma clause still binds the claim.
+  assert.equal(unsupportedMutationClaim('For STOCK-98, I updated the price to $800.', writes, ev(['STOCK-99'], [80000])), true);
+  assert.equal(unsupportedMutationClaim('For STOCK-98, I updated the price to $800.', writes, ev(['STOCK-98'], [80000])), false);
+  // A claim naming two cars needs a price-setting write on each.
+  assert.equal(unsupportedMutationClaim('I updated the price on STOCK-98 and STOCK-99 to $800.', writes, ev(['STOCK-98'], [80000])), true);
+  // "from $1,000 to $800": the $800 result must match, not the $1,000 start.
+  assert.equal(unsupportedMutationClaim('I reduced the price on STOCK-98 from $1,000 to $800.', writes, ev(['STOCK-98'], [100000])), true);
+  assert.equal(unsupportedMutationClaim('I reduced the price on STOCK-98 from $1,000 to $800.', writes, ev(['STOCK-98'], [80000])), false);
+});
+test('evidence matching variants from re-review: per-car amounts, reversed clauses, comma from/to, model names (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const both = [{tool: 'update_vehicle', ids: [] as string[], stockNumbers: ['STOCK-98'], prices: [90000]},
+    {tool: 'update_vehicle', ids: [] as string[], stockNumbers: ['STOCK-99'], prices: [80000]}];
+  // One amount stated for two cars binds each car to that amount.
+  assert.equal(unsupportedMutationClaim('I updated the price on STOCK-98 and STOCK-99 to $800.', writes, both), true);
+  const bothAt800 = both.map(entry => ({...entry, prices: [80000]}));
+  assert.equal(unsupportedMutationClaim('I updated the price on STOCK-98 and STOCK-99 to $800.', writes, bothAt800), false);
+  // Two clauses with their prices swapped against the writes do not pass.
+  assert.equal(unsupportedMutationClaim('For STOCK-98, I updated the price to $900, and for STOCK-99, I updated the price to $800.', writes,
+    [{tool: 'update_vehicle', ids: [] as string[], stockNumbers: ['STOCK-98'], prices: [80000]},
+     {tool: 'update_vehicle', ids: [] as string[], stockNumbers: ['STOCK-99'], prices: [90000]}]), true);
+  // "from $1,000, to $800" split by a comma still binds the $800 result.
+  const one = [{tool: 'update_vehicle', ids: [] as string[], stockNumbers: ['STOCK-98'], prices: [100000]}];
+  assert.equal(unsupportedMutationClaim('I reduced the price on STOCK-98 from $1,000, to $800.', writes, one), true);
+  assert.equal(unsupportedMutationClaim('I reduced the price on STOCK-98 from $1,000, to $800.', writes,
+    [{tool: 'update_vehicle', ids: [] as string[], stockNumbers: ['STOCK-98'], prices: [80000]}]), false);
+  // A model name is not a stock number: the claim binds stock 1042 only.
+  assert.equal(unsupportedMutationClaim('I updated the price on the Ford F-150 (stock 1042) to $800.', writes,
+    [{tool: 'update_vehicle', ids: [] as string[], stockNumbers: ['1042'], prices: [80000]}]), false);
+});
+test('evidence matching, third review round: bound amounts, continuations, merged deferrals, model names (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const ev = (stockNumbers: string[], prices: number[]) => [{tool: 'update_vehicle', ids: [] as string[], stockNumbers, prices}];
+  // Each car's stated price binds to that car, not to the group.
+  const pair = [...ev(['STOCK-98'], [80000]), ...ev(['STOCK-99'], [80000])];
+  assert.equal(unsupportedMutationClaim('I updated the price on STOCK-98 to $800 and STOCK-99 to $900.', writes, pair), true);
+  const pairRight = [...ev(['STOCK-98'], [80000]), ...ev(['STOCK-99'], [90000])];
+  assert.equal(unsupportedMutationClaim('I updated the price on STOCK-98 to $800 and STOCK-99 to $900.', writes, pairRight), false);
+  // A comma continuation naming another car and price is a claim about it.
+  assert.equal(unsupportedMutationClaim('I updated the price on STOCK-98 to $800, and STOCK-99 to $900.', writes, ev(['STOCK-98'], [80000])), true);
+  // A deferred two-car "from" claim keeps both cars.
+  assert.equal(unsupportedMutationClaim('I reduced the price on STOCK-98 and STOCK-99 from $1,000, to $800.', writes, ev(['STOCK-98'], [80000])), true);
+  const bothCut = [...ev(['STOCK-98'], [80000]), ...ev(['STOCK-99'], [80000])];
+  assert.equal(unsupportedMutationClaim('I reduced the price on STOCK-98 and STOCK-99 from $1,000, to $800.', writes, bothCut), false);
+  // CX-5 is a model, not a stock number; the claim binds stock 1042 only.
+  assert.equal(unsupportedMutationClaim('I updated the price on the Mazda CX-5 (stock 1042) to $800.', writes, ev(['1042'], [80000])), false);
+  // "$800" is money even when an unrelated write touched a car stocked "800".
+  const with800 = [...ev(['STOCK-98'], [80000]), ...ev(['800'], [50000])];
+  assert.equal(unsupportedMutationClaim('I updated the price on STOCK-98 to $800.', writes, with800), false);
+  // A bare stock number after "on" binds like a named one.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800.', writes, ev(['1043'], [80000])), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800.', writes, ev(['1042'], [80000])), false);
+});
+test('evidence matching, fourth review round: bare stock lists, excused clauses never continue a claim (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const ev = (stockNumbers: string[], prices: number[]) => [{tool: 'update_vehicle', ids: [] as string[], stockNumbers, prices}];
+  // A second bare stock number in the list binds like the first.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 and 1043 to $800.', writes, ev(['1042'], [80000])), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, and 1043 to $900.', writes, ev(['1042'], [80000])), true);
+  // A question or a negation about another car is not a claim about it:
+  // the supported STOCK-98 claim carries the whole answer.
+  assert.equal(unsupportedMutationClaim('I updated the price on STOCK-98 to $800, would you like me to change STOCK-99 to $900?', writes, ev(['STOCK-98'], [80000])), false);
+  assert.equal(unsupportedMutationClaim('I updated the price on STOCK-98 to $800, but I didn\'t change the price on STOCK-99 to $900.', writes, ev(['STOCK-98'], [80000])), false);
+});
+test('evidence matching, fifth review round: short stocks, comma lists, claims spanning live segments (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const ev = (stockNumbers: string[], prices: number[]) => [{tool: 'update_vehicle', ids: [] as string[], stockNumbers, prices}];
+  // Two-digit bare stock numbers bind like longer ones.
+  assert.equal(unsupportedMutationClaim('I updated the price on 98 and 99 to $800.', writes, ev(['98'], [80000])), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on 98 to $800, and 99 to $900.', writes, ev(['98'], [80000])), true);
+  // A comma-separated list is judged whole: the middle car needs evidence.
+  const list = [...ev(['1042'], [80000]), ...ev(['1044'], [80000])];
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042, 1043, and 1044 to $800.', writes, list), true);
+  const listFull = [...list, ...ev(['1043'], [80000])];
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042, 1043, and 1044 to $800.', writes, listFull), false);
+  // A claim spanning the live segments binds both cars even when a later
+  // segment is excused; the excused segment itself makes no claim.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 and 1043 to $800 and didn\'t change 1045.', writes, ev(['1042'], [80000])), true);
+});
+test('evidence matching, sixth review round: shared trailing prices and longer lists (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const ev = (stockNumbers: string[], prices: number[]) => [{tool: 'update_vehicle', ids: [] as string[], stockNumbers, prices}];
+  // A shared trailing price binds every car in the list, not just the last.
+  const shared = [...ev(['1042'], [90000]), ...ev(['1043'], [90000]), ...ev(['1044'], [80000])];
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042, 1043, and 1044 to $800.', writes, shared), true);
+  // A four-car list is judged whole, in bare numbers and in STOCK- tokens.
+  const four = [...ev(['1042'], [80000]), ...ev(['1043'], [80000]), ...ev(['1045'], [80000])];
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042, 1043, 1044, and 1045 to $800.', writes, four), true);
+  const stockList = [...ev(['STOCK-98'], [80000]), ...ev(['STOCK-100'], [80000])];
+  assert.equal(unsupportedMutationClaim('I updated the price on STOCK-98, STOCK-99, and STOCK-100 to $800.', writes, stockList), true);
+  // A live continuation beside an excused segment still binds its car.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, and 1043 to $900 and didn\'t change 1045.', writes, ev(['1042'], [80000])), true);
+});
+test('evidence matching, seventh review round: no Oxford comma, split from/to lists, resolved shared prices (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const ev = (stockNumbers: string[], prices: number[]) => [{tool: 'update_vehicle', ids: [] as string[], stockNumbers, prices}];
+  // A list without an Oxford comma still binds its last car.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042, 1043 and 1044 to $800.', writes,
+    [...ev(['1042'], [80000]), ...ev(['1043'], [80000])]), true);
+  // A split from/to over a list binds every car at the resulting price.
+  assert.equal(unsupportedMutationClaim('I reduced the price on 1042, 1043, and 1044 from $1,000, to $800.', writes,
+    [...ev(['1042'], [80000]), ...ev(['1043'], [80000])]), true);
+  const allCut = [...ev(['1042'], [80000]), ...ev(['1043'], [80000]), ...ev(['1044'], [80000])];
+  assert.equal(unsupportedMutationClaim('I reduced the price on 1042, 1043, and 1044 from $1,000, to $800.', writes, allCut), false);
+  // Once a shared price resolves a list, the next continuation stands alone.
+  const sequence = [...allCut, ...ev(['1045'], [90000])];
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042, 1043, and 1044 to $800, and 1045 to $900.', writes, sequence), false);
+});
+test('evidence matching, eighth review round: trailing price clauses, keyword lists, large amounts (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const ev = (stockNumbers: string[], prices: number[]) => [{tool: 'update_vehicle', ids: [] as string[], stockNumbers, prices}];
+  // A trailing price-only clause binds the whole list before it.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042, 1043 and 1044, to $800.', writes, ev(['1042'], [70000])), true);
+  // "stock" before every list item still binds the middle car.
+  assert.equal(unsupportedMutationClaim('I updated the price on stock 1042, stock 1043, and stock 1044 to $800.', writes,
+    [...ev(['1042'], [80000]), ...ev(['1044'], [80000])]), true);
+  // A thousands separator is money, not a stock number.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, and 1043 to $18,000.', writes,
+    [...ev(['1042'], [80000]), ...ev(['1043'], [1800000])]), false);
+  // Two prices in one continuation clause bind per car, comma or not.
+  const four = [...ev(['1042'], [80000]), ...ev(['1043'], [80000]), ...ev(['1044'], [80000]), ...ev(['1045'], [90000])];
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042, 1043, and 1044 to $800 and 1045 to $900.', writes, four), false);
+});
+test('evidence matching, ninth review round: keyword lists accumulate, shared continuation prices, resolved stocks (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const ev = (stockNumbers: string[], prices: number[]) => [{tool: 'update_vehicle', ids: [] as string[], stockNumbers, prices}];
+  // A keyword list across four comma clauses binds every car.
+  const keywordList = [...ev(['1042'], [80000]), ...ev(['1044'], [80000]), ...ev(['1045'], [80000])];
+  assert.equal(unsupportedMutationClaim('I updated the price on stock 1042, stock 1043, stock 1044, and stock 1045 to $800.', writes, keywordList), true);
+  // A continuation price binds every car named since the previous price.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, 1043 to $900 and 1044 and 1045 to $950.', writes,
+    [...ev(['1042'], [80000]), ...ev(['1043'], [90000]), ...ev(['1044'], [90000]), ...ev(['1045'], [95000])]), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, 1043 to $900 and 1044 and 1045 to $950.', writes,
+    [...ev(['1042'], [80000]), ...ev(['1043'], [90000]), ...ev(['1044'], [95000]), ...ev(['1045'], [95000])]), false);
+  // A car priced by its own clause's joined claim is not inherited by the
+  // next continuation.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 and 1043 to $800, and 1044 to $900.', writes,
+    [...ev(['1042'], [80000]), ...ev(['1043'], [80000]), ...ev(['1044'], [90000])]), false);
+});
+test('evidence matching, tenth review round: dangling continuation cars, deferred claims take their own price (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const ev = (stockNumbers: string[], prices: number[]) => [{tool: 'update_vehicle', ids: [] as string[], stockNumbers, prices}];
+  // Cars left dangling at a clause break take the next clause's price.
+  const dangle = 'I updated the price on 1042 to $800, 1043 to $900 and 1044, 1045 and 1046 to $950.';
+  assert.equal(unsupportedMutationClaim(dangle, writes,
+    [...ev(['1042'], [80000]), ...ev(['1043'], [90000]), ...ev(['1044'], [90000]), ...ev(['1045'], [95000]), ...ev(['1046'], [95000])]), true);
+  assert.equal(unsupportedMutationClaim(dangle, writes,
+    [...ev(['1042'], [80000]), ...ev(['1043'], [90000]), ...ev(['1044'], [95000]), ...ev(['1045'], [95000]), ...ev(['1046'], [95000])]), false);
+  // A deferred claim flushed by a clause with two prices takes only its
+  // own: the second price belongs to the continuation car.
+  const split = 'I reduced the price on 1042 from $1,000, to $800 and 1043 to $900.';
+  assert.equal(unsupportedMutationClaim(split, writes, [...ev(['1042'], [90000]), ...ev(['1043'], [90000])]), true);
+  assert.equal(unsupportedMutationClaim(split, writes, [...ev(['1042'], [80000]), ...ev(['1043'], [90000])]), false);
+});
+test('evidence matching, eleventh review round: own-price claims never defer, dangling cars, continuation models (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const ev = (stockNumbers: string[], prices: number[]) => [{tool: 'update_vehicle', ids: [] as string[], stockNumbers, prices}];
+  const E = (entries: [string, number][]) => entries.map(([stock, price]) => ({tool: 'update_vehicle', ids: [] as string[], stockNumbers: [stock], prices: [price]}));
+  // A car named after an amount dangles into the next clause's price.
+  const open = 'I updated the price on 1042 to $800 and 1043, 1044 and 1045 to $900.';
+  assert.equal(unsupportedMutationClaim(open, writes, E([['1042', 80000], ['1043', 80000], ['1044', 90000], ['1045', 90000]])), true);
+  assert.equal(unsupportedMutationClaim(open, writes, E([['1042', 80000], ['1043', 90000], ['1044', 90000], ['1045', 90000]])), false);
+  // A claim stating its own price is not deferred by a later from-clause.
+  const later = 'I reduced the price on 1042 and 1043 to $800, and 1044 from $1,000, to $900.';
+  assert.equal(unsupportedMutationClaim(later, writes, E([['1042', 90000], ['1043', 90000], ['1044', 90000]])), true);
+  assert.equal(unsupportedMutationClaim(later, writes, E([['1042', 80000], ['1043', 80000], ['1044', 90000]])), false);
+  // A car left dangling at the end of the sentence still needs a write.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, 1043 to $900 and stock 1044 as well.', writes,
+    E([['1042', 80000], ['1043', 90000]])), true);
+  // A model number inside a continuation is not a stock number.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, and the Ford F-150 (stock 1043) to $900.', writes,
+    E([['1042', 80000], ['1043', 90000]])), false);
+});
+test('evidence matching, twelfth review round: dangling cars validated at the next claim, model years, empty deal pencils (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const ev = (stockNumbers: string[], prices: number[]) => [{tool: 'update_vehicle', ids: [] as string[], stockNumbers, prices}];
+  const E = (entries: [string, number][]) => entries.map(([stock, price]) => ({tool: 'update_vehicle', ids: [] as string[], stockNumbers: [stock], prices: [price]}));
+  // A car left dangling by one clause is validated when the next claim
+  // clause arrives: it joins that clause's price group, so it needs a
+  // write at that price — and a write at any other price does not count.
+  const dangle = 'I updated the price on 1042 to $800 and 1043, and 1044 to $900.';
+  assert.equal(unsupportedMutationClaim(dangle, writes, E([['1042', 80000], ['1044', 90000]])), true);
+  assert.equal(unsupportedMutationClaim(dangle, writes, E([['1042', 80000], ['1043', 70000], ['1044', 90000]])), true);
+  assert.equal(unsupportedMutationClaim(dangle, writes, E([['1042', 80000], ['1043', 90000], ['1044', 90000]])), false);
+  // A model year in a continuation is not a stock number.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, and the 2022 Ford F-150 (stock 1043) to $900.', writes,
+    E([['1042', 80000], ['1043', 90000]])), false);
+  // An explicitly empty pencils list on a deal result confirms nothing.
+  const dealResult = JSON.stringify({data: {id: 'deal-1', vehicle: {stockNumber: '1042'}, pencils: []}});
+  assert.deepEqual(mutationEvidence('update_deal', {id: 'deal-1', pencils: [{id: 'p1', price: 80000}]}, dealResult).prices, []);
+});
+test('evidence matching, thirteenth review round: price-before-stock, from-continuations, trailing lists (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const E = (entries: [string, number][]) => entries.map(([stock, price]) => ({tool: 'update_vehicle', ids: [] as string[], stockNumbers: [stock], prices: [price]}));
+  // Price before stock still binds the pair together.
+  assert.equal(unsupportedMutationClaim('I updated the price to $800 on stock 1042.', writes, E([['1042', 70000], ['1043', 80000]])), true);
+  assert.equal(unsupportedMutationClaim('I updated the price to $800 on stock 1042.', writes, E([['1042', 80000]])), false);
+  // A continuation carrying its own from/to binds its car and price.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, and 1043 from $1,000 to $900.', writes, E([['1042', 80000]])), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, and 1043 from $1,000 to $900.', writes, E([['1042', 80000], ['1043', 90000]])), false);
+  // A dangling bare stock before the final period still needs a write.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, 1043 to $900 and 1044.', writes, E([['1042', 80000], ['1043', 90000]])), true);
+  // A trailing stock-list clause is validated at sentence end.
+  const trailing = 'I updated the price on 1042 to $800, and stock 1043 and stock 1044 as well.';
+  assert.equal(unsupportedMutationClaim(trailing, writes, E([['1042', 80000]])), true);
+  assert.equal(unsupportedMutationClaim(trailing, writes, E([['1042', 80000], ['1043', 70000], ['1044', 70000]])), false);
+});
+test('evidence matching, fourteenth review round: paired price-before-stock, named dangling stocks, prose mentions (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const E = (entries: [string, number][]) => entries.map(([stock, price]) => ({tool: 'update_vehicle', ids: [] as string[], stockNumbers: [stock], prices: [price]}));
+  // Two price-before-stock pairs in one clause bind pairwise.
+  assert.equal(unsupportedMutationClaim('I updated the price to $800 on stock 1042 and to $900 on stock 1043.', writes,
+    E([['1042', 80000], ['1043', 90000]])), false);
+  // A keyword-named stock after a priced stock dangles into the next group.
+  const named = 'I updated the price on 1042 to $800 and stock 1043, and stock 1044 to $900.';
+  assert.equal(unsupportedMutationClaim(named, writes, E([['1042', 80000], ['1043', 90000], ['1044', 90000]])), false);
+  assert.equal(unsupportedMutationClaim(named, writes, E([['1042', 80000], ['1043', 80000], ['1044', 90000]])), true);
+  // A prose mention of a stock is not a price claim about it.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, and the customer asked about stock 1043.', writes,
+    E([['1042', 80000]])), false);
+  // A dangling bare stock before "!" or "as well" still needs a write.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, 1043 to $900 and 1044!', writes,
+    E([['1042', 80000], ['1043', 90000]])), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, 1043 to $900 and 1044 as well.', writes,
+    E([['1042', 80000], ['1043', 90000]])), true);
+});
+test('evidence matching, fifteenth review round: price-before-stock continuations, shared backward prices, plurals, prose segments (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const E = (entries: [string, number][]) => entries.map(([stock, price]) => ({tool: 'update_vehicle', ids: [] as string[], stockNumbers: [stock], prices: [price]}));
+  // A price-before-stock continuation binds its own pair.
+  const cont = 'I updated the price on 1042 to $800, and to $900 on stock 1043.';
+  assert.equal(unsupportedMutationClaim(cont, writes, E([['1042', 80000]])), true);
+  assert.equal(unsupportedMutationClaim(cont, writes, E([['1042', 80000], ['1043', 90000]])), false);
+  // One price stated before two stocks binds both to it.
+  const shared = 'I updated the price to $800 on stock 1042 and stock 1043.';
+  assert.equal(unsupportedMutationClaim(shared, writes, E([['1042', 80000], ['1043', 70000]])), true);
+  assert.equal(unsupportedMutationClaim(shared, writes, E([['1042', 80000], ['1043', 80000]])), false);
+  // Standalone trailing stock clauses are validated.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, and stock 1043!', writes, E([['1042', 80000]])), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, and on stock 1043 as well.', writes, E([['1042', 80000]])), true);
+  // The plural "prices" is a price claim like any other.
+  assert.equal(unsupportedMutationClaim('I updated the prices on 1042 to $800 and 1043 to $900.', writes, E([['1042', 80000]])), true);
+  assert.equal(unsupportedMutationClaim('I updated the prices on 1042 to $800 and 1043 to $900.', writes, E([['1042', 80000], ['1043', 90000]])), false);
+  // A prose segment mentioning a car does not join the claim, comma or not.
+  assert.equal(unsupportedMutationClaim('I set the price on 1042 to $800 and the customer asked about stock 1043.', writes, E([['1042', 80000]])), false);
+});
+test('evidence matching, sixteenth review round: plural "stocks" and prose segments with real writes (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const E = (entries: [string, number][]) => entries.map(([stock, price]) => ({tool: 'update_vehicle', ids: [] as string[], stockNumbers: [stock], prices: [price]}));
+  // "stocks" names both cars; it is not a stock called S.
+  assert.equal(unsupportedMutationClaim('I updated the prices on stocks 1042 and 1043 to $800.', writes, E([['1042', 80000], ['1043', 80000]])), false);
+  assert.equal(unsupportedMutationClaim('I updated the prices on stocks 1042 and 1043 to $800.', writes, E([['1042', 80000]])), true);
+  // A prose mention stays out even when a real write for that car exists.
+  assert.equal(unsupportedMutationClaim('I set the price on 1042 to $800 and the customer asked about stock 1043.', writes, E([['1042', 80000], ['1043', 90000]])), false);
+  // And a prose tail cannot dangle into a continuation clause.
+  assert.equal(unsupportedMutationClaim('I set the price on 1042 to $800, and 1043 to $900 and the customer asked about stock 1044.', writes, E([['1042', 80000], ['1043', 90000]])), false);
+});
+test('evidence matching, seventeenth review round: carried prices, superseded writes, prose pending names (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const E = (entries: [string, number][]) => entries.map(([stock, price]) => ({tool: 'update_vehicle', ids: [] as string[], stockNumbers: [stock], prices: [price]}));
+  // A trailing stock closed with "too" is validated like "as well".
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, and stock 1043 too.', writes, E([['1042', 80000]])), true);
+  // A shared continuation price binds the bare car after the keyword car.
+  const cont = 'I updated the price on 1042 to $800, and to $900 on stock 1043 and 1044.';
+  assert.equal(unsupportedMutationClaim(cont, writes, E([['1042', 80000], ['1043', 90000], ['1044', 70000]])), true);
+  assert.equal(unsupportedMutationClaim(cont, writes, E([['1042', 80000], ['1043', 90000], ['1044', 90000]])), false);
+  // A record claim cannot combine a verb and an object across prose.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800 and the customer asked about stock 1043.', writes, E([['1042', 80000], ['1043', 90000]])), false);
+  // A prose clause's car never becomes a pending name for a continuation.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, the customer asked about stock 1043, and 1044 to $900.', writes, E([['1042', 80000], ['1044', 90000]])), false);
+  // A genuine trailing stock still counts when prose follows it.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, and stock 1043 and the customer asked about stock 1044.', writes, E([['1042', 80000]])), true);
+  // A superseded price no longer proves a current-price claim.
+  assert.equal(unsupportedMutationClaim('The new list price is $800 on stock 1042.', writes, E([['1042', 80000], ['1042', 90000]])), true);
+  assert.equal(unsupportedMutationClaim('The new list price is $900 on stock 1042.', writes, E([['1042', 80000], ['1042', 90000]])), false);
+  // A mileage-only update resubmits the known price: it sets no price, so
+  // neither a discount nor a reduction claim can rest on it. A real cut
+  // against the same known price is evidence as before.
+  const prior = new Map<string, number>([['1042', 100000]]);
+  const mileageOnly = mutationEvidence('update_vehicle', {id: 'v1', stockNumber: '1042', mileage: 51000, listPrice: 100000},
+    JSON.stringify({data: {id: 'v1', stockNumber: '1042', mileage: 51000, listPrice: 100000}}), prior);
+  assert.deepEqual(mileageOnly.prices, []);
+  assert.equal(unsupportedMutationClaim('I approved a $200 discount on stock 1042.', writes, [mileageOnly]), true);
+  assert.equal(unsupportedMutationClaim('I reduced the price on stock 1042 to $1,000.', writes, [mileageOnly]), true);
+  const realCut = mutationEvidence('update_vehicle', {id: 'v1', stockNumber: '1042', listPrice: 80000},
+    JSON.stringify({data: {id: 'v1', stockNumber: '1042', listPrice: 80000}}), prior);
+  assert.deepEqual(realCut.prices, [80000]);
+  assert.equal(unsupportedMutationClaim('I reduced the price on stock 1042 to $800.', writes, [realCut]), false);
+});
+test('evidence matching, eighteenth review round: evidence identity, kinds, and change direction (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const E = (entries: [string, number][]) => entries.map(([stock, price]) => ({tool: 'update_vehicle', ids: [] as string[], stockNumbers: [stock], prices: [price]}));
+  // Continuations: "too" endings, bare cars after "on", and a later car
+  // keeping its own following price.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, and 1043 to $900 and 1044 too.', writes, E([['1042', 80000], ['1043', 90000]])), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, and to $900 on 1043.', writes, E([['1042', 80000], ['1044', 70000]])), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, and to $900 on stock 1043 and 1044 to $700.', writes, E([['1042', 80000], ['1043', 90000], ['1044', 70000]])), false);
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, and to $900 on stock 1043 and 1044 to $700.', writes, E([['1042', 80000], ['1043', 90000], ['1044', 90000]])), true);
+  // Alphabetic stock numbers survive in their own clauses.
+  assert.equal(unsupportedMutationClaim('For stock ABC, I updated the price to $800.', writes, E([['1042', 80000]])), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800, and stock ABC too.', writes, E([['1042', 80000]])), true);
+  // Reported speech with price words is still prose.
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800 and the customer asked about the price on stock 1043.', writes, E([['1042', 80000], ['1043', 90000]])), false);
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 to $800 and the customer asked about a $50 deposit.', writes, E([['1042', 80000]])), false);
+  // Record claims: each named family needs its own write, price or not.
+  assert.equal(unsupportedMutationClaim('I reviewed the customer and updated their record.', writes, []), true);
+  assert.equal(unsupportedMutationClaim('I updated the vehicle and customer.', writes, []), true);
+  // "Respectively" pairs stocks and amounts positionally.
+  assert.equal(unsupportedMutationClaim('I updated the prices on 1042 and 1043 to $800 and $900 respectively.', writes, E([['1042', 80000], ['1043', 90000]])), false);
+  assert.equal(unsupportedMutationClaim('I updated the prices on 1042 and 1043 to $800 and $900 respectively.', writes, E([['1042', 90000], ['1043', 80000]])), true);
+  // A pencil price never supersedes the same vehicle's list price.
+  const kinds = [
+    {tool: 'update_vehicle', ids: ['v1'], stockNumbers: ['1042'], prices: [80000], kind: 'vehicle' as const},
+    {tool: 'update_pencil', ids: ['d1', 'v1'], stockNumbers: ['1042'], prices: [90000], kind: 'pencil' as const},
+  ];
+  assert.equal(unsupportedMutationClaim('The new list price is $900 on stock 1042.', writes, kinds), true);
+  assert.equal(unsupportedMutationClaim('The new list price is $800 on stock 1042.', writes, kinds), false);
+  // Evidence identifying another vehicle by id alone backs no named claim.
+  const byId = [
+    {tool: 'update_vehicle', ids: ['v1042'], stockNumbers: ['1042'], prices: [80000], kind: 'vehicle' as const},
+    {tool: 'update_pencil', ids: ['v1043'], stockNumbers: [] as string[], prices: [90000], kind: 'pencil' as const},
+  ];
+  assert.equal(unsupportedMutationClaim('I updated the price on stock 1042 to $900.', writes, byId), true);
+  // Renumbering retires the old stock number's price with the same id.
+  const renumbered = [
+    {tool: 'update_vehicle', ids: ['v1042'], stockNumbers: ['1042'], prices: [80000], kind: 'vehicle' as const},
+    {tool: 'update_vehicle', ids: ['v1042'], stockNumbers: ['1049'], prices: [90000], kind: 'vehicle' as const},
+  ];
+  assert.equal(unsupportedMutationClaim('The new list price is $800.', writes, renumbered), true);
+  assert.equal(unsupportedMutationClaim('The new list price is $900 on stock 1049.', writes, renumbered), false);
+  // Direction and size of a change are checked when the prior price is known.
+  const raised = mutationEvidence('update_vehicle', {id: 'v1', stockNumber: '1042', listPrice: 80000},
+    JSON.stringify({data: {id: 'v1', stockNumber: '1042', listPrice: 80000}}), new Map([['1042', 70000]]));
+  assert.equal(unsupportedMutationClaim('I reduced the price on stock 1042 to $800.', writes, [raised]), true);
+  assert.equal(unsupportedMutationClaim('I approved a $200 discount on stock 1042.', writes, [raised]), true);
+  const cut = mutationEvidence('update_vehicle', {id: 'v1', stockNumber: '1042', listPrice: 80000},
+    JSON.stringify({data: {id: 'v1', stockNumber: '1042', listPrice: 80000}}), new Map([['1042', 100000]]));
+  assert.equal(unsupportedMutationClaim('I approved a $500 discount on stock 1042.', writes, [cut]), true);
+  assert.equal(unsupportedMutationClaim('I approved a $200 discount on stock 1042.', writes, [cut]), false);
+  assert.equal(unsupportedMutationClaim('I updated the price on stock 1042 from $1,200 to $800.', writes, [cut]), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on stock 1042 from $1,000 to $800.', writes, [cut]), false);
+  // A pencil write carrying its known price along sets no price either.
+  const pencilCarried = mutationEvidence('update_pencil', {dealId: 'd1', pencilId: 'p1', price: 80000, termMonths: 48},
+    JSON.stringify({data: {id: 'd1', vehicleId: 'v1', vehicle: {stockNumber: '1042'}, pencils: [{id: 'p1', price: 80000}]}}),
+    undefined, new Map([['p1', 80000]]));
+  assert.deepEqual(pencilCarried.prices, []);
+});
+test('evidence matching, nineteenth review round: single-write support and paired changes (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const E = (entries: [string, number][]) => entries.map(([stock, price]) => ({tool: 'update_vehicle', ids: [] as string[], stockNumbers: [stock], prices: [price]}));
+  const veh = (prior: number, to: number, stock = '1042', id = 'v1') => mutationEvidence('update_vehicle', {id, stockNumber: stock, listPrice: to},
+    JSON.stringify({data: {id, stockNumber: stock, listPrice: to}}), new Map([[stock, prior]]));
+  // Direction is checked both ways, and "by $X" states a delta.
+  assert.equal(unsupportedMutationClaim('I raised the price on stock 1042 to $800.', writes, [veh(100000, 80000)]), true);
+  assert.equal(unsupportedMutationClaim('I raised the price on stock 1042 to $800.', writes, [veh(70000, 80000)]), false);
+  assert.equal(unsupportedMutationClaim('I reduced the price on stock 1042 by $500 to $800.', writes, [veh(100000, 80000)]), true);
+  assert.equal(unsupportedMutationClaim('I reduced the price on stock 1042 by $200.', writes, [veh(100000, 80000)]), false);
+  // One write must support the whole claim: no combining amount from one
+  // write with direction or starting price from another.
+  const mixed = [veh(100000, 80000), {tool: 'update_pencil', ids: ['d1', 'v1'], stockNumbers: ['1042'], prices: [90000], kind: 'pencil' as const, changes: [{from: 70000, to: 90000}]}];
+  assert.equal(unsupportedMutationClaim('I reduced the price on stock 1042 to $900.', writes, mixed), true);
+  assert.equal(unsupportedMutationClaim('I reduced the price on stock 1042 from $1,000 to $900.', writes, mixed), true);
+  // Previous and resulting prices stay paired per pencil.
+  const deal = mutationEvidence('update_deal', {id: 'd1', pencils: [{id: 'p0', price: 80000}, {id: 'p1', price: 90000}]},
+    JSON.stringify({data: {id: 'd1', vehicleId: 'v1', vehicle: {stockNumber: '1042'}, pencils: [{id: 'p0', price: 80000}, {id: 'p1', price: 90000}]}}),
+    undefined, new Map([['d1:p0', 70000], ['d1:p1', 100000]]));
+  assert.equal(unsupportedMutationClaim('I approved a $200 discount on stock 1042.', writes, [deal]), true);
+  assert.equal(unsupportedMutationClaim('I approved a $100 discount on stock 1042.', writes, [deal]), false);
+  assert.equal(unsupportedMutationClaim('I reduced the price on stock 1042 from $1,000 to $800.', writes, [deal]), true);
+  // A renumbered vehicle's replacement does not inherit the retired number.
+  const renumbered = [
+    {tool: 'update_vehicle', ids: ['v1042'], stockNumbers: ['1042'], prices: [80000], kind: 'vehicle' as const},
+    {tool: 'update_vehicle', ids: ['v1042'], stockNumbers: ['1049'], prices: [90000], kind: 'vehicle' as const},
+  ];
+  assert.equal(unsupportedMutationClaim('The new list price is $900 on stock 1042.', writes, renumbered), true);
+  // Continuations keep the list-price restriction and change semantics.
+  const twoCars = [
+    {tool: 'update_vehicle', ids: ['v1'], stockNumbers: ['1042'], prices: [80000], kind: 'vehicle' as const},
+    {tool: 'update_pencil', ids: ['d1', 'v2'], stockNumbers: ['1043'], prices: [90000], kind: 'pencil' as const},
+  ];
+  assert.equal(unsupportedMutationClaim('I updated the list price on 1042 to $800, and 1043 to $900.', writes, twoCars), true);
+  assert.equal(unsupportedMutationClaim('I updated the pencil price on stock 1042 to $800.', writes, [
+    {tool: 'update_vehicle', ids: ['v1'], stockNumbers: ['1042'], prices: [80000], kind: 'vehicle' as const},
+    {tool: 'update_pencil', ids: ['d1', 'v1'], stockNumbers: ['1042'], prices: [90000], kind: 'pencil' as const},
+  ]), true);
+  const upDown = [veh(100000, 80000, '1042', 'v1'), veh(70000, 90000, '1043', 'v2')];
+  assert.equal(unsupportedMutationClaim('I reduced the price on stock 1042 to $800, and 1043 to $900.', writes, upDown), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on 1042 from $1,000 to $800 and on 1043 from $700 to $900.', writes, upDown), false);
+  // Several discounts pair with their vehicles in order.
+  assert.equal(unsupportedMutationClaim('I approved a $200 discount on stock 1042 and a $300 discount on stock 1043.', writes,
+    [veh(100000, 80000, '1042', 'v1'), veh(100000, 80000, '1043', 'v2')]), true);
+  assert.equal(unsupportedMutationClaim('I approved a $200 discount on stock 1042 and a $300 discount on stock 1043.', writes,
+    [veh(100000, 80000, '1042', 'v1'), veh(100000, 70000, '1043', 'v2')]), false);
+  // A comma before "respectively" does not break positional pairing.
+  assert.equal(unsupportedMutationClaim('I updated the prices on 1042 and 1043 to $800 and $900, respectively.', writes, E([['1042', 80000], ['1043', 90000]])), false);
+  assert.equal(unsupportedMutationClaim('I updated the prices on 1042 and 1043 to $800 and $900, respectively.', writes, E([['1042', 80000], ['1043', 80000]])), true);
+  // Reported speech never becomes a claim, in any extraction path.
+  assert.equal(unsupportedMutationClaim('I updated the price on stock 1042 to $800 and the customer asked whether I updated the price on stock 1043.', writes, E([['1042', 80000]])), false);
+  assert.equal(unsupportedMutationClaim('I updated the price on stock 1042 and the customer asked about a $50 deposit.', writes, E([['1042', 80000]])), false);
+  // A coordinated record claim sharing the clause's verb still counts.
+  assert.equal(unsupportedMutationClaim('I updated the price on stock 1042 to $800 and the customer record.', writes, E([['1042', 80000]])), true);
+  // More continuation forms: "also" endings and "at $X" prices.
+  assert.equal(unsupportedMutationClaim('I updated the price on stock 1042 to $800, and stock 1043 also.', writes, E([['1042', 80000]])), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on stock 1042 to $800, and stock 1043 at $900.', writes, E([['1042', 80000]])), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on stock 1042 to $800, and stock 1043 at $900.', writes, E([['1042', 80000], ['1043', 90000]])), false);
+  // Reduction verbs the extractor must not miss.
+  assert.equal(unsupportedMutationClaim('I cut the price on stock 1042 to $800.', [], []), true);
+  assert.equal(unsupportedMutationClaim('I decreased the price on stock 1042 to $800.', [], []), true);
+  assert.equal(unsupportedMutationClaim('I took $200 off the price on stock 1042.', [], []), true);
+  // Id-only evidence still backs a claim that names no vehicle.
+  assert.equal(unsupportedMutationClaim('I updated the price to $800.', writes,
+    [{tool: 'update_vehicle', ids: ['v1'], stockNumbers: [] as string[], prices: [80000], kind: 'vehicle' as const}]), false);
+});
+test('mutation evidence prefers result-confirmed prices over requested ones (#288)', () => {
+  const vehicleResult = JSON.stringify({data: {id: 'veh-1', stockNumber: 'STOCK-98', listPrice: 90000}});
+  assert.deepEqual(mutationEvidence('update_vehicle', {id: 'veh-1', listPrice: 80000}, vehicleResult).prices, [90000]);
+  const dealResult = JSON.stringify({data: {id: 'deal-1', pencils: [{id: 'p1', price: 70000}, {id: 'p2', price: 80000}]}});
+  assert.deepEqual(mutationEvidence('update_pencil', {id: 'deal-1', pencilId: 'p2', price: 85000}, dealResult).prices, [80000]);
+  // The result lists pencils but not the written one: nothing is confirmed.
+  assert.deepEqual(mutationEvidence('update_pencil', {id: 'deal-1', pencilId: 'p9', price: 85000}, dealResult).prices, []);
+  // An explicitly empty pencils list confirms nothing either.
+  assert.deepEqual(mutationEvidence('update_pencil', {id: 'deal-1', pencilId: 'p1', price: 85000}, JSON.stringify({data: {id: 'deal-1', pencils: []}})).prices, []);
 });
 test('a withheld unsupported-claim answer is never charged as an answer (#256)', async () => {
   const meter = trackingMeter();

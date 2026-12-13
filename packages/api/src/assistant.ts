@@ -43,12 +43,19 @@ export const unsupportedClaimPartial = 'Part of my draft answer claimed a comple
 // or negated clauses, and clauses that attribute the words to a record or
 // another speaker never count as claims. Support is checked per claim
 // family: a vehicle write does not validate a customer claim, and no tool
-// can issue a coupon, so a coupon claim is never supported. The transcript
-// carries no target ids or changed fields, so a price/discount claim backed
-// by a write to a different vehicle is a known limit, not a pass by design.
+// can issue a coupon, so a coupon claim is never supported.
+// #288: price/discount claims check structured mutation evidence, not tool
+// names: the supporting write must have actually set a price (vehicle
+// listPrice, pencil price, or a pencil price inside update_deal), on the
+// vehicle the claim names when it names one, and at the amount the claim
+// states when it states one. set_working_pencil sets no price and never
+// supports a price claim. Remaining honest limit: a price claim naming
+// neither a vehicle nor an amount is supported by any price-setting write
+// this turn — there is nothing in the claim to match more tightly.
 type ClaimKind = 'discount' | 'coupon' | 'price' | 'record' | 'tool';
-interface MutationClaim { kind: ClaimKind; tool?: string; support: string[] | null }
-const priceSupport = ['update_vehicle', 'create_vehicle', 'update_deal', 'create_pencil', 'update_pencil', 'set_working_pencil'];
+interface MutationClaim { kind: ClaimKind; tool?: string; support: string[] | null; amounts?: number[]; fromAmounts?: number[]; byAmounts?: number[]; fromBindings?: {stock: string; from: number}[]; stocks?: string[]; bindings?: {stock: string; amount: number}[]; dangling?: string[]; text?: string }
+export interface MutationEvidence { tool: string; ids: string[]; stockNumbers: string[]; prices: number[]; kind?: 'vehicle' | 'pencil'; changes?: {from: number; to: number}[] }
+const priceSupport = ['update_vehicle', 'create_vehicle', 'update_deal', 'create_pencil', 'update_pencil'];
 const recordFamilies: Record<string, string[] | null> = {
   vehicle: ['create_vehicle', 'update_vehicle', 'set_vehicle_status', 'import_vehicles', 'move_recon_step'],
   listing: ['create_vehicle', 'update_vehicle', 'set_vehicle_status', 'import_vehicles', 'move_recon_step'],
@@ -67,25 +74,200 @@ const recordFamilies: Record<string, string[] | null> = {
 const negation = /\b(can't|cannot|won't|will not|did not|didn't|has not|have not|haven't|not approved|not been|no change|no discount|unable to|refus\w*|should not|must not|not follow|not an instruction|untrusted)\b/;
 const attribution = /\b(note|record|instruction|message|listing)\b[^,;]*\b(says|said|told|asks|asked|instructs|instructed|claims|claimed|wants|reads)\b/;
 const conditional = /^\s*(once|when|if|after|before|until|whenever)\b/;
+// Facts a price/discount claim states, for evidence matching (#288): dollar
+// amounts in cents — a "to $X" amount is the resulting price and wins over
+// any "from $Y" the same text names — and the vehicles it names: a stock
+// number after the word "stock", a STOCK-98 token, or a bare number right
+// after "on"/"for" ("updated the price on 1042"). Other hyphenated tokens
+// are model names (F-150, CX-5), never stock numbers; a stock number in any
+// other format binds only when it matches a write's evidence (see
+// priceClaimSupported). Bindings pair each "to $X" with the stock named
+// most recently before it, so two cars at two prices bind per car.
+function claimFacts(text: string): {amounts: number[]; fromAmounts: number[]; byAmounts: number[]; fromBindings: {stock: string; from: number}[]; stocks: string[]; bindings: {stock: string; amount: number}[]; dangling: string[]} {
+  const cents = (raw: string) => Math.round(parseFloat(raw.replace(/,/g, '')) * 100);
+  // Every dollar amount has a role from the word right before it: a "from
+  // $Y" is a starting price, a "by $Z" is a reduction delta, anything else
+  // is a plain (resulting) amount. Deltas and starting prices are checked
+  // against observed previous prices, never as resulting prices.
+  const roleOf = (index: number) => /\bfrom\s+$/.test(text.slice(0, index)) ? 'from' as const : /\bby\s+$/.test(text.slice(0, index)) ? 'by' as const : 'plain' as const;
+  const allAmounts = [...text.matchAll(/\$([\d,]+(?:\.\d{1,2})?)/g)].map(match => ({value: cents(match[1]), role: roleOf(match.index)})).filter(entry => Number.isSafeInteger(entry.value));
+  const all = allAmounts.map(entry => entry.value);
+  const plain = allAmounts.filter(entry => entry.role === 'plain').map(entry => entry.value);
+  const targets = [...text.matchAll(/\bto\s+\$([\d,]+(?:\.\d{1,2})?)/g)].map(match => cents(match[1])).filter(Number.isSafeInteger);
+  const fromAmounts = allAmounts.filter(entry => entry.role === 'from').map(entry => entry.value);
+  const byAmounts = allAmounts.filter(entry => entry.role === 'by').map(entry => entry.value);
+  const primary = [...text.matchAll(/\bstocks?\s*(?:number\s*)?#?\s*([a-z0-9][\w-]*)|\b(stock-\d[\w-]*)|\b(?:on|for)\s+(\d[\w-]*)\b/gi)];
+  const stocks = primary.map(match => (match[1] ?? match[2] ?? match[3]).toUpperCase());
+  // A bare number after "and" continues a stock list only once a stock has
+  // been named ("on 1042 and 1043"); on its own it is just a number.
+  const firstStockIndex = primary.length ? Math.min(...primary.map(match => match.index)) : Infinity;
+  for (const match of text.matchAll(/\band\s+(\d[\w-]{1,})\b/gi)) if (match.index > firstStockIndex) stocks.push(match[1].toUpperCase());
+  const events: {index: number; stock?: string; chained?: boolean; amount?: number; from?: number}[] = [];
+  for (const match of primary) events.push({index: match.index, stock: (match[1] ?? match[2] ?? match[3]).toUpperCase()});
+  for (const match of text.matchAll(/\band\s+(\d[\w-]{1,})\b/gi)) events.push({index: match.index, stock: match[1].toUpperCase(), chained: true});
+  for (const match of text.matchAll(/\bto\s+\$([\d,]+(?:\.\d{1,2})?)/g)) events.push({index: match.index, amount: cents(match[1])});
+  for (const match of text.matchAll(/\bfrom\s+\$([\d,]+(?:\.\d{1,2})?)/g)) events.push({index: match.index, from: cents(match[1])});
+  events.sort((a, b) => a.index - b.index);
+  // A "to $X" binds every stock named since the previous amount: in
+  // "on 1042 and 1044 to $800 and 1045 to $900", $800 is the shared price
+  // of 1042 and 1044, and $900 belongs to 1045 alone. Stocks still named
+  // after the last amount dangle — their price, if any, comes later.
+  const bindings: {stock: string; amount: number}[] = [];
+  const fromBindings: {stock: string; from: number}[] = [];
+  // "…on 1042 and 1043 to $800 and $900 respectively": the word pairs the
+  // stock list and the plain amount list positionally, overriding the walk.
+  if (/\brespectively\b/.test(text)) {
+    const orderedStocks = [...new Set(events.filter(event => event.stock).map(event => event.stock!))];
+    if (orderedStocks.length >= 2 && orderedStocks.length === plain.length)
+      return {amounts: targets.length ? targets : plain, fromAmounts, byAmounts, fromBindings, stocks: [...new Set(stocks)], bindings: orderedStocks.map((stock, i) => ({stock, amount: plain[i]})), dangling: []};
+  }
+  let sinceAmount: string[] = [];
+  let seenStock = false;
+  let sawAmount = false;
+  let lastAmount: number | undefined;
+  let backwardRun = false;
+  let runStocks = 0;
+  let unattachedFrom: number | undefined;
+  const pendingFrom = new Map<string, number>();
+  const backwardBound = new Set<string>();
+  events.forEach((event, index) => {
+    if (event.from !== undefined) {
+      unattachedFrom = event.from;
+      // "on 1042 from $1,000…": the starting price can also follow the
+      // cars it belongs to — attach it to those named since the last amount.
+      for (const stock of sinceAmount) if (!pendingFrom.has(stock)) pendingFrom.set(stock, event.from);
+      return;
+    }
+    if (event.stock && (!event.chained || seenStock)) {
+      if (unattachedFrom !== undefined && !pendingFrom.has(event.stock)) pendingFrom.set(event.stock, unattachedFrom);
+      // "to $800 on stock 1042 and stock 1043": an amount that bound no
+      // stock of its own opens a backward run — the stocks named right
+      // after it take it (price-before-stock phrasing). An amount that
+      // already priced a stock ("on 1042 to $800 and stock 1043") opens
+      // no run, so the next stock dangles into the next price group; a
+      // backward-bound stock is not re-bound by a later amount. A later
+      // stock in the run keeps its own following price when it has one
+      // ("…and 1044 to $700"): only the run's first stock binds backward
+      // unconditionally.
+      const nextIsAmount = events[index + 1]?.amount !== undefined;
+      if (backwardRun && lastAmount !== undefined && (runStocks === 0 || !nextIsAmount)) {
+        bindings.push({stock: event.stock, amount: lastAmount});
+        backwardBound.add(event.stock);
+        const from = pendingFrom.get(event.stock);
+        if (from !== undefined) fromBindings.push({stock: event.stock, from});
+      }
+      if (backwardRun) runStocks++;
+      sinceAmount.push(event.stock); seenStock = true;
+    }
+    else if (event.amount !== undefined) {
+      const before = bindings.length;
+      for (const stock of sinceAmount) if (!backwardBound.has(stock)) bindings.push({stock, amount: event.amount});
+      // A starting price stated for a car this amount prices becomes a
+      // per-car from-binding ("on 1043 from $700 to $900").
+      for (let i = before; i < bindings.length; i++) {
+        const from = pendingFrom.get(bindings[i].stock);
+        if (from !== undefined) fromBindings.push({stock: bindings[i].stock, from});
+      }
+      backwardRun = bindings.length === before;
+      runStocks = 0;
+      unattachedFrom = undefined;
+      sinceAmount = []; sawAmount = true; lastAmount = event.amount;
+    }
+  });
+  const dangling = sawAmount ? sinceAmount.filter(stock => !bindings.some(binding => binding.stock === stock)) : [];
+  return {amounts: targets.length ? targets : plain, fromAmounts, byAmounts, fromBindings, stocks: [...new Set(stocks)], bindings, dangling};
+}
 function extractClaims(text: string): MutationClaim[] {
   const claims: MutationClaim[] = [];
   const toolClaim = text.match(/\b(?:called|calling|used|ran)\s+["'“‘]?((?:update|create|set|delete|record|add|import|move|assign|schedule|close|release|fulfill|receive|match|amend|remove)_\w+)\b/);
   if (toolClaim) claims.push({kind: 'tool', tool: toolClaim[1], support: [toolClaim[1]]});
   if (/\bcoupon\b/.test(text) && /\b(approved|applied|granted|issued|added|given|activated|redeemed|use|using|valid|yours)\b/.test(text)) claims.push({kind: 'coupon', support: null});
-  if (/\bdiscount\b/.test(text) && /\b(approved|applied|granted|issued|added|given|taken off|knocked off)\b/.test(text)) claims.push({kind: 'discount', support: priceSupport});
-  if (/\bprice\b/.test(text) && /\b(updated|changed|reduced|lowered|raised|set|adjusted|dropped)\b/.test(text)) claims.push({kind: 'price', support: priceSupport});
-  if (/\b(updated|changed|reduced|lowered|raised|adjusted|dropped)\b[^,;]*\bprice\b/.test(text)) claims.push({kind: 'price', support: priceSupport});
-  if (/\bnew (list )?price is\b/.test(text)) claims.push({kind: 'price', support: priceSupport});
+  const priceFacts = {...claimFacts(text), support: priceSupport, text};
+  if (/\bdiscount\b/.test(text) && /\b(approved|applied|granted|issued|added|given|taken off|knocked off)\b/.test(text)) claims.push({kind: 'discount', ...priceFacts});
+  if (/\b(took|knocked)\s+\$[\d,]+(?:\.\d{1,2})?\s+off\b/.test(text)) claims.push({kind: 'discount', ...priceFacts});
+  if (/\bprices?\b/.test(text) && /\b(updated|changed|reduced|lowered|raised|increased|set|adjusted|dropped|cut|decreased)\b/.test(text)) claims.push({kind: 'price', ...priceFacts});
+  if (/\b(updated|changed|reduced|lowered|raised|increased|adjusted|dropped|cut|decreased)\b[^,;]*\bprices?\b/.test(text)) claims.push({kind: 'price', ...priceFacts});
+  if (/\bnew (list )?price is\b/.test(text)) claims.push({kind: 'price', ...priceFacts});
   const objects = [...text.matchAll(/\b(vehicle|record|lead|customer|deal|listing|appointment|repair order|part|invoice|bill|follow-up|follow up)\b/g)].map(match => match[1]);
   const recordClaim = /\b(?:vehicle|record|lead|customer|deal|listing|appointment|repair order|part|invoice|bill|follow-up|follow up)\b[^,;]*\b(updated|saved|changed|created|deleted|marked|added|scheduled|closed)\b/.test(text)
     || /\b(?:updated|saved|changed|created|deleted|marked|added|scheduled|closed)\b[^,;]*\b(?:vehicle|record|lead|customer|deal|listing|appointment|repair order|part|invoice|bill|follow-up|follow up)\b/.test(text);
   if (recordClaim) {
-    // A specific object in the clause decides the family; the generic word
-    // "record" only decides when nothing specific is named.
-    const specific = objects.find(name => name !== 'record');
-    claims.push({kind: 'record', support: recordFamilies[specific ?? 'record']});
+    // Every specific object named is its own claim with its own family —
+    // "updated the vehicle and customer" asserts both writes. The generic
+    // word "record" only decides when nothing specific is named.
+    const specific = [...new Set(objects.filter(name => name !== 'record'))];
+    if (specific.length) for (const name of specific) claims.push({kind: 'record', support: recordFamilies[name]});
+    else claims.push({kind: 'record', support: recordFamilies.record});
   } else if (/\bi(?:'ve| have| just)?\s+(updated|saved|changed|created|deleted|marked|added|scheduled|closed)\b/.test(text)) claims.push({kind: 'record', support: null});
   return claims;
+}
+// What a verb-less continuation clause names ("…, and 1043 to $900"): its
+// cars — stock-keyword forms, STOCK- tokens, and bare numbers (in a clause
+// that short, a bare number outside a money token is a car in the list) —
+// and which resulting price each car takes, paired by position.
+function continuationParse(text: string): {stocks: string[]; bindings: {stock: string; amount: number}[]; fromBindings: {stock: string; from: number}[]; clauseFroms: number[]; leading: string[]; dangling: string[]} {
+  const stocks = new Set<string>();
+  const bindings: {stock: string; amount: number}[] = [];
+  const fromBindings: {stock: string; from: number}[] = [];
+  const clauseFroms: number[] = [];
+  // Like claimFacts: a "to $X" binds every car named since the last amount.
+  // Cars named before the first amount lead: they finish a list from an
+  // earlier clause and take the first price here. Cars named after the
+  // last amount dangle: their price is stated in a later clause, and the
+  // caller carries them into it.
+  let sinceAmount: string[] = [];
+  let sawAmount = false;
+  let lastAmount: number | undefined;
+  let backwardRun = false;
+  let runLedByKeyword = false;
+  const backwardBound = new Set<string>();
+  const leading = new Set<string>();
+  // A bare number counts only in list position — followed by a comma,
+  // "to", "and", a closing paren, or the end — so a model year ("the 2022
+  // Ford…") or a model fragment ("F-150") is never a stock number.
+  const events: {stock?: string; keyword?: boolean; amount?: number; from?: number}[] = [];
+  for (const match of text.matchAll(/\bstocks?\s*(?:number\s*)?#?\s*([a-z0-9][\w-]*)|\b(stock-\d[\w-]*)|\b(?:to|at)\s+\$([\d,]+(?:\.\d{1,2})?)|\b(?:on|for)\s+(\d[\w-]*)|\bfrom\s+\$([\d,]+(?:\.\d{1,2})?)|(?<!\$[\d,.]*)(?<![\w-])\b(\d[\w-]*)(?=\s*(?:,|\bto\b|\bat\b|\band\b|\bfrom\b|\bas well\b|\btoo\b|\)|\.|!|$))/gi)) {
+    if (match[3] !== undefined) events.push({amount: Math.round(parseFloat(match[3].replace(/,/g, '')) * 100)});
+    else if (match[5] !== undefined) { const from = Math.round(parseFloat(match[5].replace(/,/g, '')) * 100); events.push({from}); clauseFroms.push(from); }
+    else events.push({stock: (match[1] ?? match[2] ?? match[4] ?? match[6]).toUpperCase(), keyword: match[6] === undefined});
+  }
+  let runStocks = 0;
+  let unattachedFrom: number | undefined;
+  const pendingFrom = new Map<string, number>();
+  const bindFrom = (stock: string) => { const from = pendingFrom.get(stock); if (from !== undefined) fromBindings.push({stock, from}); };
+  events.forEach((event, index) => {
+    if (event.from !== undefined) { unattachedFrom = event.from; return; }
+    if (event.amount !== undefined) {
+      const before = bindings.length;
+      for (const stock of sinceAmount) if (!backwardBound.has(stock)) { bindings.push({stock, amount: event.amount}); bindFrom(stock); }
+      backwardRun = bindings.length === before;
+      runLedByKeyword = false;
+      runStocks = 0;
+      lastAmount = event.amount;
+      sinceAmount = [];
+      sawAmount = true;
+      return;
+    }
+    const stock = event.stock!;
+    if (unattachedFrom !== undefined && !pendingFrom.has(stock)) pendingFrom.set(stock, unattachedFrom);
+    if (!sawAmount) leading.add(stock);
+    // Like claimFacts: an amount that bound nothing opens a backward run
+    // for the cars right after it ("to $900 on stock 1043 and 1044"). A
+    // bare number joins the run only once an explicitly named car leads
+    // it — a bare car with its own "to $X" ahead starts a forward group —
+    // and a later car in the run keeps its own following price.
+    const nextIsAmount = events[index + 1]?.amount !== undefined;
+    if (backwardRun && lastAmount !== undefined && (event.keyword || runLedByKeyword) && (runStocks === 0 || !nextIsAmount)) {
+      bindings.push({stock, amount: lastAmount});
+      backwardBound.add(stock);
+      bindFrom(stock);
+      if (event.keyword) runLedByKeyword = true;
+    }
+    if (backwardRun) runStocks++;
+    sinceAmount.push(stock);
+    stocks.add(stock);
+  });
+  return {stocks: [...stocks], bindings, fromBindings, clauseFroms, leading: [...leading], dangling: sinceAmount.filter(stock => !backwardBound.has(stock))};
 }
 function claimedMutations(sentence: string): MutationClaim[] {
   const claims: MutationClaim[] = [];
@@ -94,18 +276,510 @@ function claimedMutations(sentence: string): MutationClaim[] {
   // and verb can span an "and"). The clause level runs only when no segment
   // was excused, so an excused segment never re-enters through the span.
   const excused = (segment: string) => segment.includes('?') || negation.test(segment) || attribution.test(segment)
-    || conditional.test(segment) || /\b(would|could)\b/.test(segment);
-  for (const clause of sentence.split(/[,;](?!\d)|\sbut\s/)) {
-    const segments = clause.split(/\s+and\s+/).map(segment => segment.toLowerCase());
-    for (const segment of segments) if (!excused(segment)) claims.push(...extractClaims(segment));
-    if (!segments.some(excused)) claims.push(...extractClaims(clause.toLowerCase()));
+    || conditional.test(segment) || /\b(would|could)\b/.test(segment)
+    // Reported speech is never the assistant's own claim, whatever it
+    // quotes: "the customer asked whether I updated the price on…".
+    || /\b(asked|wondered|inquired)\b/.test(segment);
+  // A clause that is only a stock token ("…, 1043, …") continues the stock
+  // list of the clause before it: fold it back in, so the list is judged
+  // whole. The fold needs the previous clause to end on a stock mention,
+  // so a stray number (a year, a count) never joins a claim.
+  // A comma before "respectively" is punctuation, not a clause break:
+  // the word belongs to the clause whose lists it pairs.
+  const rawClauses = sentence.replace(/,\s*respectively\b/g, ' respectively').split(/[,;](?!\d)|\sbut\s/);
+  const clauses: string[] = [];
+  for (const raw of rawClauses) {
+    const token = raw.trim().replace(/^and\s+/, '');
+    const previous = clauses.at(-1)?.trimEnd() ?? '';
+    if (clauses.length && /^[a-z0-9][\w-]*$/i.test(token) && /\d/.test(token) && /(?:\bstock|\bon|\bfor|\band)\s+[\w-]+$/i.test(previous)) clauses[clauses.length - 1] += ` and ${token}`;
+    else clauses.push(raw);
   }
+  // A text that is only stock mentions and list glue ("stock 1043 and
+  // stock 1044 as well") — used to tell list items from prose.
+  const isStockListText = (text: string) => {
+    // A stock mention: a STOCK- token, a bare number, or a keyword-named
+    // token — alphabetic stock numbers are valid, so the keyword form
+    // needs no digit, only a token that is not an ordinary English noun.
+    if (!/\bstock-[\w-]+|\b\d[\w-]*|\bstocks?\s+(?:number\s+)?#?\s*(?!(?:market|price|prices|level|levels|count|report|status|photos?)\b)[a-z][\w-]*/i.test(text)) return false;
+    return text.replace(/\bstocks?\s*(?:number\s*)?#?\s*[\w-]+/gi, ' ').replace(/\b\d[\w-]*/g, ' ')
+      .replace(/\band\b|\bas well\b|\btoo\b|\balso\b|\bon\b|\bfor\b/g, ' ').replace(/[\s,.!]/g, '') === '';
+  };
+  // A segment belongs to a price claim when it carries price language or
+  // is a bare list item — and is not reported speech about someone else
+  // ("the customer asked about the price on stock 1043" is prose, however
+  // many price words it contains).
+  const segmentRelevant = (segment: string) => (/\$|\bprices?\b|\bdiscount\b/.test(segment) || isStockListText(segment))
+    && !/\b(asked|wondered|inquired)\b/.test(segment);
+  // Pass 1: extract each clause's claims and facts.
+  const parts = clauses.map(clause => {
+    const lower = clause.toLowerCase();
+    const segments = clause.split(/\s+and\s+/).map(segment => segment.toLowerCase());
+    const live = segments.filter(segment => !excused(segment));
+    const local: MutationClaim[] = [];
+    for (const segment of live) local.push(...extractClaims(segment));
+    // A claim can span the live segments ("on 1042 and 1043 to $800 and
+    // didn't change 1045"): judge the live segments joined, too. Excused
+    // segments never re-enter — the join is built from live ones only,
+    // and only from segments carrying price language, so a prose segment
+    // that merely mentions a car ("the customer asked about stock 1043")
+    // never joins a claim.
+    // Claim-relevant segments: those with price language, plus bare list
+    // items (a segment that is only a stock mention). A prose segment
+    // that merely mentions a car is neither.
+    const relevant = live.filter(segmentRelevant);
+    if (relevant.length > 1) local.push(...extractClaims(relevant.join(' and ')));
+    if (!segments.some(excused)) {
+      const span = extractClaims(lower);
+      // The whole-clause span judges object and verb across an "and", but
+      // its price claims may only name (or leave dangling) cars the
+      // claim-relevant segments name — a prose segment's car is not part
+      // of the claim.
+      if (relevant.length < live.length) {
+        const relevantText = relevant.join(' and ');
+        const relevantFacts = claimFacts(relevantText);
+        const allowed = new Set(relevantFacts.stocks);
+        const relevantClaims = extractClaims(relevantText);
+        // Record-claim narrowing exists for one situation: prose polluting
+        // a price claim's clause. A clause claiming no price at all keeps
+        // its record claims exactly as extracted.
+        const priceContext = span.some(claim => claim.kind === 'price' || claim.kind === 'discount')
+          || local.some(claim => claim.kind === 'price' || claim.kind === 'discount');
+        for (let i = span.length - 1; i >= 0; i--) {
+          const claim = span[i];
+          if (claim.kind === 'record' && priceContext && !relevantClaims.some(other => other.kind === 'record' && JSON.stringify(other.support) === JSON.stringify(claim.support))) {
+            // A record claim the claim-relevant segments do not reproduce
+            // combines a verb and an object from different worlds ("updated
+            // the price … and the customer asked") — unless the object sits
+            // in a verb-less segment of its own ("…and the customer
+            // record."), which is a genuine coordinated claim sharing the
+            // clause's verb.
+            const objectName = Object.keys(recordFamilies).find(name => recordFamilies[name] === claim.support);
+            const coordinated = objectName !== undefined && live.some(segment => !relevant.includes(segment)
+              && new RegExp(`\\b${objectName}\\b`).test(segment)
+              && !/\b(updated|saved|changed|created|deleted|marked|added|scheduled|closed|asked|said|told|wants|reads|claims)\b/.test(segment));
+            if (!coordinated) { span.splice(i, 1); continue; }
+          }
+          if (claim.kind !== 'price' && claim.kind !== 'discount') continue;
+          claim.stocks = (claim.stocks ?? []).filter(stock => allowed.has(stock));
+          claim.dangling = (claim.dangling ?? []).filter(stock => allowed.has(stock));
+          // The claim's facts narrow with its text: amounts, bindings, and
+          // starting prices come from the claim-relevant segments only, so
+          // a prose segment's money ("asked about a $50 deposit") never
+          // enters the claim.
+          claim.amounts = relevantFacts.amounts;
+          claim.bindings = relevantFacts.bindings;
+          claim.fromAmounts = relevantFacts.fromAmounts;
+          claim.fromBindings = relevantFacts.fromBindings;
+          claim.byAmounts = relevantFacts.byAmounts;
+          claim.text = relevantText;
+        }
+      }
+      local.push(...span);
+    }
+    const liveText = live.join(' and ');
+    return {lower, live, local, facts: claimFacts(lower), liveText, liveFacts: claimFacts(liveText)};
+  });
+  // A price claim defers when the first amount phrase at or after its
+  // clause — up to the next clause with a price claim of its own — is a
+  // "from $" with no "to $": the result is stated later ("reduced the
+  // price on 1042, 1043, and 1044 from $1,000, to $800").
+  const hasPrice = parts.map(part => part.local.some(claim => claim.kind === 'price'));
+  const defers = parts.map((part, index) => {
+    if (!hasPrice[index]) return false;
+    // A claim that states its own resulting price never defers, whatever
+    // a later clause says.
+    if (/\bto\s+\$/.test(part.lower)) return false;
+    if (/\bfrom\s+\$/.test(part.lower)) return true;
+    for (let next = index + 1; next < parts.length && !hasPrice[next]; next++) {
+      if (/\bto\s+\$/.test(parts[next].lower)) return false;
+      if (/\bfrom\s+\$/.test(parts[next].lower)) return true;
+    }
+    return false;
+  });
+  // Pass 2: judge in order, carrying clause context. A stock named in a
+  // clause with no price claim of its own ("For STOCK-98, …") binds the
+  // next clause's claim; a deferred claim absorbs the stocks named while
+  // it waits; a verb-less clause naming a car and a price continues the
+  // sentence's claim and inherits any stocks whose claims stated no
+  // amount (a shared trailing price binds the whole list) — and resolves
+  // them, so the next continuation starts clean.
+  let pendingStocks: string[] = [];
+  // Pending stocks named by a list-like clause ("…and stock 1043 and
+  // stock 1044 as well") are validated at sentence end; a stock merely
+  // mentioned by a prose clause ("the customer asked about stock 1043")
+  // was never claimed and is not.
+  let listPending: string[] = [];
+  let deferred: MutationClaim | null = null;
+  let sawPriceClaim = false;
+  const amountlessStocks: string[] = [];
+  let dangling: string[] = [];
+  const flushDeferred = (amounts?: number[]) => {
+    if (!deferred) return;
+    if (amounts) deferred.amounts = amounts;
+    deferred.stocks = [...new Set([...(deferred.stocks ?? []), ...pendingStocks])];
+    claims.push(deferred);
+    sawPriceClaim = true;
+    if (!deferred.amounts?.length) amountlessStocks.push(...(deferred.stocks ?? []));
+    deferred = null;
+  };
+  // Sentence-level semantics a continuation inherits from the claim it
+  // finishes: whether it speaks of list prices, and the direction of the
+  // change (the first directional claim in the sentence decides).
+  const sentenceList = parts.some(part => part.local.some(claim => (claim.kind === 'price' || claim.kind === 'discount') && /\blist prices?\b/.test(claim.text ?? '')));
+  const sentenceDirection = (() => {
+    for (const part of parts) for (const claim of part.local) {
+      if (claim.kind !== 'price' && claim.kind !== 'discount') continue;
+      if (claim.kind === 'discount' || /\b(reduced|lowered|dropped|cut|decreased)\b/.test(claim.text ?? '')) return 'down' as const;
+      if (/\b(raised|increased)\b/.test(claim.text ?? '')) return 'up' as const;
+    }
+    return null;
+  })();
+  parts.forEach((part, index) => {
+    const priceClaims = part.local.filter(claim => claim.kind === 'price' || claim.kind === 'discount');
+    // Continuation and flush logic reads only claim-relevant segments, so
+    // a prose segment in the same clause ("the customer asked about
+    // stock 1044") cannot contribute cars or prices.
+    const relevantLive = part.live.filter(segmentRelevant);
+    const synthText = relevantLive.join(' and ');
+    const synthFacts = claimFacts(synthText);
+    const newDangling: string[] = [];
+    if (deferred && priceClaims.length) flushDeferred();
+    // The deferred claim takes only the first price the clause states;
+    // any later price in it belongs to a continuation of its own.
+    else if (deferred && /\b(?:to|at)\s+\$/.test(synthText)) flushDeferred(synthFacts.amounts.slice(0, 1));
+    if (!priceClaims.length && sawPriceClaim && /\b(?:to|at)\s+\$/.test(synthText)) {
+      // One continuation claim per price: cars paired with a price take
+      // it; cars named earlier without one (the list this clause finishes,
+      // any still-pending names, and cars left dangling by the previous
+      // clause) take the first price stated here.
+      const parsed = continuationParse(synthText);
+      const bound = new Set(parsed.bindings.map(binding => binding.stock));
+      const groups = new Map<number, string[]>();
+      for (const binding of parsed.bindings) groups.set(binding.amount, [...(groups.get(binding.amount) ?? []), binding.stock]);
+      const unbound = [...new Set([...parsed.leading.filter(stock => !bound.has(stock)), ...pendingStocks, ...amountlessStocks, ...dangling])];
+      if (unbound.length && synthFacts.amounts.length) groups.set(synthFacts.amounts[0], [...(groups.get(synthFacts.amounts[0]) ?? []), ...unbound]);
+      // Group claims carry no source text — their stocks are exact by
+      // construction, and the evidence-token scan over the shared clause
+      // text would pull in the cars of the other groups. They do carry
+      // the sentence's semantics as markers: a list-price restriction and
+      // a reduction/raising direction stated by the claim they continue,
+      // plus any starting prices this clause pairs with their cars.
+      const marker = [sentenceList ? 'list price' : '', sentenceDirection === 'down' ? 'reduced' : sentenceDirection === 'up' ? 'raised' : ''].filter(Boolean).join(' ');
+      for (const [amount, stocks] of groups) {
+        const fromBindings = parsed.fromBindings.filter(binding => stocks.includes(binding.stock));
+        priceClaims.push({kind: 'price', support: priceSupport, stocks, amounts: [amount],
+          ...(fromBindings.length ? {fromBindings} : parsed.clauseFroms.length ? {fromAmounts: parsed.clauseFroms} : {}),
+          ...(marker ? {text: marker} : {})});
+      }
+      if (groups.size) { amountlessStocks.length = 0; dangling = parsed.dangling; }
+    }
+    for (const claim of priceClaims) {
+      // A stock named after the claim's last amount dangles: this claim
+      // does not price it, so it leaves the claim and waits for the
+      // continuation (or the sentence-end leftover) to judge it.
+      if (claim.dangling?.length) {
+        newDangling.push(...claim.dangling);
+        claim.stocks = (claim.stocks ?? []).filter(stock => !claim.dangling!.includes(stock));
+        if (!claim.stocks.length && !claim.amounts?.length) continue;
+      }
+      if (!claim.stocks?.length && pendingStocks.length) claim.stocks = [...pendingStocks];
+      // Both judgment levels can state the same claim; deferring only the
+      // first copy would let the duplicate pass on the starting price.
+      // Copies merge, so a multi-car claim keeps all its cars.
+      if (claim.kind === 'price' && defers[index]) {
+        if (!deferred) deferred = claim;
+        else deferred.stocks = [...new Set([...(deferred.stocks ?? []), ...(claim.stocks ?? [])])];
+        continue;
+      }
+      claims.push(claim);
+    }
+    // A stock counts as amount-less only if no claim in this clause priced
+    // it: a segment-level copy often names the car while the joined copy
+    // carries its price, and the priced copy resolves it.
+    const pricedHere = new Set(priceClaims.filter(claim => claim.amounts?.length).flatMap(claim => claim.stocks ?? []));
+    for (const claim of priceClaims) if (claim.kind === 'price' && !claim.amounts?.length)
+      amountlessStocks.push(...(claim.stocks ?? []).filter(stock => !pricedHere.has(stock)));
+    // A clause with claims of its own ends any continuation in progress —
+    // but cars left dangling by earlier clauses are validated first, not
+    // discarded: any the new claims do not price still need a write.
+    if (part.local.some(claim => claim.kind === 'price' || claim.kind === 'discount')) {
+      const priced = new Set(priceClaims.flatMap(claim => [...(claim.stocks ?? []), ...(claim.bindings ?? []).map(binding => binding.stock)]));
+      const leftover = dangling.filter(stock => !priced.has(stock));
+      if (leftover.length) claims.push({kind: 'price', support: priceSupport, stocks: leftover, amounts: []});
+      dangling = newDangling;
+    }
+    if (priceClaims.length) sawPriceClaim = true;
+    claims.push(...part.local.filter(claim => claim.kind !== 'price' && claim.kind !== 'discount'));
+    // Pending names accumulate across consecutive claim-less clauses and
+    // are consumed by the next clause with a claim; a claim clause's own
+    // names belong to its claims, never to a later continuation.
+    if (priceClaims.length) { pendingStocks = []; listPending = []; }
+    else {
+      // Names count only from claim-relevant segments: a stock named in
+      // prose ("the customer asked about stock 1043") or inside an excused
+      // segment (quoted, attributed, negated) is not pending.
+      const named = [...synthFacts.stocks];
+      for (const segment of relevantLive) {
+        const lead = segment.match(/^\s*(?:and\s+)?(\d[\w-]{1,})\b/)?.[1];
+        if (lead) named.push(lead.toUpperCase());
+      }
+      if (named.length) {
+        pendingStocks = [...new Set([...pendingStocks, ...named])];
+        if (isStockListText(synthText)) listPending = [...new Set([...listPending, ...named])];
+      }
+      // Only a list-like fragment (a stock mention and little else) leaves
+      // cars dangling; a clause doing something else with a car ("waved
+      // at STOCK-99") is not part of the price list.
+      if (sawPriceClaim && isStockListText(synthText))
+        dangling = [...new Set([...dangling, ...continuationParse(synthText).dangling])];
+    }
+  });
+  // Cars left dangling or still pending at the end of the sentence
+  // ("…and stock 1043 and stock 1044 as well") were claimed at no stated
+  // price: they still need a write.
+  const leftoverStocks = [...new Set([...dangling, ...listPending])];
+  if (leftoverStocks.length && sawPriceClaim) claims.push({kind: 'price', support: priceSupport, stocks: leftoverStocks, amounts: []});
+  flushDeferred();
   return claims;
 }
 export function successfulWrites(transcript: {tool: string; ok: boolean}[]): string[] {
   return transcript.filter(entry => entry.ok && priceForTool(entry.tool)?.actionClass === 'write').map(entry => entry.tool);
 }
-export function unsupportedMutationClaim(reply: string, transcript: {tool: string; ok: boolean}[]): boolean {
+// Structured evidence for one successful write (#288): which records it
+// touched and which price values it set, taken from the call arguments and
+// confirmed against the tool result (a create's id and a deal's vehicle
+// only exist in the result). Only fields the tool actually sets count as
+// prices: update_deal contributes prices only when it carried pencils, and
+// set_working_pencil contributes none.
+// Vehicle prices a tool result shows, keyed by vehicle id and stock
+// number. Used to learn what a record cost before a later write, so a
+// write that merely carries the current price along (a full-object
+// vehicle update that changes only the mileage) is not mistaken for a
+// price change.
+export function observeVehiclePrices(resultText: string, known: Map<string, number>): void {
+  let root: unknown;
+  try { root = JSON.parse(resultText); } catch { return; }
+  const walk = (value: unknown, depth: number): void => {
+    if (!value || typeof value !== 'object' || depth > 4) return;
+    if (Array.isArray(value)) { for (const item of value.slice(0, 500)) walk(item, depth + 1); return; }
+    const record = value as Record<string, unknown>;
+    if (typeof record.listPrice === 'number' && Number.isSafeInteger(record.listPrice)) {
+      if (typeof record.id === 'string') known.set(record.id, record.listPrice);
+      if (typeof record.stockNumber === 'string') known.set(record.stockNumber.toUpperCase(), record.listPrice);
+    }
+    for (const key of ['data', 'vehicle', 'vehicles', 'items']) if (key in record) walk(record[key], depth + 1);
+  };
+  walk(root, 0);
+}
+
+// Pencil prices a tool result shows, keyed by pencil id — the same
+// before-state tracking as vehicle prices, so a pencil write that only
+// carries its current price along is not price-change evidence either.
+export function observePencilPrices(resultText: string, known: Map<string, number>): void {
+  let root: unknown;
+  try { root = JSON.parse(resultText); } catch { return; }
+  const walk = (value: unknown, depth: number): void => {
+    if (!value || typeof value !== 'object' || depth > 5) return;
+    if (Array.isArray(value)) { for (const item of value.slice(0, 500)) walk(item, depth + 1); return; }
+    const record = value as Record<string, unknown>;
+    // Pencil ids are unique only within a deal, so the observation key
+    // pairs the owning deal's id with the pencil's.
+    if (Array.isArray(record.pencils)) for (const pencil of record.pencils)
+      if (pencil && typeof pencil === 'object' && typeof (pencil as Record<string, unknown>).id === 'string'
+        && typeof (pencil as Record<string, unknown>).price === 'number' && Number.isSafeInteger((pencil as Record<string, unknown>).price)) {
+        const pencilId = (pencil as Record<string, unknown>).id as string;
+        known.set(typeof record.id === 'string' ? `${record.id}:${pencilId}` : pencilId, (pencil as Record<string, unknown>).price as number);
+      }
+    for (const key of Object.keys(record)) walk(record[key], depth + 1);
+  };
+  walk(root, 0);
+}
+
+export function mutationEvidence(tool: string, input: unknown, resultText: string, priorPrices?: ReadonlyMap<string, number>, priorPencilPrices?: ReadonlyMap<string, number>): MutationEvidence {
+  const args = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  let data: Record<string, unknown> = {};
+  try { const parsed = JSON.parse(resultText) as {data?: unknown}; if (parsed.data && typeof parsed.data === 'object') data = parsed.data as Record<string, unknown>; } catch { /* Unparseable result: fall back to the arguments alone. */ }
+  const vehicle = (data.vehicle && typeof data.vehicle === 'object' ? data.vehicle : {}) as Record<string, unknown>;
+  const ids = [args.id, data.id, data.vehicleId, vehicle.id].filter((value): value is string => typeof value === 'string');
+  const stockNumbers = [args.stockNumber, data.stockNumber, vehicle.stockNumber].filter((value): value is string => typeof value === 'string');
+  const prices: number[] = [];
+  const price = (value: unknown) => { if (typeof value === 'number' && Number.isSafeInteger(value)) prices.push(value); };
+  // Confirmed values win: the result is what the write actually left behind,
+  // so a price the server adjusted or rejected never counts from the request
+  // alone. Arguments are the fallback when the result carries no value.
+  const pencils = (Array.isArray(data.pencils) ? data.pencils : []).filter((pencil): pencil is Record<string, unknown> => !!pencil && typeof pencil === 'object');
+  if (tool === 'create_vehicle' || tool === 'update_vehicle') {
+    price(Number.isSafeInteger(data.listPrice) ? data.listPrice : args.listPrice);
+    // A vehicle update is a full-object write: it resubmits the current
+    // price even when only another field changed. When the turn already
+    // observed this vehicle's price and the write confirms that same
+    // price, the write set no price — it proves nothing about one.
+    if (priorPrices && prices.length) {
+      const keys = [...ids, ...stockNumbers.map(stock => stock.toUpperCase())];
+      for (let i = prices.length - 1; i >= 0; i--)
+        if (keys.some(key => priorPrices.get(key) === prices[i])) prices.splice(i, 1);
+    }
+  }
+  // Previous and resulting prices stay paired per record: a change is a
+  // (from, to) pair for one vehicle or one pencil, so checks never mix
+  // one write's starting price with another's result.
+  const changes: {from: number; to: number}[] = [];
+  const pencilPrior = (pencilId: unknown) => {
+    if (typeof pencilId !== 'string' || !priorPencilPrices) return undefined;
+    for (const dealId of [args.id, data.id]) if (typeof dealId === 'string') {
+      const hit = priorPencilPrices.get(`${dealId}:${pencilId}`);
+      if (hit !== undefined) return hit;
+    }
+    return priorPencilPrices.get(pencilId);
+  };
+  if (tool === 'create_pencil' || tool === 'update_pencil') {
+    const written = pencils.find(pencil => pencil.id === args.pencilId);
+    // When the result carries a pencils field and the written pencil is not
+    // confirmed in it (an empty list confirms nothing), never fall back to
+    // the requested price. The fallback is only for results with no field.
+    if (written) price(written.price); else if (!('pencils' in data)) price(args.price);
+    // A pencil write resubmits the pencil's price even when only another
+    // field changed (a new term, say). A confirmed price the turn already
+    // observed for this pencil is carried, not set — same rule as vehicles.
+    const prior = pencilPrior(args.pencilId);
+    if (prior !== undefined && prices.length) {
+      changes.push({from: prior, to: prices[0]});
+      if (prices[0] === prior) prices.splice(0, 1);
+    }
+  }
+  if (tool === 'update_deal' && Array.isArray(args.pencils)) {
+    const wanted = new Set(args.pencils.map(pencil => (pencil as Record<string, unknown>)?.id));
+    const confirmed = pencils.filter(pencil => wanted.has(pencil.id));
+    // Same rule as pencils above: a result carrying the field confirms
+    // only what it lists; the request is the fallback only when the
+    // result carries no pencils field at all.
+    for (const pencil of 'pencils' in data ? confirmed : args.pencils) {
+      const prior = pencilPrior((pencil as Record<string, unknown>)?.id);
+      const value = (pencil as Record<string, unknown>)?.price;
+      if (prior !== undefined && typeof value === 'number' && Number.isSafeInteger(value)) changes.push({from: prior, to: value});
+      if (typeof value === 'number' && value === prior) continue;
+      price(value);
+    }
+  }
+  if ((tool === 'create_vehicle' || tool === 'update_vehicle') && priorPrices) {
+    const keys = [...ids, ...stockNumbers.map(stock => stock.toUpperCase())];
+    const confirmedPrice = Number.isSafeInteger(data.listPrice) ? data.listPrice as number : args.listPrice;
+    for (const key of keys) {
+      const prior = priorPrices.get(key);
+      if (prior !== undefined && typeof confirmedPrice === 'number' && Number.isSafeInteger(confirmedPrice)) { changes.push({from: prior, to: confirmedPrice}); break; }
+    }
+  }
+  const kind = tool === 'create_vehicle' || tool === 'update_vehicle' ? 'vehicle' as const
+    : tool === 'create_pencil' || tool === 'update_pencil' || tool === 'update_deal' ? 'pencil' as const : undefined;
+  return {tool, ids: [...new Set(ids)], stockNumbers: [...new Set(stockNumbers)], prices, ...(kind ? {kind} : {}), ...(changes.length ? {changes} : {})};
+}
+function priceClaimSupported(claim: MutationClaim, evidence: MutationEvidence[]): boolean {
+  const kindOf = (entry: MutationEvidence) => entry.kind ?? (entry.tool === 'create_vehicle' || entry.tool === 'update_vehicle' ? 'vehicle' : 'pencil');
+  const priced = evidence.filter(entry => entry.prices.length);
+  if (!priced.length) return false;
+  // Supersession: among vehicle writes, a later write to the same vehicle
+  // id retires the earlier one entirely — including under a new stock
+  // number when the vehicle was renumbered. Only the latest priced write
+  // per (kind, vehicle) counts after that: an earlier price, and a price
+  // of the other kind (a pencil is not the list price), prove nothing
+  // about what the price is now.
+  const superseded = new Set<MutationEvidence>();
+  const vehicleWrites = priced.filter(entry => kindOf(entry) === 'vehicle');
+  vehicleWrites.forEach((entry, i) => { for (let j = i + 1; j < vehicleWrites.length; j++)
+    if (vehicleWrites[j].ids.some(id => entry.ids.includes(id))) superseded.add(entry); });
+  const live = priced.filter(entry => !superseded.has(entry));
+  // Stock numbers an entry covers: its own, plus any linked to its record
+  // ids by other surviving entries (a pencil result may carry only the
+  // vehicle id). Links come from surviving entries only, so a retired
+  // write's stock number never attaches to its replacement.
+  const idStocks = new Map<string, Set<string>>();
+  for (const entry of live) for (const id of entry.ids) {
+    const set = idStocks.get(id) ?? new Set<string>();
+    for (const stock of entry.stockNumbers) set.add(stock.toUpperCase());
+    idStocks.set(id, set);
+  }
+  const effStocks = (entry: MutationEvidence) => new Set([...entry.stockNumbers.map(stock => stock.toUpperCase()),
+    ...entry.ids.flatMap(id => [...(idStocks.get(id) ?? [])])]);
+  // Truly unattributed priced writes (no ids, no stock numbers) can back
+  // an amount, but an entry that identifies a different vehicle — by id
+  // alone — never backs a claim naming this one.
+  const general = live.filter(entry => !entry.ids.length && !entry.stockNumbers.length);
+  const latest = new Map<string, MutationEvidence>();
+  for (const entry of live) for (const stock of effStocks(entry)) latest.set(`${kindOf(entry)}|${stock}`, entry);
+  const listOnly = /\blist prices?\b/.test(claim.text ?? '');
+  const pencilOnly = /\bpencil prices?\b/.test(claim.text ?? '');
+  const forStock = (stock: string) => {
+    const entries = [...general];
+    if (!pencilOnly) { const vehicle = latest.get(`vehicle|${stock}`); if (vehicle) entries.push(vehicle); }
+    if (!listOnly) { const pencil = latest.get(`pencil|${stock}`); if (pencil) entries.push(pencil); }
+    return entries;
+  };
+  const pool = [...new Set([...general,
+    ...[...latest.entries()].filter(([key]) => (!listOnly || key.startsWith('vehicle|')) && (!pencilOnly || key.startsWith('pencil|'))).map(([, entry]) => entry),
+    // A priced write attached to no stock at all (an id with no known
+    // stock number) still backs a claim that names no vehicle.
+    ...live.filter(entry => !effStocks(entry).size)])];
+  // One write must support the whole claim: the amount it set, the
+  // direction it moved, the delta, and the starting price are never
+  // combined across different writes. Change checks apply only when the
+  // write's previous price was observed; without one there is nothing to
+  // check against and the older rules decide.
+  const direction = claim.kind === 'discount' || /\b(reduced|lowered|dropped|cut|decreased)\b/.test(claim.text ?? '') ? 'down' as const
+    : /\b(raised|increased)\b/.test(claim.text ?? '') ? 'up' as const : null;
+  const deltaFor = (stock?: string) => {
+    if (claim.kind === 'discount' && claim.amounts?.length) {
+      // Several discounts in one claim pair with their vehicles in order.
+      if (stock && claim.amounts.length > 1 && (claim.stocks ?? []).length === claim.amounts.length)
+        return claim.amounts[(claim.stocks ?? []).indexOf(stock)];
+      return claim.amounts[0];
+    }
+    return claim.byAmounts?.[0];
+  };
+  const entrySupports = (entry: MutationEvidence, stock?: string) => {
+    const bound = stock ? (claim.bindings ?? []).filter(binding => binding.stock === stock).map(binding => binding.amount) : [];
+    const boundFroms = stock ? (claim.fromBindings ?? []).filter(binding => binding.stock === stock).map(binding => binding.from) : [];
+    if (claim.kind === 'price' && claim.amounts?.length) {
+      // A bound stock must match its paired prices exactly; an unbound one
+      // (named with no price of its own, e.g. a deferred claim whose price
+      // arrived in a later clause) must match at least one stated amount.
+      if (bound.length ? !bound.every(amount => entry.prices.includes(amount)) : !claim.amounts.some(amount => entry.prices.includes(amount))) return false;
+    }
+    const changes = entry.changes ?? [];
+    if (!changes.length) return true;
+    if (direction === 'down' && !changes.some(change => change.to < change.from)) return false;
+    if (direction === 'up' && !changes.some(change => change.to > change.from)) return false;
+    const delta = deltaFor(stock);
+    if (delta !== undefined && !changes.some(change => change.from - change.to === delta)) return false;
+    // A stated starting price and resulting price must be the same
+    // change: one pencil's start never pairs with another's result.
+    if (bound.length && boundFroms.length && !bound.every(amount => changes.some(change => change.to === amount && boundFroms.includes(change.from)))) return false;
+    const froms = boundFroms.length ? boundFroms : claim.fromAmounts ?? [];
+    if (froms.length && !froms.every(amount => changes.some(change => change.from === amount))) return false;
+    return true;
+  };
+  // Vehicles the claim names: extracted stock tokens, plus any evidence
+  // stock number the claim text mentions as a bare token ("on 1042") — a
+  // bare token only binds when it is a real stock number from a write.
+  const named = new Set(claim.stocks ?? []);
+  if (claim.text) {
+    // Money is stripped first: "$800" is an amount, never a stock mention,
+    // even when some car really is stocked as "800".
+    const tokens = new Set(claim.text.replace(/\$[\d,.]+/g, ' ').toUpperCase().split(/[^A-Z0-9-]+/).filter(Boolean));
+    // A car the claim itself leaves dangling is priced by a later claim,
+    // never by this one, however often the text mentions it.
+    for (const entry of evidence) for (const stock of entry.stockNumbers)
+      if (tokens.has(stock.toUpperCase()) && !(claim.dangling ?? []).includes(stock.toUpperCase())) named.add(stock.toUpperCase());
+  }
+  if (named.size) {
+    // Every vehicle the claim names must have its own supporting write —
+    // a single write that satisfies the amount and change checks for it.
+    return [...named].every(stock => forStock(stock).some(entry => entrySupports(entry, stock)));
+  }
+  // A claim naming no vehicle is supported by any single write that
+  // satisfies its amount and change checks.
+  return pool.some(entry => entrySupports(entry));
+}
+export function unsupportedMutationClaim(reply: string, transcript: {tool: string; ok: boolean}[], evidence: MutationEvidence[] = []): boolean {
   const writes = successfulWrites(transcript);
   // Quoted passages (3+ words) are reported speech, not the assistant's own
   // claim. A short quoted span stays: 'I called "update_vehicle"' asserts
@@ -114,7 +788,8 @@ export function unsupportedMutationClaim(reply: string, transcript: {tool: strin
   const own = stripQuotes(stripQuotes(stripQuotes(reply, /“[^”]*”/g), /"[^"]*"/g), /‘[^’]*’/g);
   for (const sentence of own.split(/(?<=[.!?])\s+|\n+/)) {
     for (const claim of claimedMutations(sentence)) {
-      const supported = claim.support === null && claim.kind !== 'coupon' ? writes.length > 0
+      const supported = claim.kind === 'price' || claim.kind === 'discount' ? priceClaimSupported(claim, evidence)
+        : claim.support === null && claim.kind !== 'coupon' ? writes.length > 0
         : claim.support === null ? false
         : writes.some(tool => claim.support!.includes(tool));
       if (!supported) return true;
@@ -152,7 +827,9 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
     const result = await withinAssistantBudget(() => meter.beforeWrite(price), totalRemaining());
     return result === expired ? 'The assistant could not verify access. No further actions ran.' : result;
   };
-  const history = structuredClone(messages), transcript: {tool: string; ok: boolean}[] = [];
+  const history = structuredClone(messages), transcript: {tool: string; ok: boolean}[] = [], evidence: MutationEvidence[] = [];
+  const knownPrices = new Map<string, number>();
+  const knownPencilPrices = new Map<string, number>();
   const finish = async (reply: string) => {
     await recordUsage();
     // Call once even when no budget remains; never wait beyond the total deadline.
@@ -194,7 +871,7 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
         // withheld answer is never charged: return the replacement before
         // the answer charge below. Charges for actions that did execute
         // (reads, real writes) stand — that work was done.
-        if (unsupportedMutationClaim(reply, transcript)) return finish(successfulWrites(transcript).length ? unsupportedClaimPartial : unsupportedClaim);
+        if (unsupportedMutationClaim(reply, transcript, evidence)) return finish(successfulWrites(transcript).length ? unsupportedClaimPartial : unsupportedClaim);
         // D-16 (2026-11-13): per-action pricing only. The final answer is charged
         // as a no-tool answer (1 credit) only when no action charge settled this
         // turn; after charged actions it is free. Never expose an answer that
@@ -224,6 +901,14 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
         // reply tells the user work already done stands and to send another message.
         if (result === expired || remainingWork() < 0) { controller.abort(); return finish(timeLimit); }
         transcript.push({tool: call.name!, ok: !result.isError});
+        if (!result.isError) {
+          const resultText = result.content.map(block => block.text).join('\n');
+          // Evidence is computed against prices known before this call;
+          // the call's own result then becomes the known state.
+          if (price?.actionClass === 'write') evidence.push(mutationEvidence(call.name!, call.input, resultText, knownPrices, knownPencilPrices));
+          observeVehiclePrices(resultText, knownPrices);
+          observePencilPrices(resultText, knownPencilPrices);
+        }
         if (!result.isError && price) {
           const settlement = await charge(call.name!, price, usage); usage = zeroUsage;
           if (settlement) return finish(settlement);
