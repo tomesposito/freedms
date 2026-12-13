@@ -93,17 +93,23 @@ not a live model response.
 
 Website copy (Website settings → Website copy): the assistant drafts the
 home hero, About page, and the local page from the store's own facts and
-live inventory — one credit per draft, failed drafts free. A grounding check flags any
+live inventory — one credit per draft. Failed generations are free. A grounding check flags any
 claim the facts do not support; flags warn, they never block. Nothing
 goes live until the dealer approves, and stores that never draft see the
 built-in text exactly as before. The same section lists every vehicle
-with no description: draft one, or draft all with the credit total on
-the button. Approving a description writes it to the vehicle, so the
-website and the listing feeds carry the same words, and a price or
-mileage change afterward flags the description as stale. The capture
-below is the same local test-double tour as the chat capture.
+with no description. Draft one or start a batch of up to 100. Keep Website
+copy open to continue drafting, or pause and resume here later. The store
+can have one active batch at a time. Expand its summary to see each
+vehicle’s outcome and charge, including any credit already debited if
+saving the charge confirmation failed.
 
-![Demo Motors website copy review, with a vehicle description draft and the needs-description queue](docs/screenshots/website-copy.png)
+Approving a description writes it to the vehicle, so the website and the
+listing feeds carry the same words. A later price or mileage change flags
+the description as stale. These captures use the local assistant test double.
+
+![Demo Motors after reloading a paused description batch with one draft waiting for review](docs/screenshots/website-copy.png)
+
+![Completed batch with the credit charge for each of three vehicles](docs/screenshots/website-copy-complete.png)
 
 **Lot overview**
 

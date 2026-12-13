@@ -73,3 +73,15 @@ test('website copy populated state: draft cards carry basis, flags and approve/e
   assert.match(html, /Approve &amp; publish/);
   assert.match(html, /Draft home hero · 1 credit/);
 });
+
+test('saved batch survives an empty queue and reports failed charges safely', () => {
+  const batch = {batchId: 'abc', complete: false, total: 2, processing: false, creditsCharged: 1,
+    outcomes: [{vehicleId: 'v', stockNumber: '<stock>', creditsCharged: 1, result: {status: 'failed' as const, message: '<failure>'}}]};
+  assert.doesNotMatch(websiteCopyHtml(base), /<progress|data-resume/);
+  const saved = websiteCopyHtml({...base, batch});
+  assert.match(saved, /1 of 2 processed · 1 credit charged/);
+  assert.match(saved, /&lt;stock&gt; — &lt;failure&gt; \(1 credit\)/);
+  assert.match(saved, /Resume drafting/);
+  assert.doesNotMatch(saved, /data-draft-all/);
+  assert.doesNotMatch(websiteCopyHtml({...base, batch: {...batch, total: 1, complete: true}}), /data-resume/);
+});

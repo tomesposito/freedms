@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { VehicleInput } from '@freedms/shared';
+import type { DescriptionProgress, VehicleInput } from '@freedms/shared';
 import { MemoryRepositories } from '../src/memory.js';
 import { createHandler } from '../src/handler.js';
 import type { AssistantProvider } from '../src/assistant-provider.js';
 import { groundingFlags, cityOf, stateOf, draftClaim } from '../src/site-copy.js';
 import type { CopyDraft } from '@freedms/shared';
 
+const batchPath = '/settings/website-copy/draft-batch';
 const start = new Date('2026-12-05T12:00:00Z');
 const input: VehicleInput = {stockNumber: 'A1', vin: '1HGCM82633A004352', year: 2020, make: 'Ford', model: 'F-150', trim: 'XLT', mileage: 62410, status: 'available', listPrice: 3199500, cost: 1111000, reconCosts: [], dateStocked: '2026-11-01', location: 'Lot', notes: 'Private notes never in facts'};
 
@@ -17,16 +18,21 @@ function provider(text: string | Error): AssistantProvider {
   }};
 }
 
-async function setup(p: AssistantProvider | undefined, seed = true) {
+async function setup(p: AssistantProvider | undefined, seed = true, clock = () => start) {
   const repositories = new MemoryRepositories();
   for (const id of ['A', 'B']) await repositories.forTenant(id).provision({id, name: `Dealer ${id}`, address: `412 W Main St, Rockford, IL`, phone: '555-123-4567', createdAt: start.toISOString()}, {id: 'admin', name: 'Owner'}, {tenantId: id, userId: 'admin', role: 'admin', active: true}, {id: `provision-${id}`, tenantId: id, actorId: 'admin', aggregateId: id, aggregateVersion: 1, type: 'tenant.created', occurredAt: start.toISOString(), deliveryStatus: 'pending'});
-  const handler = createHandler(repositories, {decode: async () => {throw new Error('Offline only');}}, () => start, undefined, undefined, undefined, undefined, {assistantProvider: p, assistantSeedLocalPlan: seed});
-  const admin = (path: string, method = 'GET', body?: unknown, tenant = 'A') => handler({path, method, claims: {sub: 'admin', 'custom:tenant_id': tenant, iss: '', aud: '', exp: 0, token_use: 'id'}, body: body === undefined ? undefined : JSON.stringify(body)});
+  const handler = createHandler(repositories, {decode: async () => {throw new Error('Offline only');}}, clock, undefined, undefined, undefined, undefined, {assistantProvider: p, assistantSeedLocalPlan: seed});
+  const admin = (path: string, method = 'GET', body?: unknown, tenant = 'A', query?: Record<string, string>) => handler({path, method, query, claims: {sub: 'admin', 'custom:tenant_id': tenant, iss: '', aud: '', exp: 0, token_use: 'id'}, body: body === undefined ? undefined : JSON.stringify(body)});
   const add = async (changes: Partial<VehicleInput> = {}, tenant = 'A') => {const r = await admin('/vehicles', 'POST', {...input, ...changes}, tenant); assert.equal(r.statusCode, 201, r.body); return JSON.parse(r.body).data;};
   const get = (suffix = '/', tenant = 'A') => handler({path: `/public/${tenant}/site${suffix}`, method: 'GET'});
   const copy = (tenant = 'A') => admin('/settings/website-copy', 'GET', undefined, tenant).then(r => JSON.parse(r.body).data);
   const pool = (tenant = 'A') => admin('/assistant/pool', 'GET', undefined, tenant).then(r => JSON.parse(r.body).data);
-  return {repositories, handler, admin, add, get, copy, pool};
+  const step = async (batchId: string, vehicleIds?: string[]): Promise<DescriptionProgress> => {
+    const r = await admin(batchPath, 'POST', {batchId, vehicleIds});
+    assert.ok([200, 201].includes(r.statusCode), r.body);
+    return JSON.parse(r.body).data;
+  };
+  return {repositories, handler, admin, add, get, copy, pool, step};
 }
 
 test('draft, approve and publish: hero slot renders, one credit charged, fallback is byte-identical before approval', async () => {
@@ -185,19 +191,21 @@ test('vehicle descriptions (#240): batch charges only successes; reject sticks u
     if (prompt.includes('"stockNumber":"B2"')) throw new Error('provider down for this one');
     return {role: 'assistant', content: [{text: 'A used vehicle ready to see in person at our store.'}]};
   }};
-  const {add, admin, copy, pool} = await setup(picky);
+  const {add, admin, copy, pool, step} = await setup(picky);
   const v1 = await add();
   const v2 = await add({stockNumber: 'B2', vin: '1HGCM82633A004353'});
   const v3 = await add({stockNumber: 'B3', vin: '1HGCM82633A004354'});
   assert.equal((await copy()).needsDescriptionList.length, 3);
-  const batch = await admin('/settings/website-copy/draft-batch', 'POST', {vehicleIds: [v1.id, v2.id, v3.id]});
-  assert.equal(batch.statusCode, 201, batch.body);
-  const result = JSON.parse(batch.body).data;
-  assert.equal(result.drafted.length, 2); assert.equal(result.creditsCharged, 2);
-  assert.deepEqual(result.failed.map((f: {stockNumber: string}) => f.stockNumber), ['B2']);
+  await step('mixed', [v1.id, v2.id, v3.id]);
+  await step('mixed'); await step('mixed');
+  const result = await step('mixed');
+  assert.equal(result.outcomes.filter(o => o.result.status === 'drafted').length, 2);
+  assert.equal(result.creditsCharged, 2);
+  assert.deepEqual(result.outcomes.filter(o => o.result.status === 'failed').map(o => o.stockNumber), ['B2']);
   assert.equal((await pool()).usedCredits, 2);
   // Reject sticks to the facts hash; a price change makes it draftable again.
-  const draft = result.drafted.find((d: {vehicleId: string}) => d.vehicleId === v1.id);
+  const draft = result.outcomes.find(o => o.vehicleId === v1.id)!.result;
+  assert.ok(draft.status === 'drafted');
   await admin(`/settings/website-copy/drafts/${draft.id}/reject`, 'POST', {version: draft.version});
   assert.equal((await admin('/settings/website-copy/draft', 'POST', {vehicleId: v1.id})).statusCode, 409);
   const repriced = await admin(`/vehicles/${v1.id}`, 'PUT', {...input, listPrice: 2999500, version: v1.version});
@@ -497,12 +505,14 @@ test('batch queue (#285 correction): a vehicle drafted and approved elsewhere mi
     if (prompt.includes('"stockNumber":"A1"')) { aStarted(); await gate; }
     return {role: 'assistant', content: [{text: genericText}]};
   }};
-  const {add, admin, pool} = await setup(slow);
+  const {add, admin, pool, step} = await setup(slow);
   const vA = await add();
   const vB = await add({stockNumber: 'B2', vin: '1HGCM82633A004353'});
   await pool();
-  const batchPromise = admin('/settings/website-copy/draft-batch', 'POST', {vehicleIds: [vA.id, vB.id]});
+  await step('queue', [vA.id, vB.id]);
+  const batchPromise = step('queue');
   await started;
+  assert.equal((await step('queue')).processing, true);
   // B is drafted and approved on its own while the batch is still on A.
   const solo = await admin('/settings/website-copy/draft', 'POST', {vehicleId: vB.id});
   assert.equal(solo.statusCode, 201, solo.body);
@@ -510,11 +520,9 @@ test('batch queue (#285 correction): a vehicle drafted and approved elsewhere mi
   const soloApprove = await admin(`/settings/website-copy/drafts/${soloDraft.id}/approve`, 'POST', {version: soloDraft.version});
   assert.equal(soloApprove.statusCode, 200, soloApprove.body);
   release();
-  const batch = await batchPromise;
-  assert.equal(batch.statusCode, 201, batch.body);
-  const result = JSON.parse(batch.body).data;
-  assert.deepEqual(result.drafted.map((d: {vehicleId: string}) => d.vehicleId), [vA.id]);
-  assert.deepEqual(result.failed.map((f: {vehicleId: string}) => f.vehicleId), [vB.id]);
+  await batchPromise;
+  const result = await step('queue');
+  assert.deepEqual(result.outcomes.map(o => [o.vehicleId, o.result.status]), [[vA.id, 'drafted'], [vB.id, 'failed']]);
   assert.equal(result.creditsCharged, 1);
   assert.equal((await pool()).usedCredits, 2);
 });
@@ -639,4 +647,97 @@ test('a marker that never lands leaves the draft settling: unlisted, undecidable
   assert.equal(decide.statusCode, 409, decide.body); assert.match(decide.body, /COPY_DRAFT_SETTLING/);
   const redraft = await admin('/settings/website-copy/draft', 'POST', {slot: 'home-hero'});
   assert.equal(redraft.statusCode, 409, redraft.body); assert.match(redraft.body, /COPY_DRAFT_EXISTS/);
+});
+
+test('#289: 100 durable results, one inference per advance, isolated reads and idempotent replays', async () => {
+  let calls = 0;
+  const {admin, step, add, pool, repositories, copy} = await setup({configured: true, converse: async () => {
+    calls++;
+    return {role: 'assistant', content: [{text: descText}]};
+  }});
+  const ids: string[] = [];
+  for (let i = 0; i < 100; i++) ids.push((await add({vin: '1HGCM82633A00' + (4000 + i), stockNumber: 'B' + i})).id);
+  const repo = repositories.forTenant('A');
+  const cycle = (await repo.assistantCycle((await pool()).cycleStart))!;
+  await repo.saveAssistantCycle({...cycle, topUpCredits: 25, version: cycle.version + 1}, cycle.version);
+  const batchId = 'hundred';
+  let batch = await step(batchId, ids);
+  assert.equal(calls, 0);
+  assert.equal((await admin(batchPath, 'GET', undefined, 'B', {batchId})).statusCode, 404);
+  assert.equal((await admin(batchPath, 'POST', {batchId}, 'B')).statusCode, 404);
+  assert.equal((await copy('B')).batch, undefined);
+  assert.equal((await admin(batchPath, 'POST', {batchId, vehicleIds: ids.slice(1)})).statusCode, 409);
+  for (let i = 1; i <= 100; i++) {
+    batch = await step(batchId);
+    assert.equal(calls, i);
+    assert.equal(batch.outcomes.length, i);
+    assert.equal(batch.complete, i === 100);
+    if (i === 50) assert.deepEqual((await copy()).batch, batch);
+  }
+  assert.deepEqual(batch.outcomes.map(o => o.vehicleId), ids);
+  assert.ok(batch.outcomes.every(o => o.result.status === 'drafted' && o.creditsCharged === 1));
+  assert.deepEqual(await step(batchId, ids), batch);
+  assert.deepEqual(await step(batchId), batch);
+  assert.deepEqual(JSON.parse((await admin(batchPath, 'GET', undefined, 'A', {batchId})).body).data, batch);
+  assert.equal(calls, 100);
+  assert.equal(batch.creditsCharged, 100);
+  assert.equal((await pool()).usedCredits, 100);
+  const events = repositories.eventsForTest('A').filter(e => e.aggregateId === batchId);
+  assert.equal(events.length, 201);
+  assert.equal(events[0].type, 'description-batch.created');
+  assert.ok(events.slice(1).every((e, i) => e.type === 'description-batch.updated' && e.aggregateVersion === i + 2));
+});
+
+test('#289: charged marker failure counts, exhaustion closes all remaining items', async () => {
+  const {step, add, pool, repositories} = await setup(provider(descText));
+  const ids = [];
+  for (let i = 0; i < 4; i++) ids.push((await add({vin: '1HGCM82633A00435' + i, stockNumber: 'C' + i})).id);
+  const repo = repositories.forTenant('A');
+  const cycle = (await repo.assistantCycle((await pool()).cycleStart))!;
+  await repo.saveAssistantCycle({...cycle, allotmentCredits: 1, version: cycle.version + 1}, cycle.version);
+  const original = repositories.forTenant.bind(repositories);
+  repositories.forTenant = id => {
+    const r = original(id);
+    const write = r.crmWrite.bind(r);
+    r.crmWrite = async (rows, vehicles) => {
+      if (rows.some(({record}) => record.kind === 'copy-draft' && record.creditsCharged)) throw new Error('marker unavailable');
+      return write(rows, vehicles);
+    };
+    return r;
+  };
+  await step('limited', ids);
+  await step('limited');
+  const batch = await step('limited');
+  assert.equal(batch.complete, true);
+  assert.deepEqual(batch.outcomes.map(o => o.creditsCharged), [1, 0, 0, 0]);
+  assert.ok(batch.outcomes.every(o => o.result.status === 'failed' && o.result.message));
+  assert.equal(batch.creditsCharged, (await pool()).usedCredits);
+});
+
+test('#289: interrupted result write recovers the paid draft without repeating inference', async () => {
+  let now = start, calls = 0;
+  const {step, admin, add, repositories, pool} = await setup({configured: true, converse: async () => {
+    calls++;
+    return {role: 'assistant', content: [{text: descText}]};
+  }}, true, () => now);
+  await step('lost', [(await add()).id]);
+  const original = repositories.forTenant.bind(repositories);
+  repositories.forTenant = id => {
+    const r = original(id);
+    const write = r.crmWrite.bind(r);
+    r.crmWrite = async (rows, vehicles) => {
+      if (rows.some(({record}) => record.kind === 'description-batch' && record.outcomes.length)) throw new Error('interrupted');
+      return write(rows, vehicles);
+    };
+    return r;
+  };
+  assert.equal((await admin(batchPath, 'POST', {batchId: 'lost'})).statusCode, 500);
+  repositories.forTenant = original;
+  assert.equal((await step('lost')).processing, true);
+  now = new Date(start.getTime() + 600_000);
+  const recovered = await step('lost');
+  assert.equal(recovered.outcomes[0].result.status, 'drafted');
+  assert.equal(recovered.creditsCharged, 1);
+  assert.equal((await pool()).usedCredits, 1);
+  assert.equal(calls, 1);
 });

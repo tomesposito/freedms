@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { effectiveVehiclePhotos, type CopyDraft, type Principal, type SiteCopyFacts, type SiteCopySlot, type SiteCopySlotName, type Vehicle, type VehicleCopyFacts } from '@freedms/shared';
 import { AssistantBilling, zeroUsage, type AssistantMeter } from './assistant-billing.js';
 import { assistantUnavailable, type AssistantProvider } from './assistant-provider.js';
+import { descriptionBatch, latestBatch } from './description-batch.js';
 import { websiteDefaults } from './dealer-site.js';
 import { ApiError, conflict, missing } from './errors.js';
 import { parseBody, response, type ApiRequest, type ApiResponse } from './handler.js';
@@ -275,10 +276,7 @@ interface Deps { provider: AssistantProvider; billing: AssistantBilling }
 
 export async function siteCopy(request: ApiRequest, principal: Principal, repo: TenantRepository, now: Date, deps: Deps): Promise<ApiResponse> {
   if (principal.role !== 'admin') throw new ApiError(403, 'FORBIDDEN', 'Only administrators can manage website copy.');
-  // Claim timestamps tick with real elapsed time (#286 correction): a
-  // long sequential batch must not stamp its last claims with the
-  // request-start time, or the settlement window would already be half
-  // spent — or over — before those claims exist.
+  // Settlement windows start at the claim write, after generation.
   const startedAtMs = Date.now();
   const tick = () => new Date(now.getTime() + Math.max(0, Date.now() - startedAtMs));
   const method = request.method.toUpperCase();
@@ -365,7 +363,7 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
   // One vehicle description draft, same save-then-settle discipline as the
   // slot flow: a failed generation charges nothing and saves nothing; a
   // settlement failure voids the saved draft without sticking to the hash.
-  const draftVehicle = async (vehicle: Vehicle, precaptured?: {claim0: DraftClaim; blocked: boolean}): Promise<CopyDraft> => {
+  const draftVehicle = async (vehicle: Vehicle, precaptured?: {claim0: DraftClaim; batchId: string}): Promise<CopyDraft> => {
     const facts = vehicleCopyFacts(vehicle);
     const hash = vehicleFactsHash(facts);
     const blocked = (list: CopyDraft[]) => list.some(d => d.slot === 'vehicle' && d.vehicleId === vehicle.id && d.factsHash === hash && (d.status === 'waiting' || d.status === 'settling'))
@@ -373,7 +371,7 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     const matches = (d: CopyDraft) => d.slot === 'vehicle' && d.vehicleId === vehicle.id && d.factsHash === hash;
     const baseId = `vd-${vehicle.id}-${hash}`;
     const initialList = precaptured ? undefined : await repo.crmList('copy-draft');
-    if (precaptured ? precaptured.blocked : blocked(initialList!))
+    if (initialList && blocked(initialList))
       throw new ApiError(409, 'COPY_DRAFT_EXISTS', 'A draft from these same facts is already waiting, or you rejected one. Change the vehicle\'s price or mileage, then draft again.');
     // The claim this request is entitled to, captured before generation
     // (#285 correction): if the predecessor set moves while the provider
@@ -424,7 +422,7 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     const draftId = claim.id;
     const startVersion = claim.startVersion;
     const overwrite = claim.overwrite;
-    const draft: CopyDraft = {id: draftId, tenantId: principal.tenantId, kind: 'copy-draft', slot: 'vehicle', vehicleId: vehicle.id, vehicleFacts: facts, text: generated,
+    const draft: CopyDraft = {...(precaptured && {batchId: precaptured.batchId}), id: draftId, tenantId: principal.tenantId, kind: 'copy-draft', slot: 'vehicle', vehicleId: vehicle.id, vehicleFacts: facts, text: generated,
       factsUsed: facts, factsHash: hash, flags: vehicleGroundingFlags(generated, facts), basis: vehicleBasisLine(facts),
       status: 'settling', editedByDealer: false, creditsCharged: 0, chargeCycleStart, version: startVersion, createdAt: overwrite?.createdAt ?? date, updatedAt: date};
     await writeClaim(draft, startVersion, overwrite, 'A draft from these same facts is already waiting, or you rejected one. Change the vehicle\'s price or mileage, then draft again.');
@@ -437,38 +435,40 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     return vehicle;
   };
 
+  // Reconcile stranded settlements before reporting (#286): a draft is
+  // 'settling' only between its claim and the charged-marker write,
+  // both inside the drafting request. One still settling past the
+  // settlement window lost its outcome with that request — and age
+  // alone does not prove the debit landed (the request may have died
+  // before charging, or its charge may have failed while its void
+  // write failed too). So the outcome is read from the ledger, by the
+  // deterministic entry id the debit carries: landed — complete the
+  // marker and report the draft as waiting; provably absent — void
+  // the claim uncharged so the facts unstick; unestablishable — leave
+  // it settling and unreported rather than guessed at.
+  const reconcile = async (d: CopyDraft): Promise<CopyDraft> => {
+    if (d.status !== 'settling' || now.getTime() - Date.parse(d.updatedAt) < SETTLING_WINDOW_MS) return d;
+    const landed = await deps.billing.entryLanded(principal, draftChargeEntryId(d), new Date(d.createdAt), d.chargeCycleStart).catch(() => undefined);
+    if (landed === undefined) return d;
+    const reconciled: CopyDraft = landed
+      ? {...d, status: 'waiting', creditsCharged: 1, version: d.version + 1, updatedAt: now.toISOString()}
+      : {...d, status: 'rejected', version: d.version + 1, updatedAt: now.toISOString()};
+    try {
+      await repo.crmWrite([{record: reconciled, expectedVersion: d.version, event: event('copy-draft.updated', d.id, reconciled.version)}]);
+      return reconciled;
+    } catch { return d; }
+  };
+
   if (path === '/settings/website-copy' && method === 'GET') {
     onlyKeys(request.query ?? {}, []);
     const facts = await assembleSiteCopyFacts(repo);
     const slots = await repo.crmList('site-copy-slot');
     const rawDrafts = (await repo.crmList('copy-draft')).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    // Reconcile stranded settlements before reporting (#286): a draft is
-    // 'settling' only between its claim and the charged-marker write,
-    // both inside the drafting request. One still settling past the
-    // settlement window lost its outcome with that request — and age
-    // alone does not prove the debit landed (the request may have died
-    // before charging, or its charge may have failed while its void
-    // write failed too). So the outcome is read from the ledger, by the
-    // deterministic entry id the debit carries: landed — complete the
-    // marker and report the draft as waiting; provably absent — void
-    // the claim uncharged so the facts unstick; unestablishable — leave
-    // it settling and unreported rather than guessed at.
     const drafts: CopyDraft[] = [];
-    for (const d of rawDrafts) {
-      if (d.status !== 'settling' || now.getTime() - Date.parse(d.updatedAt) < SETTLING_WINDOW_MS) { drafts.push(d); continue; }
-      const landed = await deps.billing.entryLanded(principal, draftChargeEntryId(d), new Date(d.createdAt), d.chargeCycleStart).catch(() => undefined);
-      if (landed === undefined) { drafts.push(d); continue; }
-      const reconciled: CopyDraft = landed
-        ? {...d, status: 'waiting', creditsCharged: 1, version: d.version + 1, updatedAt: now.toISOString()}
-        : {...d, status: 'rejected', version: d.version + 1, updatedAt: now.toISOString()};
-      try {
-        await repo.crmWrite([{record: reconciled, expectedVersion: d.version, event: event('copy-draft.updated', d.id, reconciled.version)}]);
-        drafts.push(reconciled);
-      } catch { drafts.push(d); }
-    }
+    for (const d of rawDrafts) drafts.push(await reconcile(d));
     const status = await deps.billing.status(principal).catch(() => undefined);
     const assistantState = !deps.provider.configured || !status ? 'off' as const
-      : status.status === 'disabled' ? 'disabled' as const : status.status === 'ok' ? 'available' as const : 'off' as const;
+      : status.status === 'disabled' ? 'disabled' as const : status.status === 'ok' ? 'available' as const : status.status === 'exhausted' ? 'exhausted' as const : 'off' as const;
     const available = await repo.list({status: 'available'});
     const visible = publiclyVisibleVehicles(available);
     // A vehicle with a draft already waiting is being handled — it leaves
@@ -511,57 +511,31 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     const state = facts.vehicleCount === 0 && !facts.address && !facts.hours && !facts.aboutNote && !live.length && !waiting.length ? 'empty' as const
       : gaps.length || facts.vehicleCount < 3 ? 'thin' as const : 'populated' as const;
     return response(200, {data: {state, assistantState, facts, gaps, hasSettings: !!settings, currentAbout: settings?.about ?? '',
-      draftsWaiting,
+      draftsWaiting, batch: await latestBatch(repo),
       needsDescriptionList: needsList.map(v => { const f = vehicleCopyFacts(v); return {id: v.id, stockNumber: f.stockNumber, year: f.year, make: f.make, model: f.model, trim: f.trim, mileage: f.mileage, listPriceCents: f.listPriceCents, photoCount: f.photoCount}; }),
       staleDescriptions,
       live, stale: live.filter(s => s.stale.length),
       tiles: {draftsWaiting: waiting.length, needsDescription, stale: live.filter(s => s.stale.length).length + staleDescriptions.length}}});
   }
 
-  if (path === '/settings/website-copy/draft-batch' && method === 'POST') {
-    const b = parseBody(request.body); onlyKeys(b, ['vehicleIds']);
-    if (!Array.isArray(b.vehicleIds) || !b.vehicleIds.length || b.vehicleIds.length > 100 || new Set(b.vehicleIds).size !== b.vehicleIds.length)
-      throw invalid('Choose the vehicles to draft.');
-    if (!deps.provider.configured) throw assistantUnavailable();
-    const drafted: CopyDraft[] = [];
-    const failed: {vehicleId: string; stockNumber: string; message: string}[] = [];
-    const vehicles: Vehicle[] = [];
-    for (const id of b.vehicleIds) {
-      try { vehicles.push(await visibleVehicle(id)); } catch (error) {
-        failed.push({vehicleId: String(id), stockNumber: '', message: error instanceof ApiError ? error.message : 'That vehicle could not be drafted.'});
+  if (path === '/settings/website-copy/draft-batch' && (method === 'POST' || method === 'GET')) {
+    return descriptionBatch(request, principal, repo, {
+      configured: deps.provider.configured, tick, reconcile,
+      capture(vehicle, drafts) {
+        if (!isPubliclyVisibleVehicle(vehicle)) return;
+        const factsHash = vehicleFactsHash(vehicleCopyFacts(vehicle));
+        const matches = (d: CopyDraft) => d.slot === 'vehicle' && d.vehicleId === vehicle.id && d.factsHash === factsHash;
+        if (drafts.some(d => matches(d) && (d.status === 'waiting' || d.status === 'settling' ||
+          (d.status === 'rejected' && d.creditsCharged > 0)))) return;
+        const claim = draftClaim(drafts, matches, `vd-${vehicle.id}-${factsHash}`);
+        return {vehicleId: vehicle.id, stockNumber: vehicle.stockNumber, factsHash, claimId: claim.id, startVersion: claim.startVersion};
+      },
+      async generate(vehicle, item, batchId) {
+        if (!isPubliclyVisibleVehicle(vehicle) || vehicleFactsHash(vehicleCopyFacts(vehicle)) !== item.factsHash)
+          throw invalid('Vehicle changed or is no longer available. Review it before drafting again.');
+        return draftVehicle(vehicle, {batchId, claim0: {id: item.claimId, startVersion: item.startVersion}});
       }
-    }
-    // Capture every queued vehicle's claim before the first generation
-    // starts (#285 correction): a vehicle drafted and approved elsewhere
-    // while the batch works through earlier vehicles must fail its batch
-    // item when its turn comes, not be charged a second time.
-    const preList = await repo.crmList('copy-draft');
-    const precaptured = new Map<string, {claim0: DraftClaim; blocked: boolean}>();
-    for (const vehicle of vehicles) {
-      const f = vehicleCopyFacts(vehicle); const h = vehicleFactsHash(f);
-      const m = (d: CopyDraft) => d.slot === 'vehicle' && d.vehicleId === vehicle.id && d.factsHash === h;
-      precaptured.set(vehicle.id, {claim0: draftClaim(preList, m, `vd-${vehicle.id}-${h}`),
-        blocked: preList.some(d => m(d) && (d.status === 'waiting' || d.status === 'settling')) || preList.some(d => m(d) && d.status === 'rejected' && d.creditsCharged > 0)});
-    }
-    // A failed item can still carry a confirmed debit (#286): its marker
-    // write failed after the charge landed (ASSISTANT_SETTLEMENT_FAILED
-    // is only thrown once a charge is confirmed). Those credits belong
-    // in the batch total even though no draft is returned for the item.
-    let chargedFailures = 0;
-    for (let i = 0; i < vehicles.length; i++) {
-      const vehicle = vehicles[i];
-      try { drafted.push(await draftVehicle(vehicle, precaptured.get(vehicle.id))); } catch (error) {
-        if (error instanceof ApiError && error.code === 'ASSISTANT_SETTLEMENT_FAILED') chargedFailures += SITE_COPY_PRICE.credits;
-        failed.push({vehicleId: vehicle.id, stockNumber: vehicle.stockNumber, message: error instanceof ApiError ? error.message : 'The draft could not be written. No credit was charged.'});
-        // Out of credits: every remaining item would fail the same way —
-        // account for each of them instead of dropping them silently.
-        if (error instanceof ApiError && error.code === 'ASSISTANT_CREDITS_EXHAUSTED') {
-          for (const rest of vehicles.slice(i + 1)) failed.push({vehicleId: rest.id, stockNumber: rest.stockNumber, message: 'Not drafted — the assistant credit pool ran out. No credit was charged.'});
-          break;
-        }
-      }
-    }
-    return response(201, {data: {drafted, failed, creditsCharged: drafted.reduce((sum, d) => sum + d.creditsCharged, 0) + chargedFailures}});
+    });
   }
 
   if (path === '/settings/website-copy/draft' && method === 'POST') {
