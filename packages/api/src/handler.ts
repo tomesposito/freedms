@@ -334,6 +334,16 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
             // delete files a committed record points at.
             const fresh = await repository.get(existing.id).catch(() => undefined);
             if (fresh?.photoCaptures?.includes(captureKeyForUpload)) {
+              // The capture landed, but not necessarily with this attempt's
+              // photo: a concurrent finalize mints a fresh random photo id,
+              // so the winner's committed photo has a different id and this
+              // attempt's uploaded files are referenced by nothing. Delete
+              // exactly those — and only those: if this attempt's own id is
+              // the committed one, its files are the ones the record points
+              // at and must stay. Cleanup failure never fails the finalize
+              // (removeVehiclePhotos logs and swallows per-key failures).
+              const committed = effectiveVehiclePhotos(fresh).some(photo => photo.source === 'upload' && photo.id === upload.photo.id);
+              if (!committed) await removeVehiclePhotos(store, {...vehicle, photos: [upload.photo]});
               await clearVehiclePhotoParts(store, keys);
               return response(201, {data: view(fresh, date, photoBase)});
             }
