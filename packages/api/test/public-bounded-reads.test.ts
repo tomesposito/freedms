@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { defaultFeedOptions, type VehicleInput } from '@freedms/shared';
+import { searchPublicInventory } from '../src/site-chat.js';
 import { MemoryRepositories } from '../src/memory.js';
 import { createHandler } from '../src/handler.js';
 import type { RepositoryFactory, TenantRepository, VehicleQuery } from '../src/repository.js';
@@ -15,12 +16,14 @@ import { buildPublicInventory, publicInventoryHtml } from '../src/public-invento
 const start = new Date('2026-11-21T12:00:00Z');
 const input: VehicleInput = {stockNumber: 'A1', vin: '1HGCM82633A004352', year: 2020, make: 'Ford', model: 'F-150', trim: 'XLT', mileage: 62410, status: 'available', listPrice: 3199500, cost: 1111000, reconCosts: [], dateStocked: '2026-11-01', location: 'Private location', notes: 'Private notes'};
 
-type Reads = {featured: number; list: VehicleQuery[]; listPage: {limit: number; offset: number; status?: string}[]; get: string[]};
+type Reads = {statuses: string[][]; searches: [string, number][]; featured: number; list: VehicleQuery[]; listPage: {limit: number; offset: number; status?: string}[]; get: string[]};
 async function setup() {
   const inner = new MemoryRepositories();
   for (const id of ['A', 'B']) await inner.forTenant(id).provision({id, name: `Dealer ${id}`, createdAt: start.toISOString()}, {id: 'admin', name: 'Owner'}, {tenantId: id, userId: 'admin', role: 'admin', active: true}, {id: 'provision', tenantId: id, actorId: 'admin', aggregateId: id, aggregateVersion: 1, type: 'tenant.created', occurredAt: start.toISOString(), deliveryStatus: 'pending'});
-  const reads: Reads = {featured: 0, list: [], listPage: [], get: []};
+  const reads: Reads = {statuses: [], searches: [], featured: 0, list: [], listPage: [], get: []};
   const wrap = (repo: TenantRepository): TenantRepository => ({...repo,
+    listStatuses: async statuses => { reads.statuses.push(statuses); return repo.listStatuses(statuses); },
+    searchAvailable: async (search, limit) => { reads.searches.push([search, limit]); return repo.searchAvailable(search, limit); },
     featuredAvailable: async () => { reads.featured++; return repo.featuredAvailable(); },
     list: async query => { reads.list.push(query); return repo.list(query); },
     listPage: async query => { reads.listPage.push(query); return repo.listPage(query); },
@@ -29,10 +32,10 @@ async function setup() {
   const handler = createHandler(repositories, {decode: async () => { throw new Error('Offline only'); }}, () => start);
   const admin = (path: string, method = 'GET', body?: unknown, tenant = 'A') => handler({path, method, claims: {sub: 'admin', 'custom:tenant_id': tenant, iss: '', aud: '', exp: 0, token_use: 'id'}, body: JSON.stringify(body)});
   const add = async (changes: Partial<VehicleInput> = {}, tenant = 'A') => { const r = await admin('/vehicles', 'POST', {...input, ...changes}, tenant); assert.equal(r.statusCode, 201, r.body); return JSON.parse(r.body).data; };
-  const reset = () => { reads.featured = 0; reads.list = []; reads.listPage = []; reads.get = []; };
-  const noReads = () => { assert.deepEqual(reads, {featured: 0, list: [], listPage: [], get: []}); };
+  const reset = () => { reads.statuses = []; reads.searches = []; reads.featured = 0; reads.list = []; reads.listPage = []; reads.get = []; };
+  const noReads = () => { assert.deepEqual(reads, {statuses: [], searches: [], featured: 0, list: [], listPage: [], get: []}); };
   const schemaItems = (body: string) => JSON.parse(body.match(/<script type="application\/ld\+json">(.*?)<\/script>/)![1]).numberOfItems as number;
-  return {inner, handler, admin, add, reads, reset, noReads, schemaItems};
+  return {inner, repositories, handler, admin, add, reads, reset, noReads, schemaItems};
 }
 
 test('agent index, about and contact pages, and contact submissions never read vehicles (#170)', async () => {
@@ -52,7 +55,7 @@ test('agent index, about and contact pages, and contact submissions never read v
 });
 
 test('destination reads preserve live CSVs and counts across status, price and settings changes', async () => {
-  const {inner, handler, admin, add, reads, reset} = await setup();
+  const {inner, repositories, handler, admin, add, reads, reset} = await setup();
   const withdrawn = await add();
   const repriced = await add({stockNumber: 'A2', vin: '1HGCM82633A004353'});
   for (const [i, status] of (['sold', 'reserved', 'in recon'] as const).entries()) {
@@ -65,7 +68,7 @@ test('destination reads preserve live CSVs and counts across status, price and s
     assert.equal((await admin('/feeds/generate', 'POST', {})).statusCode, 201);
   };
   const get = (file: string) => handler({path: `/public/A/${file}`, method: 'GET'});
-  const check = async (options: typeof config, query: VehicleQuery) => {
+  const check = async (options: typeof config, statuses: string[]) => {
     const all = await inner.forTenant('A').list({});
     const facebook = buildFacebookRows(all, options, 'A', 'Dealer A');
     const google = buildGoogleRows(all, options, 'A', 'Dealer A');
@@ -75,21 +78,21 @@ test('destination reads preserve live CSVs and counts across status, price and s
       const result = await get(file);
       assert.equal(result.statusCode, 200);
       assert.equal(result.body, csv);
-      assert.deepEqual(reads.list, [query]);
+      assert.deepEqual([reads.list, reads.statuses], [[], [statuses]]);
     }
     reset();
     const status = await admin('/feeds/config');
     assert.equal(status.statusCode, 200);
     assert.deepEqual(JSON.parse(status.body).data.destinations.map((d: {vehicleCount: number}) => d.vehicleCount),
       [facebook.length, google.length, carsforsale.length]);
-    assert.deepEqual(reads.list, [query]);
+    assert.deepEqual([reads.list, reads.statuses], [[], [statuses]]);
     const document = buildPublicInventory('Dealer A', all);
     reset();
     assert.deepEqual(JSON.parse((await get('inventory.json')).body), document);
     assert.equal((await get('inventory.html')).body, publicInventoryHtml('Dealer A', document));
     assert.deepEqual(reads.list, [{status: 'available'}, {status: 'available'}]);
   };
-  const indexed = {status: 'available'} as const;
+  const indexed = ['available'];
   await publish(config);
   await check(config, indexed);
   assert.equal((await admin(`/vehicles/${withdrawn.id}`, 'PUT', {...input, status: 'sold', version: withdrawn.version})).statusCode, 200);
@@ -101,7 +104,13 @@ test('destination reads preserve live CSVs and counts across status, price and s
   for (const file of ['facebook.csv', 'google.csv', 'carsforsale.csv']) assert.equal((await get(file)).statusCode, 404);
   assert.deepEqual(reads.list, []);
   await publish(multi);
-  await check(multi, {});
+  await check(multi, ['available', 'reserved', 'in recon']);
+  reset();
+  const matches = await searchPublicInventory(repositories.forTenant('A'), ' FoRD  4353 ');
+  assert.deepEqual(matches.map(v => v.id), [repriced.id]);
+  assert.deepEqual(reads.searches, [[' FoRD  4353 ', 10]]);
+  assert.deepEqual(reads.list, []);
+  assert.deepEqual(reads.statuses, []);
 });
 
 test('vehicle pages resolve one vehicle by point read and stay scoped (#170)', async () => {
@@ -111,7 +120,7 @@ test('vehicle pages resolve one vehicle by point read and stay scoped (#170)', a
   reset();
   const page = await handler({path: `/public/A/site/vehicles/${v.id}`, method: 'GET', sourceIp: 'one'});
   assert.equal(page.statusCode, 200); assert.equal(schemaItems(page.body), 1);
-  assert.deepEqual(reads, {featured: 0, list: [], listPage: [], get: [v.id]});
+  assert.deepEqual(reads, {statuses: [], searches: [], featured: 0, list: [], listPage: [], get: [v.id]});
   reset();
   const submit = await handler({path: `/public/A/site/vehicles/${v.id}`, method: 'POST', sourceIp: 'form', body: new URLSearchParams({name: 'Shopper', contact: 'shopper@example.com', message: 'Hello'}).toString()});
   assert.equal(submit.statusCode, 200, submit.body);

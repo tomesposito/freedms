@@ -1,7 +1,7 @@
 import { equityMining } from './equity-mining.js';
 import { assembleFeedRun, splitFeedRun, type FeedDestinationSnapshot } from './feed-snapshot.js';
 import type { MigrationImport } from '@freedms/shared';
-import { assertMigrationCommit, migrationHistoryEntry } from './repository.js';
+import { type VehicleQuery, compareStock, publicSearch, assertMigrationCommit, migrationHistoryEntry } from './repository.js';
 import { WEBHOOK_DRAIN_PAGE_SIZE, webhookCandidates, type WebhookDrainScope } from './repository.js';
 import { assertAssistantBalance } from './assistant-settlement.js';
 import type { AssistantPlan, AssistantCycle, AssistantLedgerEntry, AssistantWaitlistEntry } from '@freedms/shared';
@@ -19,7 +19,7 @@ import type { Customer, CrmEntity, Deal, Lead, RepairOrder, ServiceAppointment, 
 import { assertBillingLink, type AssistantBillingLink, assertAssistantCommit, assertAssistantPlan, assertAssistantWaitlist, assertAssistantWaitlistRemoved, assertAssistantCycle, assertAssistantLedger, assertMcpGrant, assertIdea, assertMfa, assertWebhookEndpoint, assertFeedConfig, assertVehicleWrites, assertCrmWrites, assertEvent, assertScope, matches, commandSearchSelection, vehiclePage, leadPage, countLeads, serviceBoardKinds, serviceBoardSelection, salesReportSelection, forecastSelection, accountingBalanceSelection, type ForecastRows, type LeadPage, type RepositoryFactory, type TenantRepository } from './repository.js';
 import { ApiError, conflict, requireId, requireCycleStart } from './errors.js';
 const forecastKinds = new Set<CrmEntity['kind']>(['deal', 'service-appointment', 'part', 'parts-sale', 'repair-order']);
-interface State { billingLink?: AssistantBillingLink; stripeReceipts: Set<string>; assistantPlan?: AssistantPlan; assistantWaitlist?: AssistantWaitlistEntry; assistantCycles: Map<string, AssistantCycle>; assistantLedger: Map<string, AssistantLedgerEntry>; mcpGrants: Map<string, McpGrant>; mcpRegistrations: Map<string, McpRegistration>; mcpAttempts: Map<string, {bucket: number; count: number}>; siteChatAttempts?: {bucket: number; count: number}; ideas: Map<string, Idea>; accessRequests: Map<string, AccessRequest>; leadPageEpoch: number; leadPageCache: Map<string, LeadPage>; accountingEpoch: number; accountingCache: Map<string, AccountBalance[]>; forecastEpoch: number; forecastCache: Map<string, ForecastRows>; serviceBoardEpoch: number; mfa: Map<string, MfaRecord>; webhookEndpoints: Map<string, WebhookEndpoint>; webhookDeliveries: Map<string, WebhookDelivery>; feedConfig?: FeedConfig; feedPointers: Map<string, {runId: string; createdAt: string; fingerprint: string}>; feedRuns: Map<string, FeedRun>; feedDestinations: Map<string, Map<FeedDestinationSnapshot['destination'], FeedDestinationSnapshot>>; imports: Map<string, InventoryImport>; migrations: Map<string, MigrationImport>; migrationVersion: number; analytics: Map<string, AnalyticsRecord>; usage: Map<string, QuickEntryUsage>; crm: Map<string, CrmEntity>; crmByKind: Map<CrmEntity['kind'], Map<string, CrmEntity>>; partNumbers: Map<string, string>; tenant?: Tenant; users: Map<string, User>; memberships: Map<string, Membership>; vehicles: Map<string, Vehicle>; events: Map<string, OutboxEvent>; eventIds: string[]; eventOffsets: Map<string, number> }
+interface State { billingLink?: AssistantBillingLink; stripeReceipts: Set<string>; assistantPlan?: AssistantPlan; assistantWaitlist?: AssistantWaitlistEntry; assistantCycles: Map<string, AssistantCycle>; assistantLedger: Map<string, AssistantLedgerEntry>; mcpGrants: Map<string, McpGrant>; mcpRegistrations: Map<string, McpRegistration>; mcpAttempts: Map<string, {bucket: number; count: number}>; siteChatAttempts?: {bucket: number; count: number}; ideas: Map<string, Idea>; accessRequests: Map<string, AccessRequest>; leadPageEpoch: number; leadPageCache: Map<string, LeadPage>; accountingEpoch: number; accountingCache: Map<string, AccountBalance[]>; forecastEpoch: number; forecastCache: Map<string, ForecastRows>; serviceBoardEpoch: number; mfa: Map<string, MfaRecord>; webhookEndpoints: Map<string, WebhookEndpoint>; webhookDeliveries: Map<string, WebhookDelivery>; feedConfig?: FeedConfig; feedPointers: Map<string, {runId: string; createdAt: string; fingerprint: string}>; feedRuns: Map<string, FeedRun>; feedDestinations: Map<string, Map<FeedDestinationSnapshot['destination'], FeedDestinationSnapshot>>; imports: Map<string, InventoryImport>; migrations: Map<string, MigrationImport>; migrationVersion: number; analytics: Map<string, AnalyticsRecord>; usage: Map<string, QuickEntryUsage>; crm: Map<string, CrmEntity>; crmByKind: Map<CrmEntity['kind'], Map<string, CrmEntity>>; partNumbers: Map<string, string>; tenant?: Tenant; users: Map<string, User>; memberships: Map<string, Membership>; vehicles: Map<string, Vehicle>; availableByStock: string[]; byStatus: Map<Vehicle['status'], Set<string>>; events: Map<string, OutboxEvent>; eventIds: string[]; eventOffsets: Map<string, number> }
 export class MemoryRepositories implements RepositoryFactory {
   private states = new Map<string, State>();
   private webhookDrainCursors = new Map<string, string>();
@@ -75,8 +75,36 @@ export class MemoryRepositories implements RepositoryFactory {
   forTenant(tenantId: string): TenantRepository {
     requireId(tenantId);
     let state = this.states.get(tenantId);
-    if (!state) { state = {stripeReceipts: new Set(), assistantCycles: new Map(), assistantLedger: new Map(), mcpGrants: new Map(), mcpRegistrations: new Map(), mcpAttempts: new Map(), ideas: new Map(), accessRequests: new Map(), leadPageEpoch: 0, leadPageCache: new Map(), accountingEpoch: 0, accountingCache: new Map(), forecastEpoch: 0, forecastCache: new Map(), serviceBoardEpoch: 0, mfa: new Map(), webhookEndpoints: new Map(), webhookDeliveries: new Map(), feedPointers: new Map(), feedRuns: new Map(), feedDestinations: new Map(), imports: new Map(), migrations: new Map(), migrationVersion: 0, analytics: new Map(), usage: new Map(), crm: new Map(), crmByKind: new Map(), partNumbers: new Map(), users: new Map(), memberships: new Map(), vehicles: new Map(), events: new Map(), eventIds: [], eventOffsets: new Map()}; this.states.set(tenantId, state); }
+    if (!state) { state = {stripeReceipts: new Set(), assistantCycles: new Map(), assistantLedger: new Map(), mcpGrants: new Map(), mcpRegistrations: new Map(), mcpAttempts: new Map(), ideas: new Map(), accessRequests: new Map(), leadPageEpoch: 0, leadPageCache: new Map(), accountingEpoch: 0, accountingCache: new Map(), forecastEpoch: 0, forecastCache: new Map(), serviceBoardEpoch: 0, mfa: new Map(), webhookEndpoints: new Map(), webhookDeliveries: new Map(), feedPointers: new Map(), feedRuns: new Map(), feedDestinations: new Map(), imports: new Map(), migrations: new Map(), migrationVersion: 0, analytics: new Map(), usage: new Map(), crm: new Map(), crmByKind: new Map(), partNumbers: new Map(), users: new Map(), memberships: new Map(), vehicles: new Map(), availableByStock: [], byStatus: new Map(), events: new Map(), eventIds: [], eventOffsets: new Map()}; this.states.set(tenantId, state); }
     const s = state;
+    // Keep search in stock order at write time so even an empty query stops at the limit.
+    const stockPosition = (v: Vehicle) => {
+      let low = 0, high = s.availableByStock.length;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (compareStock(s.vehicles.get(s.availableByStock[mid])!, v) < 0) low = mid + 1;
+        else high = mid;
+      }
+      return low;
+    };
+    const removeFromIndex = (v: Vehicle) => {
+      s.byStatus.get(v.status)!.delete(v.id);
+      if (v.status === 'available') s.availableByStock.splice(stockPosition(v), 1);
+    };
+    const storeVehicle = (v: Vehicle) => {
+      const old = s.vehicles.get(v.id);
+      if (old && old.status !== v.status) removeFromIndex(old);
+      if (v.status === 'available' && (old?.status !== 'available' || old.stockNumber !== v.stockNumber)) {
+        if (old?.status === 'available') s.availableByStock.splice(stockPosition(old), 1);
+        s.availableByStock.splice(stockPosition(v), 0, v.id);
+      }
+      if (!s.byStatus.has(v.status)) s.byStatus.set(v.status, new Set());
+      s.byStatus.get(v.status)!.add(v.id);
+      s.vehicles.set(v.id, structuredClone(v));
+    };
+    const indexed = (status: Vehicle['status']) => Array.from(s.byStatus.get(status) ?? [], id => s.vehicles.get(id)!);
+    const select = (query: VehicleQuery) =>
+      (query.status && query.status !== 'sold' ? indexed(query.status) : [...s.vehicles.values()]).filter(v => matches(v, query));
     const storeEvent = (event: OutboxEvent) => {
       if (!s.events.has(event.id)) {
         s.eventOffsets.set(event.id, s.eventIds.length);
@@ -316,7 +344,7 @@ export class MemoryRepositories implements RepositoryFactory {
         }
         for (const {record, event} of writes) {
           if ('kind' in record) storeCrm(record);
-          else s.vehicles.set(record.id, structuredClone(record));
+          else storeVehicle(record);
           storeEvent(event);
         }
         if (writes.some(({record}) => 'kind' in record && (record.kind === 'customer' || record.kind === 'lead'))) s.leadPageEpoch++;
@@ -474,7 +502,7 @@ export class MemoryRepositories implements RepositoryFactory {
           if (id === undefined) s.partNumbers.delete(number);
           else s.partNumbers.set(number, id);
         }
-        for (const {record, event} of vehicles) { s.vehicles.set(record.id, structuredClone(record)); storeEvent(event); }
+        for (const {record, event} of vehicles) { storeVehicle(record); storeEvent(event); }
         for (const {record, event} of writes) {
           storeCrm(record); storeEvent(event);
         }
@@ -485,28 +513,41 @@ export class MemoryRepositories implements RepositoryFactory {
       },
       membership: async id => structuredClone(s.memberships.get(id)),
       tenant: async () => structuredClone(s.tenant),
-      list: async query => structuredClone([...s.vehicles.values()].filter(v => matches(v, query))),
-      featuredAvailable: async () => structuredClone(vehiclePage([...s.vehicles.values()].filter(v => v.status === 'available'), {limit: 3, offset: 0}).vehicles),
+      list: async query => structuredClone(select(query)),
+      listStatuses: async statuses => structuredClone([...new Set(statuses)].flatMap(indexed)),
+      searchAvailable: async (search, limit) => {
+        const match = publicSearch(search);
+        const rows: Vehicle[] = [];
+        for (const id of s.availableByStock) {
+          if (rows.length >= limit) break;
+          const v = s.vehicles.get(id)!;
+          if (!match(v)) continue;
+          rows.push(v);
+        }
+        return structuredClone(rows);
+      },
+      featuredAvailable: async () => structuredClone(vehiclePage(indexed('available'), {limit: 3, offset: 0}).vehicles),
       listPage: async query => {
-        const page = vehiclePage([...s.vehicles.values()].filter(v => matches(v, query)), query);
+        const page = vehiclePage(select(query), query);
         return {...page, vehicles: structuredClone(page.vehicles)};
       },
       get: async id => structuredClone(s.vehicles.get(id)),
       create: async (v, event) => {
         assertScope(tenantId, v); check(event); assertEvent(v.id, v.version, event, 'vehicle.created');
         if (s.vehicles.has(v.id)) throw conflict();
-        s.vehicles.set(v.id, structuredClone(v)); storeEvent(event);
+        storeVehicle(v); storeEvent(event);
         s.forecastEpoch++;
       },
       update: async (v, version, event) => {
         assertScope(tenantId, v); check(event); assertEvent(v.id, version + 1, event, 'vehicle.updated');
         if (s.vehicles.get(v.id)?.version !== version || v.version !== version + 1) throw conflict();
-        s.vehicles.set(v.id, structuredClone(v)); storeEvent(event);
+        storeVehicle(v); storeEvent(event);
         s.forecastEpoch++;
       },
       delete: async (id, version, event) => {
         check(event); assertEvent(id, version + 1, event, 'vehicle.deleted');
         if (s.vehicles.get(id)?.version !== version) throw conflict();
+        removeFromIndex(s.vehicles.get(id)!);
         s.vehicles.delete(id); storeEvent(event);
         s.forecastEpoch++;
       },

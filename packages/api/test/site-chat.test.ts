@@ -125,7 +125,7 @@ test('cross-tenant isolation: another dealer\'s inventory never reaches a shoppe
   assert.ok(JSON.parse(rb.body).data.reply.includes('B-SECRET') || JSON.parse(rb.body).data.reply.includes('$99,999'), rb.body);
 });
 
-test('searches share one tenant lot per turn and refresh on the next turn', async () => {
+test('searches use bounded tenant queries and refresh on the next turn', async () => {
   const seen: PublicVehicleRecord[][] = [];
   const provider: AssistantProvider = {configured: true, converse: async messages => {
     const results = messages.at(-1)?.content?.flatMap(block => block.toolResult ? [block.toolResult] : []) ?? [];
@@ -145,14 +145,15 @@ test('searches share one tenant lot per turn and refresh on the next turn', asyn
   const reads: string[] = [];
   repositories.forTenant = tenantId => {
     const repo = forTenant(tenantId);
-    return {...repo, list: async query => {
-      assert.deepEqual(query, {status: 'available'});
-      reads.push(tenantId);
-      return repo.list(query);
+    return {...repo, list: async () => assert.fail('unexpected full inventory load'), searchAvailable: async (query, limit) => {
+      assert.equal(limit, 10);
+      reads.push(tenantId + '/' + query);
+      return repo.searchAvailable(query, limit);
     }};
   };
   assert.equal((await chat({message: 'What cars do you have?'})).statusCode, 200);
-  assert.deepEqual(reads, ['A']);
+  const turn = ['A/', 'A/Foreign', 'A/ FoRd A02 '];
+  assert.deepEqual(reads, turn);
   assert.deepEqual(seen.splice(0), [available.slice(0, 10).map(v => publicVehicleRecord(v)), [], [publicVehicleRecord(available[1])]]);
 
   const withdrawn = available.shift()!;
@@ -161,7 +162,7 @@ test('searches share one tenant lot per turn and refresh on the next turn', asyn
   assert.equal((await admin(`/vehicles/${repriced.id}`, 'PUT', {...input, stockNumber: repriced.stockNumber, listPrice: 1234567, version: repriced.version})).statusCode, 200);
   available[0] = {...repriced, listPrice: 1234567};
   assert.equal((await chat({message: 'What cars do you have now?'})).statusCode, 200);
-  assert.deepEqual(reads, ['A', 'A']);
+  assert.deepEqual(reads, [...turn, ...turn]);
   assert.deepEqual(seen, [available.slice(0, 10).map(v => publicVehicleRecord(v)), [], [publicVehicleRecord(available[0])]]);
 });
 

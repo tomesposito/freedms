@@ -118,6 +118,8 @@ export interface TenantRepository {
   membership(userId: string): Promise<Membership | undefined>;
   tenant(): Promise<Tenant | undefined>;
   list(query: VehicleQuery): Promise<Vehicle[]>;
+  listStatuses(statuses: VehicleStatus[]): Promise<Vehicle[]>;
+  searchAvailable(search: string, limit: number): Promise<Vehicle[]>;
   featuredAvailable(): Promise<Vehicle[]>;
   listPage(query: VehicleQuery & {limit: number; offset: number}): Promise<{vehicles: Vehicle[]; total: number}>;
   get(id: string): Promise<Vehicle | undefined>;
@@ -139,6 +141,16 @@ export interface RepositoryFactory {
   tenantForSlug?(slug: string): Promise<import('./site-slug.js').SlugResolution | undefined>;
   forTenant(tenantId: string): TenantRepository;
 }
+export const publicVehicleTitle = (v: Vehicle) => [v.year, v.make, v.model, v.trim].filter(Boolean).join(' ');
+export const compareStock = (a: Vehicle, b: Vehicle) => (a.stockNumber ?? '').localeCompare(b.stockNumber ?? '') || a.id.localeCompare(b.id);
+export function publicSearch(search: string) {
+  const tokens = search.toLowerCase().split(/\s+/).filter(Boolean);
+  return (v: Vehicle) => {
+    const haystack = `${publicVehicleTitle(v)} ${v.stockNumber} ${v.vin}`.toLowerCase();
+    return tokens.every(token => haystack.includes(token));
+  };
+}
+
 export function matches(vehicle: Vehicle, query: VehicleQuery): boolean {
   return (!query.status || vehicle.status === query.status) && (!query.search ||
     [vehicle.stockNumber, vehicle.vin, vehicle.make, vehicle.model, vehicle.trim, vehicle.location]

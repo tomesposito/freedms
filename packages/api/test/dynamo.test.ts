@@ -191,13 +191,18 @@ test('Audit outbox pagination and privacy reads stay in the authenticated tenant
 test('Dynamo vehicle pages filter and sort across all query pages before slicing', async () => {
   let calls = 0;
   const client = {send: async (command: QueryCommand | GetCommand) => {
-    if (command instanceof GetCommand) { assert.equal(command.input.Key?.SK, 'AVAILABLE-INDEX#ready'); return {}; }
+    if (command instanceof GetCommand) {
+      const key = command.input.Key!.SK;
+      if (key === 'STATUS-INDEX#ready') return {Item: {data: true}};
+      const id = key.slice('VEHICLE#'.length);
+      return {Item: {data: {...vehicle, id, ...(id === 'newer' ? {createdAt: '2026-10-20T00:00:00Z'} : {})}}};
+    }
     assert.equal(command.input.ExpressionAttributeValues?.[':pk'], 'TENANT#A');
-    assert.equal(command.input.ExpressionAttributeValues?.[':prefix'], 'VEHICLE#');
+    assert.equal(command.input.ExpressionAttributeValues?.[':prefix'], 'AVAILABLE#');
     calls++;
-    if (calls === 1) return {Items: [{data: {...vehicle, id: 'z'}}, {data: {...vehicle, id: 'excluded', status: 'sold'}}], LastEvaluatedKey: {PK: 'TENANT#A', SK: 'VEHICLE#z'}};
-    assert.deepEqual(command.input.ExclusiveStartKey, {PK: 'TENANT#A', SK: 'VEHICLE#z'});
-    return {Items: [{data: {...vehicle, id: 'a'}}, {data: {...vehicle, id: 'newer', createdAt: '2026-10-20T00:00:00Z'}}]};
+    if (calls === 1) return {Items: [{data: [{id: 'newer'}]}], LastEvaluatedKey: {PK: 'TENANT#A', SK: 'AVAILABLE#1'}};
+    assert.deepEqual(command.input.ExclusiveStartKey, {PK: 'TENANT#A', SK: 'AVAILABLE#1'});
+    return {Items: [{data: [{id: 'a'}, {id: 'z'}]}]};
   }} as unknown as DynamoDBDocumentClient;
   const page = await new DynamoRepositories('table', client).forTenant('A').listPage({limit: 1, offset: 1, status: 'available', search: 'TEST'});
   assert.equal(calls, 2); assert.equal(page.total, 3); assert.deepEqual(page.vehicles.map(v => v.id), ['a']);
@@ -420,7 +425,7 @@ test('Dynamo invite scrub is a same-version conditional put that requires a stor
   assert.equal(await new DynamoRepositories('table', busy).forTenant('A').scrubInvite(invite), false);
 });
 
-test('available index bounds hosted reads as sold history grows and stays in sync with vehicle writes', async () => {
+test('live status indexes bound hosted reads as sold history grows and stays in sync with vehicle writes', async () => {
   const {MemoryRepositories} = await import('../src/memory.js');
   const {createHandler} = await import('../src/handler.js');
   const {searchPublicInventory} = await import('../src/site-chat.js');
@@ -428,11 +433,13 @@ test('available index bounds hosted reads as sold history grows and stays in syn
   const table = new Map<string, Item>();
   const store = (item: Item) => table.set(item.PK + '/' + item.SK, item);
   const queries: QueryCommand[] = [];
+  let vehicleGets = 0;
   const transactions: TransactWriteCommand[] = [];
   const client = {send: async (command: GetCommand | QueryCommand | TransactWriteCommand | PutCommand) => {
     if (command instanceof GetCommand) {
       const key = command.input.Key!;
       assert.equal(command.input.ConsistentRead, true);
+      if (key.SK.startsWith('VEHICLE#')) vehicleGets++;
       return {Item: table.get(key.PK + '/' + key.SK)};
     }
     if (command instanceof PutCommand) { store(command.input.Item!); return {}; }
@@ -455,8 +462,9 @@ test('available index bounds hosted reads as sold history grows and stays in syn
       if (action.Delete) table.delete(key);
       if (action.Update) {
         const item = table.get(key)!;
-        assert.deepEqual(item.availableRefs, action.Update.ExpressionAttributeValues?.[':refs']);
-        item.availableRefs = action.Update.ExpressionAttributeValues?.[':remaining'];
+        const field = action.Update.UpdateExpression!.split(' ')[1];
+        assert.deepEqual(item[field], action.Update.ExpressionAttributeValues?.[':refs']);
+        item[field] = action.Update.ExpressionAttributeValues?.[':remaining'];
       }
     }
     assert.ok(keys.size <= 100);
@@ -469,6 +477,7 @@ test('available index bounds hosted reads as sold history grows and stays in syn
   store({PK: 'TENANT#A', SK: 'VEHICLE#legacy', data: legacy});
   assert.deepEqual(await repo.featuredAvailable(), [legacy]);
   await dynamo.backfillAvailable('A');
+  assert.deepEqual(queries.map(q => q.input.ExpressionAttributeValues?.[':prefix']), ['VEHICLE#', 'AVAILABLE#']);
   assert.deepEqual(await repo.featuredAvailable(), [legacy]);
   await repo.delete('legacy', 1, {...event, aggregateId: 'legacy', aggregateVersion: 2, type: 'vehicle.deleted'});
   const tenant = {id: 'A', name: 'Dealer A', createdAt: vehicle.createdAt};
@@ -490,23 +499,31 @@ test('available index bounds hosted reads as sold history grows and stays in syn
   assert.deepEqual(await fresh.list({status: 'available'}), []);
   assert.deepEqual(queries.map(q => q.input.ExpressionAttributeValues?.[':prefix']), ['AVAILABLE#']);
 
-  const markerKey = 'TENANT#A/AVAILABLE-INDEX#ready';
-  const marker = table.get(markerKey)!;
-  table.delete(markerKey);
+  // Simulate an existing #247 tenant. Its old marker does not cover the new statuses.
+  table.delete('TENANT#A/STATUS-INDEX#ready');
+  store({PK: 'TENANT#A', SK: 'AVAILABLE-INDEX#ready', data: true});
+  for (const status of ['reserved', 'in recon'] as const) {
+    const v = {...make(status === 'reserved' ? 'hold' : 'shop', 22), status};
+    store({PK: 'TENANT#A', SK: 'VEHICLE#' + v.id, data: v});
+    await memory.forTenant('A').create(v, {...event, id: 'create-' + v.id, aggregateId: v.id});
+    await dynamo.forTenant('B').create({...v, tenantId: 'B'}, {...event, tenantId: 'B', id: 'create-' + v.id, aggregateId: v.id});
+  }
   queries.length = 0;
-  for (const format of ['json', 'html']) {
+  await Promise.all(['json', 'html'].map(async format => {
     const request = {method: 'GET', path: `/public/A/inventory.${format}`};
     const actual = await hosted(request);
     assert.equal(actual.statusCode, 200);
     assert.equal(actual.body, (await local(request)).body);
-  }
-  assert.ok(queries.length > 0);
-  assert.ok(queries.every(q => q.input.ExpressionAttributeValues?.[':prefix'] === 'VEHICLE#' &&
-    q.input.ExpressionAttributeValues[':pk'] === 'TENANT#A'));
-  store(marker);
+  }));
+  assert.equal(queries.filter(q => q.input.ExpressionAttributeValues?.[':prefix'] === 'VEHICLE#').length, 4);
+  assert.ok(table.has('TENANT#A/STATUS-INDEX#ready'));
   for (const soldCount of [0, 200]) {
     for (let i = 0; i < soldCount; i++) await repo.create({...make('sold' + i, 22), status: 'sold'},
       {...event, id: 'sale' + i, aggregateId: 'sold' + i});
+    queries.length = 0;
+    assert.deepEqual((await repo.listStatuses(['reserved', 'in recon', 'reserved'])).map(v => v.id), ['hold', 'shop']);
+    assert.deepEqual(queries.map(q => q.input.ExpressionAttributeValues?.[':prefix']), ['STATUS#reserved#', 'STATUS#in recon#']);
+    assert.ok(queries.every(q => q.input.ExpressionAttributeValues?.[':pk'] === 'TENANT#A'));
     for (const [path, pages] of [['/public/A/site/', 2], ['/public/A/site/inventory', 3], ['/public/A/inventory.json', 3]] as const) {
       queries.length = 0;
       const request = {method: 'GET', path};
@@ -529,6 +546,14 @@ test('available index bounds hosted reads as sold history grows and stays in syn
     expected: {count: 47}, actual: {count: 47}, createdAt: vehicle.createdAt}, expectedVersion: 0, guards: [],
     event: {...event, id: 'imported', aggregateId: 'import', type: 'migration.imported'},
     writes: imported.map(record => ({record, event: {...event, id: 'create-' + record.id, aggregateId: record.id}}))});
+  vehicleGets = 0;
+  queries.length = 0;
+  assert.deepEqual((await searchPublicInventory(repo, 'tEST  imp')).map(v => v.id), imported.slice(0, 10).map(v => v.id));
+  assert.equal(vehicleGets, 32);
+  assert.equal(queries.length, 1);
+  assert.equal(queries[0].input.ExpressionAttributeValues?.[':prefix'], 'AVAILABLE#');
+  assert.equal(queries[0].input.Limit, 32);
+  assert.deepEqual((await searchPublicInventory(repo, '  ')).map(v => v.id), ['a', 'a0', 'b', 'c', ...imported.slice(0, 6).map(v => v.id)]);
   assert.deepEqual(await repo.featuredAvailable(), imported.slice(0, 3));
   const edit = (v: Vehicle, version: number) => ({...event, type: 'vehicle.updated' as const,
     aggregateId: v.id, aggregateVersion: version, id: 'edit-' + v.id + '-' + version});
@@ -544,6 +569,32 @@ test('available index bounds hosted reads as sold history grows and stays in syn
   assert.deepEqual((await repo.featuredAvailable()).map(v => v.id), ['imp00', 'imp01', 'imp03']);
   assert.equal((await repo.listPage({status: 'available', limit: 1, offset: 3})).total, 51);
   assert.ok(transactions.at(-1)?.input.TransactItems?.some(i => i.Put?.Item?.SK === 'EVENT#delete'));
+
+  const mixed = imported.map((v, i) => ({...v, id: 'mixed' + v.id, status: (['reserved', 'in recon', 'available'] as const)[i % 3]}));
+  const report = {tenantId: 'A', actorId: 'owner', id: 'mixed', entity: 'inventory' as const, columns: [], rows: [],
+    expected: {count: 47}, actual: {count: 47}, createdAt: vehicle.createdAt};
+  queries.length = 0;
+  for (const [target, expectedVersion] of [[repo, 1], [memory.forTenant('A'), 0]] as const) {
+    await target.commitMigration({report, expectedVersion, guards: [],
+      event: {...event, id: 'mixed-import', aggregateId: report.id, type: 'migration.imported'},
+      writes: mixed.map(record => ({record, event: {...event, id: 'create-' + record.id, aggregateId: record.id}}))});
+    assert.deepEqual(await target.migrationReport(report.id), report);
+    const ids = async (status: Vehicle['status']) => (await target.list({status})).map(v => v.id).sort();
+    const reserved = await ids('reserved');
+    assert.equal(reserved.length, 17);
+    const first = mixed[0];
+    for (const [i, status] of (['in recon', 'sold', 'reserved'] as const).entries()) {
+      await target.update({...first, version: i + 2, status}, i + 1, edit(first, i + 2));
+      assert.equal((await ids('in recon')).includes(first.id), status === 'in recon');
+      assert.deepEqual(await ids('reserved'), status === 'reserved' ? reserved : reserved.filter(id => id !== first.id));
+    }
+    await target.delete(mixed[1].id, 1, {...event, id: 'delete-mixed', type: 'vehicle.deleted', aggregateId: mixed[1].id, aggregateVersion: 2});
+    assert.equal((await ids('in recon')).length, 16);
+    const rows = await target.listStatuses(['reserved', 'in recon']);
+    assert.equal(rows.length, 33);
+    assert.ok(rows.every(v => v.tenantId === 'A'));
+  }
+  assert.ok(queries.every(q => q.input.ExpressionAttributeValues?.[':prefix'].startsWith('STATUS#')));
 });
 
 test('Dynamo site chat rate counter retries contention and isolates tenants and windows', async () => {

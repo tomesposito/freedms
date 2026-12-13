@@ -7,9 +7,9 @@ import { createLead } from './crm.js';
 import { ApiError } from './errors.js';
 import { parseBody, response, type ApiRequest, type ApiResponse } from './handler.js';
 import { escapeHtml as e } from './public-inventory.js';
-import type { TenantRepository } from './repository.js';
+import { publicVehicleTitle as titleOf, type TenantRepository } from './repository.js';
 import { invalid, object, onlyKeys, text } from './validation.js';
-import { isPubliclyVisibleVehicle, projectedPhotoUrls, publiclyVisibleVehicles } from './vehicle-photos.js';
+import { isPubliclyVisibleVehicle, projectedPhotoUrls } from './vehicle-photos.js';
 
 /** #207: sales chat on the dealer's public website. The shopper surface is
  * public and tenant-scoped: the only data a turn can touch is this tenant's
@@ -21,7 +21,6 @@ export interface PublicVehicleRecord {
   id: string; stockNumber: string; name: string; year: number; make: string; model: string; trim: string;
   price: string; priceCents: number; mileage: number | null; vin: string; photoCount: number; description: string;
 }
-const titleOf = (v: Vehicle) => [v.year, v.make, v.model, v.trim].filter(Boolean).join(' ');
 const priceOf = (v: Vehicle) => new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD', maximumFractionDigits: v.listPrice % 100 ? 2 : 0}).format(v.listPrice / 100);
 /** The #151 allowlist, projected explicitly: cost, recon, location and notes
  * are dealer-only fields and never enter a shopper answer or a tool result. */
@@ -30,20 +29,8 @@ export function publicVehicleRecord(v: Vehicle, photoBase = ''): PublicVehicleRe
     price: priceOf(v), priceCents: v.listPrice, mileage: v.mileage ?? null, vin: v.vin,
     photoCount: projectedPhotoUrls(v, photoBase).length, description: v.listingDescription ?? ''};
 }
-async function loadPublicInventory(repo: TenantRepository): Promise<Vehicle[]> {
-  return publiclyVisibleVehicles(await repo.list({status: 'available'}))
-    .sort((a, b) => a.stockNumber.localeCompare(b.stockNumber) || a.id.localeCompare(b.id));
-}
-function matchPublicInventory(available: Vehicle[], query: string, photoBase: string): PublicVehicleRecord[] {
-  const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const matches = tokens.length ? available.filter(v => {
-    const haystack = `${titleOf(v)} ${v.stockNumber} ${v.vin}`.toLowerCase();
-    return tokens.every(token => haystack.includes(token));
-  }) : available;
-  return matches.slice(0, 10).map(v => publicVehicleRecord(v, photoBase));
-}
 export async function searchPublicInventory(repo: TenantRepository, query: string, photoBase = ''): Promise<PublicVehicleRecord[]> {
-  return matchPublicInventory(await loadPublicInventory(repo), query, photoBase);
+  return (await repo.searchAvailable(query, 10)).map(v => publicVehicleRecord(v, photoBase));
 }
 export interface SiteInfo { storeName: string; phone: string; address: string; hours: string; about: string }
 export const siteChatActor = (tenantId: string) => ({tenantId, userId: 'website-chat', role: 'staff' as const});
@@ -310,7 +297,7 @@ export async function runSiteChat(args: {
       : 'Website chat.';
     messages.push({role: 'user', content: [{text: lead}, {text: args.message}]});
     let lastRecords: PublicVehicleRecord[] | undefined;
-    let inventory: Promise<Vehicle[]> | undefined;
+    const searches = new Map<string, Promise<PublicVehicleRecord[]>>();
     let evidenceRecords: PublicVehicleRecord[] = [];
     let usedStoreInfo = false;
 
@@ -400,8 +387,8 @@ export async function runSiteChat(args: {
         if (call.name === 'search_inventory') {
           const query = typeof (call.input as {query?: unknown})?.query === 'string' ? (call.input as {query: string}).query.slice(0, 200) : '';
           const records = await withinAssistantBudget(async () => {
-            inventory ??= loadPublicInventory(repo);
-            return matchPublicInventory(await inventory, query, photoBase);
+            if (!searches.has(query)) searches.set(query, searchPublicInventory(repo, query, photoBase));
+            return searches.get(query)!;
           }, remainingWork());
           if (records === expired) throw assistantFailure();
           lastRecords = records;

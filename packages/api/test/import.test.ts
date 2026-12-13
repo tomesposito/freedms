@@ -25,6 +25,25 @@ async function setup(failDecode = false) {
   };
   return {repositories, handler, call, calls: () => calls};
 }
+test('CSV import indexes live statuses and keeps chat stock order through edits and deletes', async () => {
+  const {call, repositories} = await setup();
+  const rows = ['reserved', 'in recon', 'available', 'available', 'sold'].map((status, i) =>
+    row({3: `1HGCM82633A00435${i}`, 4: `S${i}`, 10: status}));
+  const result = await call({csv: csv(rows)}, '/vehicles/import');
+  assert.equal(result.data.importedCount, 5);
+  const repo = repositories.forTenant('A');
+  assert.deepEqual((await repo.listStatuses(['reserved', 'in recon'])).map(v => v.stockNumber), ['S0', 'S1']);
+  assert.equal((await repo.listStatuses(['sold'])).length, 1);
+  assert.deepEqual(await repositories.forTenant('B').listStatuses(['reserved', 'in recon']), []);
+  const [first, second] = await repo.searchAvailable('HONDA', 2);
+  assert.equal(first.stockNumber, 'S2');
+  const event = {tenantId: 'A', actorId: 'user', aggregateId: second.id, occurredAt: now.toISOString(), deliveryStatus: 'pending' as const};
+  await repo.update({...second, stockNumber: 'A1', version: 2}, 1, {...event, id: 'edit', aggregateVersion: 2, type: 'vehicle.updated'});
+  assert.equal((await repo.searchAvailable('', 1))[0].id, second.id);
+  await repo.delete(second.id, 2, {...event, id: 'delete', aggregateVersion: 3, type: 'vehicle.deleted'});
+  assert.deepEqual(await repo.searchAvailable('accord', 10), [first]);
+});
+
 test('import preview classifies all errors and duplicates without writing; confirm records exactly the valid rows', async () => {
   const {call, repositories} = await setup();
   const initial = await call({csv: csv()}, '/vehicles/import');

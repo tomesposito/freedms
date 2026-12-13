@@ -1,7 +1,7 @@
 import { equityMining, type EquityLead, type EquityRepairOrder, type EquityAppointment } from './equity-mining.js';
 import { assembleFeedRun, splitFeedRun, type FeedDestinationSnapshot } from './feed-snapshot.js';
 import type { MigrationImport, MigrationHistory } from '@freedms/shared';
-import { assertMigrationCommit, migrationHistoryEntry } from './repository.js';
+import { compareStock, publicSearch, assertMigrationCommit, migrationHistoryEntry } from './repository.js';
 import { WEBHOOK_DRAIN_PAGE_SIZE, webhookCandidates, type WebhookDrainScope } from './repository.js';
 import { assertAssistantBalance } from './assistant-settlement.js';
 import type { AssistantPlan, AssistantCycle, AssistantLedgerEntry, AssistantWaitlistEntry } from '@freedms/shared';
@@ -19,18 +19,22 @@ import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, ScanComma
 import type { Customer, Deal, Lead, CrmEntity, User, Membership, OutboxEvent, Tenant, Vehicle, WebsiteSettings } from '@freedms/shared';
 import { assertBillingLink, type AssistantBillingLink, assertAssistantCommit, assertAssistantPlan, assertAssistantWaitlist, assertAssistantWaitlistRemoved, assertAssistantCycle, assertAssistantLedger, assertMcpGrant, assertIdea, assertMfa, assertWebhookEndpoint, assertFeedConfig, assertVehicleWrites, assertCrmWrites, assertEvent, assertScope, matches, commandSearchSelection, vehiclePage, leadPage, countLeads, serviceBoardKinds, serviceBoardSelection, salesReportSelection, forecastSelection, accountingBalanceSelection, type VehicleQuery, type LeadPage, type RepositoryFactory, type TenantRepository } from './repository.js';
 import { ApiError, conflict, requireId, requireCycleStart } from './errors.js';
-type AvailableRef = Pick<Vehicle, 'id' | 'createdAt'>;
-const availableRef = ({id, createdAt}: Vehicle): AvailableRef => ({id, createdAt});
+type Status = Vehicle['status'];
+const statusMarker = 'STATUS-INDEX#ready';
+const prefixFor = (status: Status) => status === 'available' ? 'AVAILABLE#' : `STATUS#${status}#`;
+const refsField = (status: Status) => status === 'available' ? 'availableRefs' : status === 'reserved' ? 'reservedRefs' : 'reconRefs';
+type StatusRef = Pick<Vehicle, 'id' | 'createdAt'>;
+const statusRef = ({id, createdAt}: Vehicle): StatusRef => ({id, createdAt});
 // Complement the ISO timestamp bytes for descending lexical order. The high
 // terminator orders a longer timestamp before its prefix. IDs sort ascending.
-function availableKey({createdAt, id}: AvailableRef) {
+function statusKey(status: Status, {createdAt, id}: StatusRef) {
   const bytes = Buffer.from(createdAt);
   for (let i = 0; i < bytes.length; i++) bytes[i] = 255 - bytes[i];
   const stamp = bytes.toString('hex');
-  return `AVAILABLE#${stamp}~${requireId(id)}`;
+  return `${prefixFor(status)}${stamp}~${requireId(id)}`;
 }
-const groupKey = (refs: AvailableRef[], importId: string) => availableKey(refs[0]) + '!' + importId;
-const compareRefs = (a: AvailableRef, b: AvailableRef) =>
+const groupKey = (status: Status, refs: StatusRef[], importId: string) => statusKey(status, refs[0]) + '!' + importId;
+const compareRefs = (a: StatusRef, b: StatusRef) =>
   a.createdAt > b.createdAt ? -1 : a.createdAt < b.createdAt ? 1 : a.id < b.id ? -1 : Number(a.id > b.id);
 export class DynamoRepositories implements RepositoryFactory {
   // In-process, warm-instance only; the consistent epoch Get validates across instances.
@@ -38,9 +42,21 @@ export class DynamoRepositories implements RepositoryFactory {
   private leadPageCache = new Map<string, LeadPage>();
   // Opt in at hosted entrypoints; legacy repository consumers retain their row layout.
   constructor(private table: string, private client = DynamoDBDocumentClient.from(new DynamoDBClient({})), private subjectBindings = false) {}
-  /** Run per existing tenant after all writers maintain the available index. */
+  private backfills = new Map<string, Promise<void>>();
+  // Keep the operator entrypoint. Concurrent requests on this instance share
+  // the same build. Across instances conditional writes make retries safe.
   async backfillAvailable(tenantId: string): Promise<void> {
     const PK = `TENANT#${requireId(tenantId)}`;
+    let pending = this.backfills.get(PK);
+    if (!pending) {
+      pending = this.ensureStatusIndex(tenantId, PK).finally(() => this.backfills.delete(PK));
+      this.backfills.set(PK, pending);
+    }
+    return pending;
+  }
+  private async ensureStatusIndex(tenantId: string, PK: string): Promise<void> {
+    const marker = await this.client.send(new GetCommand({TableName: this.table, Key: {PK, SK: statusMarker}, ConsistentRead: true}));
+    if (marker.Item?.data) return;
     let cursor: Record<string, unknown> | undefined;
     do {
       const page = await this.client.send(new QueryCommand({TableName: this.table,
@@ -48,15 +64,15 @@ export class DynamoRepositories implements RepositoryFactory {
         ExpressionAttributeValues: {':pk': PK, ':prefix': 'VEHICLE#'},
         ConsistentRead: true, ExclusiveStartKey: cursor}));
       for (const {SK, data, availableGroup} of page.Items ?? []) {
-        if (data.status !== 'available' || availableGroup) continue;
+        if (data.status === 'sold' || availableGroup) continue;
         assertScope(tenantId, data);
-        const ref = availableRef(data);
+        const ref = statusRef(data);
         try {
           await this.client.send(new TransactWriteCommand({TransactItems: [
             {ConditionCheck: {TableName: this.table, Key: {PK, SK},
               ConditionExpression: '#data = :vehicle AND attribute_not_exists(availableGroup)',
               ExpressionAttributeNames: {'#data': 'data'}, ExpressionAttributeValues: {':vehicle': data}}},
-            {Put: {TableName: this.table, Item: {PK, SK: availableKey(ref), data: [ref]}}}
+            {Put: {TableName: this.table, Item: {PK, SK: statusKey(data.status, ref), data: [ref]}}}
           ]}));
         } catch (error) {
           // A concurrent mutation already maintained the index for the new state.
@@ -66,7 +82,7 @@ export class DynamoRepositories implements RepositoryFactory {
       }
       cursor = page.LastEvaluatedKey;
     } while (cursor);
-    await this.client.send(new PutCommand({TableName: this.table, Item: {PK, SK: 'AVAILABLE-INDEX#ready', data: true}}));
+    await this.client.send(new PutCommand({TableName: this.table, Item: {PK, SK: statusMarker, data: true}}));
   }
   /** Operator-only migration for pre-MCP memberships; no scan and no role changes. */
   async bindSubject(tenantId: string, subject: string): Promise<void> {
@@ -247,42 +263,66 @@ export class DynamoRepositories implements RepositoryFactory {
       const result = await this.client.send(new GetCommand({TableName: this.table, Key: key(SK), ConsistentRead: true}));
       return result.Item?.data as T | undefined;
     };
-    const put = (SK: string, data: unknown, condition = 'attribute_not_exists(PK)', version?: number, metadata?: {availableGroup?: string; availableRefs?: AvailableRef[]}) => ({Put: {
+    const put = (SK: string, data: unknown, condition = 'attribute_not_exists(PK)', version?: number, metadata?: {availableGroup?: string; availableRefs?: StatusRef[]; reservedRefs?: StatusRef[]; reconRefs?: StatusRef[]; report?: MigrationImport}) => ({Put: {
       TableName: this.table, Item: {...key(SK), data, ...metadata}, ConditionExpression: condition,
       ...(version === undefined ? {} : {ExpressionAttributeNames: {'#d': 'data', '#v': 'version'}, ExpressionAttributeValues: {':v': version}})
     }});
-    const refPut = (v: AvailableRef) => ({Put: {TableName: this.table,
-      Item: {...key(availableKey(v)), data: [v]}}});
+    const refPut = (v: Vehicle) => ({Put: {TableName: this.table,
+      Item: {...key(statusKey(v.status, v)), data: [statusRef(v)]}}});
     const remove = (SK: string) => ({Delete: {TableName: this.table, Key: key(SK)}});
-    const available = async (limit?: number): Promise<Vehicle[]> => {
-      const refs: AvailableRef[] = [];
+    const indexed = async (status: Status, featured?: number, search?: {text: string; limit: number}) => {
+      const rows: Vehicle[] = [];
+      const match = search && publicSearch(search.text);
+      const tokenSearch = !!search?.text.trim();
+      const read = async (refs: StatusRef[]) => {
+        for (let start = 0; start < refs.length; start += 32) {
+          const batch = await Promise.all(refs.slice(start, start + 32).map(v => get<Vehicle>(`VEHICLE#${requireId(v.id)}`)));
+          for (const v of batch) {
+            if (v?.tenantId !== tenantId || v.status !== status || (match && !match(v))) continue;
+            rows.push(v);
+            // Groups are ordered by creation, not stock. Token searches stop at
+            // the first page of matches. Empty searches keep the global first
+            // page in stock order, visiting all batches but retaining only N.
+            if (search && tokenSearch && rows.length === search.limit) return true;
+          }
+          if (search && !tokenSearch) {
+            rows.sort(compareStock);
+            rows.splice(search.limit);
+          }
+        }
+        return false;
+      };
+      const best: StatusRef[] = [];
       let cursor: Record<string, unknown> | undefined;
       let groups = 0;
       do {
         const page = await this.client.send(new QueryCommand({TableName: this.table,
           KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
-          ExpressionAttributeValues: {':pk': PK, ':prefix': 'AVAILABLE#'}, ConsistentRead: true,
-          ExclusiveStartKey: cursor, Limit: limit === undefined ? undefined : limit - groups}));
-        for (const item of page.Items ?? []) {
-          refs.push(...item.data as AvailableRef[]);
-          groups++;
-        }
+          ExpressionAttributeValues: {':pk': PK, ':prefix': prefixFor(status)}, ConsistentRead: true,
+          ExclusiveStartKey: cursor, Limit: featured ? featured - groups : 32}));
+        const refs = (page.Items ?? []).flatMap(item => item.data as StatusRef[]);
+        groups += page.Items?.length ?? 0;
+        if (featured) best.push(...refs);
+        else if (await read(refs)) break;
         cursor = page.LastEvaluatedKey;
-      } while (cursor && (limit === undefined || groups < limit));
-      // Each group sorts by its best member, so the first N groups contain the
-      // first N vehicles, even when several imports share a creation timestamp.
-      const selected = limit === undefined ? refs : refs.sort(compareRefs).slice(0, limit);
-      const rows: Vehicle[] = [];
-      for (let start = 0; start < selected.length; start += 32) {
-        const batch = await Promise.all(selected.slice(start, start + 32).map(v => get<Vehicle>(`VEHICLE#${requireId(v.id)}`)));
-        for (const v of batch) if (v?.tenantId === tenantId && v.status === 'available') rows.push(v);
-      }
-      return rows;
+      } while (cursor && (!featured || groups < featured));
+      // The first N groups contain the first N vehicles, including tied imports.
+      if (featured) await read(best.sort(compareRefs).slice(0, featured));
+      return search ? rows.sort(compareStock) : rows;
     };
-    const ready = () => get<boolean>('AVAILABLE-INDEX#ready');
+    const listStatuses = async (statuses: Status[]) => {
+      const unique = [...new Set(statuses)];
+      if (unique.some(status => status !== 'sold')) await this.backfillAvailable(tenantId);
+      const rows = new Map<string, Vehicle>();
+      for (const status of unique) {
+        const batch = status === 'sold' ? await history({status}) : await indexed(status);
+        for (const v of batch) rows.set(v.id, v);
+      }
+      return [...rows.values()];
+    };
     const list = async (query: VehicleQuery) => {
-      if (query.status !== 'available' || !await ready()) return history(query);
-      return (await available()).filter(v => matches(v, query)).sort((a, b) => a.id < b.id ? -1 : Number(a.id > b.id));
+      if (!query.status || query.status === 'sold') return history(query);
+      return (await listStatuses([query.status])).filter(v => matches(v, query)).sort((a, b) => a.id < b.id ? -1 : Number(a.id > b.id));
     };
     const indexChange = async (id: string, expectedVersion: number, next?: Vehicle) => {
       const old = (await this.client.send(new GetCommand({TableName: this.table,
@@ -292,25 +332,26 @@ export class DynamoRepositories implements RepositoryFactory {
       if (old.availableGroup) {
         const historyKey = key(`MIGRATION-HISTORY#${old.availableGroup}`);
         const history = await this.client.send(new GetCommand({TableName: this.table, Key: historyKey, ConsistentRead: true}));
-        const refs = history.Item?.availableRefs as AvailableRef[] | undefined;
+        const field = refsField(old.data.status);
+        const refs = history.Item?.[field] as StatusRef[] | undefined;
         if (!refs?.some(ref => ref.id === id)) throw conflict();
         const remaining = refs.filter(ref => ref.id !== id);
-        const previousKey = groupKey(refs, old.availableGroup);
+        const previousKey = groupKey(old.data.status, refs, old.availableGroup);
         // Detach only the edited member. The history condition serializes
         // concurrent edits to different members of the same import.
         changes.push({Update: {TableName: this.table, Key: historyKey,
-          UpdateExpression: 'SET availableRefs = :remaining', ConditionExpression: 'availableRefs = :refs',
+          UpdateExpression: `SET ${field} = :remaining`, ConditionExpression: `${field} = :refs`,
           ExpressionAttributeValues: {':refs': refs, ':remaining': remaining}}});
         if (remaining.length) {
-          const newKey = groupKey(remaining, old.availableGroup);
+          const newKey = groupKey(old.data.status, remaining, old.availableGroup);
           changes.push({Put: {TableName: this.table, Item: {...key(newKey), data: remaining}}});
           if (newKey !== previousKey) changes.push(remove(previousKey));
         } else changes.push(remove(previousKey));
-      } else if (old.data.status === 'available' &&
-          (!next || next.status !== 'available' || old.data.createdAt !== next.createdAt)) {
-        changes.push(remove(availableKey(old.data)));
+      } else if (old.data.status !== 'sold' &&
+          (!next || next.status !== old.data.status || old.data.createdAt !== next.createdAt)) {
+        changes.push(remove(statusKey(old.data.status, old.data)));
       }
-      if (next?.status === 'available') changes.push(refPut(availableRef(next)));
+      if (next && next.status !== 'sold') changes.push(refPut(next));
       return changes;
     };
     // A subject has the same immutable dealership binding as its Cognito identity.
@@ -694,7 +735,8 @@ export class DynamoRepositories implements RepositoryFactory {
         return core && assembleFeedRun(core, await listRows<FeedDestinationSnapshot>(`FEEDDEST#${id}#`));
       },
       migrationHistory: () => listRows<MigrationHistory>('MIGRATION-HISTORY#'),
-      migrationReport: id => get<MigrationImport>(`MIGRATION-REPORT#${requireId(id)}`),
+      migrationReport: async id => await get<MigrationImport>(`MIGRATION-REPORT#${requireId(id)}`) ??
+        (await this.client.send(new GetCommand({TableName: this.table, Key: key(`MIGRATION-HISTORY#${id}`), ConsistentRead: true}))).Item?.report,
       migrationVersion: async () => (await get<{version: number}>('MIGRATION#EPOCH'))?.version ?? 0,
       commitMigration: async commit => {
         const {report, event, writes, expectedVersion, guards} = commit;
@@ -709,20 +751,27 @@ export class DynamoRepositories implements RepositoryFactory {
           ExpressionAttributeValues: {':gv': guard.expectedVersion, ':sold': 'sold'}}}));
         const epochPut = (key: string, version: number) => put(key, {version: version + 1},
           version ? '#d.#v = :v' : 'attribute_not_exists(PK)', version || undefined);
-        const refs = writes.flatMap(({record}) => !('kind' in record) && record.status === 'available' ? [availableRef(record)] : []).sort(compareRefs);
-        // A 47-row migration already uses 98 transaction slots. A distinct
-        // suffix keeps the group separate from the first member's singleton.
-        const group = refs.length ? groupKey(refs, report.id) : undefined;
+        const groups = new Map<Status, StatusRef[]>();
+        for (const {record} of writes) {
+          if ('kind' in record || record.status === 'sold') continue;
+          if (!groups.has(record.status)) groups.set(record.status, []);
+          groups.get(record.status)!.push(statusRef(record));
+        }
+        const metadata = Object.fromEntries([...groups].map(([status, refs]) => [refsField(status), refs.sort(compareRefs)]));
+        // 47 vehicles + events use 94 slots. With three groups, keep the report
+        // alongside the history summary so the transaction still fits in 100.
+        const inlineReport = 4 + 2 * writes.length + groups.size > 100;
+        if (inlineReport) Object.assign(metadata, {report});
         const items = [
           ...guardChecks,
-          ...(group ? [put(group, refs)] : []),
+          ...[...groups].map(([status, refs]) => put(groupKey(status, refs, report.id), refs)),
           epochPut('MIGRATION#EPOCH', expectedVersion),
-          put(`MIGRATION-REPORT#${report.id}`, report),
-          put(`MIGRATION-HISTORY#${report.id}`, migrationHistoryEntry(report), 'attribute_not_exists(PK)', undefined, group ? {availableRefs: refs} : undefined),
+          ...(inlineReport ? [] : [put(`MIGRATION-REPORT#${report.id}`, report)]),
+          put(`MIGRATION-HISTORY#${report.id}`, migrationHistoryEntry(report), 'attribute_not_exists(PK)', undefined, metadata),
           eventPut(event),
           ...writes.flatMap(({record, event}) => [
             put(`${'kind' in record ? record.kind.toUpperCase() : 'VEHICLE'}#${record.id}`, record,
-              'attribute_not_exists(PK)', undefined, !('kind' in record) && record.status === 'available' ? {availableGroup: report.id} : undefined),
+              'attribute_not_exists(PK)', undefined, !('kind' in record) && record.status !== 'sold' ? {availableGroup: report.id} : undefined),
             eventPut(event)
           ])
         ];
@@ -1044,12 +1093,20 @@ export class DynamoRepositories implements RepositoryFactory {
       tenant: () => get<Tenant>('PROFILE'),
       get: id => get<Vehicle>(`VEHICLE#${requireId(id)}`),
       list,
-      featuredAvailable: async () => await ready() ? available(3) :
-        vehiclePage(await history({status: 'available'}), {limit: 3, offset: 0}).vehicles,
+      listStatuses,
+      searchAvailable: async (text, limit) => {
+        if (limit <= 0) return [];
+        await this.backfillAvailable(tenantId);
+        return indexed('available', undefined, {text, limit});
+      },
+      featuredAvailable: async () => {
+        await this.backfillAvailable(tenantId);
+        return indexed('available', 3);
+      },
       listPage: async query => vehiclePage(await list(query), query),
       create: async (v, event) => {
         assertScope(tenantId, v); assertEvent(v.id, v.version, event, 'vehicle.created');
-        await transact([put(`VEHICLE#${requireId(v.id)}`, v), eventPut(event), ...(v.status === 'available' ? [refPut(availableRef(v))] : [])]);
+        await transact([put(`VEHICLE#${requireId(v.id)}`, v), eventPut(event), ...(v.status !== 'sold' ? [refPut(v)] : [])]);
       },
       update: async (v, version, event) => {
         assertScope(tenantId, v); assertEvent(v.id, version + 1, event, 'vehicle.updated');
@@ -1065,7 +1122,7 @@ export class DynamoRepositories implements RepositoryFactory {
         if (acceptance) assertCrmWrites(tenantId, [acceptance]);
         assertScope(tenantId, membership); assertEvent(tenantId, 1, event, 'tenant.created');
         if (tenant.id !== tenantId || membership.userId !== user.id) throw new Error('Invalid provisioning scope');
-        await transact([...(this.subjectBindings ? [subjectPut(user.id)] : []), put('PROFILE', tenant), put('AVAILABLE-INDEX#ready', true), put(`USER#${requireId(user.id)}`, user), put(`MEMBER#${user.id}`, membership), eventPut(event), ...(acceptance ? [put(`${acceptance.record.kind.toUpperCase()}#${acceptance.record.id}`, acceptance.record), eventPut(acceptance.event)] : [])]);
+        await transact([...(this.subjectBindings ? [subjectPut(user.id)] : []), put('PROFILE', tenant), put(statusMarker, true), put(`USER#${requireId(user.id)}`, user), put(`MEMBER#${user.id}`, membership), eventPut(event), ...(acceptance ? [put(`${acceptance.record.kind.toUpperCase()}#${acceptance.record.id}`, acceptance.record), eventPut(acceptance.event)] : [])]);
       }
     };
   }
