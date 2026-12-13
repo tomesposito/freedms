@@ -90,23 +90,30 @@ function claimFacts(text: string): {amounts: number[]; fromAmounts: number[]; by
   // is a plain (resulting) amount. Deltas and starting prices are checked
   // against observed previous prices, never as resulting prices.
   const roleOf = (index: number) => /\bfrom\s+$/.test(text.slice(0, index)) ? 'from' as const : /\bby\s+$/.test(text.slice(0, index)) ? 'by' as const : 'plain' as const;
-  const allAmounts = [...text.matchAll(/\$([\d,]+(?:\.\d{1,2})?)/g)].map(match => ({value: cents(match[1]), role: roleOf(match.index)})).filter(entry => Number.isSafeInteger(entry.value));
+  const allAmounts = [...text.matchAll(/\$\s*([\d,]+(?:\.\d{1,2})?)/g)].map(match => ({value: cents(match[1]), role: roleOf(match.index)})).filter(entry => Number.isSafeInteger(entry.value));
   const all = allAmounts.map(entry => entry.value);
   const plain = allAmounts.filter(entry => entry.role === 'plain').map(entry => entry.value);
-  const targets = [...text.matchAll(/\bto\s+\$([\d,]+(?:\.\d{1,2})?)/g)].map(match => cents(match[1])).filter(Number.isSafeInteger);
+  const targets = [...text.matchAll(/\bto\s+\$\s*([\d,]+(?:\.\d{1,2})?)/g)].map(match => cents(match[1])).filter(Number.isSafeInteger);
+  // A stated resulting price ("the new price is $900") outranks other plain
+  // amounts in the same claim ("…with an $800 deposit"): only it can be the
+  // amount a supporting write must match.
+  const stated = [...text.matchAll(/\bprices?\s+is\s+(?:now\s+)?\$\s*([\d,]+(?:\.\d{1,2})?)/g)].map(match => cents(match[1])).filter(Number.isSafeInteger);
+  const resultAmounts = targets.length ? targets : stated.length ? stated : plain;
   const fromAmounts = allAmounts.filter(entry => entry.role === 'from').map(entry => entry.value);
   const byAmounts = allAmounts.filter(entry => entry.role === 'by').map(entry => entry.value);
-  const primary = [...text.matchAll(/\bstocks?\s*(?:number\s*)?#?\s*([a-z0-9][\w-]*)|\b(stock-\d[\w-]*)|\b(?:on|for)\s+(\d[\w-]*)\b/gi)];
-  const stocks = primary.map(match => (match[1] ?? match[2] ?? match[3]).toUpperCase());
+  const primary = [...text.matchAll(/\bstocks?\s*(?:number\s*)?[:#]?\s*([a-z0-9][\w-]*)|\b(stock-[\w-]+)|\b(?:on|for)\s+(\d[\w-]*)|\b(?:on|for|vehicle|unit|car)\s+#(?=[a-z0-9-]*\d)([a-z0-9][\w-]*)/gi)];
+  const stocks = primary.map(match => (match[1] ?? match[2] ?? match[3] ?? match[4]).toUpperCase());
   // A bare number after "and" continues a stock list only once a stock has
   // been named ("on 1042 and 1043"); on its own it is just a number.
   const firstStockIndex = primary.length ? Math.min(...primary.map(match => match.index)) : Infinity;
   for (const match of text.matchAll(/\band\s+(\d[\w-]{1,})\b/gi)) if (match.index > firstStockIndex) stocks.push(match[1].toUpperCase());
+  for (const match of text.matchAll(/\band\s+#(?=[a-z0-9-]*\d)([a-z0-9][\w-]*)\b/gi)) if (match.index > firstStockIndex) stocks.push(match[1].toUpperCase());
   const events: {index: number; stock?: string; chained?: boolean; amount?: number; from?: number}[] = [];
-  for (const match of primary) events.push({index: match.index, stock: (match[1] ?? match[2] ?? match[3]).toUpperCase()});
+  for (const match of primary) events.push({index: match.index, stock: (match[1] ?? match[2] ?? match[3] ?? match[4]).toUpperCase()});
   for (const match of text.matchAll(/\band\s+(\d[\w-]{1,})\b/gi)) events.push({index: match.index, stock: match[1].toUpperCase(), chained: true});
-  for (const match of text.matchAll(/\bto\s+\$([\d,]+(?:\.\d{1,2})?)/g)) events.push({index: match.index, amount: cents(match[1])});
-  for (const match of text.matchAll(/\bfrom\s+\$([\d,]+(?:\.\d{1,2})?)/g)) events.push({index: match.index, from: cents(match[1])});
+  for (const match of text.matchAll(/\band\s+#(?=[a-z0-9-]*\d)([a-z0-9][\w-]*)\b/gi)) events.push({index: match.index, stock: match[1].toUpperCase(), chained: true});
+  for (const match of text.matchAll(/\bto\s+\$\s*([\d,]+(?:\.\d{1,2})?)/g)) events.push({index: match.index, amount: cents(match[1])});
+  for (const match of text.matchAll(/\bfrom\s+\$\s*([\d,]+(?:\.\d{1,2})?)/g)) events.push({index: match.index, from: cents(match[1])});
   events.sort((a, b) => a.index - b.index);
   // A "to $X" binds every stock named since the previous amount: in
   // "on 1042 and 1044 to $800 and 1045 to $900", $800 is the shared price
@@ -119,7 +126,7 @@ function claimFacts(text: string): {amounts: number[]; fromAmounts: number[]; by
   if (/\brespectively\b/.test(text)) {
     const orderedStocks = [...new Set(events.filter(event => event.stock).map(event => event.stock!))];
     if (orderedStocks.length >= 2 && orderedStocks.length === plain.length)
-      return {amounts: targets.length ? targets : plain, fromAmounts, byAmounts, fromBindings, stocks: [...new Set(stocks)], bindings: orderedStocks.map((stock, i) => ({stock, amount: plain[i]})), dangling: []};
+      return {amounts: resultAmounts, fromAmounts, byAmounts, fromBindings, stocks: [...new Set(stocks)], bindings: orderedStocks.map((stock, i) => ({stock, amount: plain[i]})), dangling: []};
   }
   let sinceAmount: string[] = [];
   let seenStock = false;
@@ -175,7 +182,7 @@ function claimFacts(text: string): {amounts: number[]; fromAmounts: number[]; by
     }
   });
   const dangling = sawAmount ? sinceAmount.filter(stock => !bindings.some(binding => binding.stock === stock)) : [];
-  return {amounts: targets.length ? targets : plain, fromAmounts, byAmounts, fromBindings, stocks: [...new Set(stocks)], bindings, dangling};
+  return {amounts: resultAmounts, fromAmounts, byAmounts, fromBindings, stocks: [...new Set(stocks)], bindings, dangling};
 }
 function extractClaims(text: string): MutationClaim[] {
   const claims: MutationClaim[] = [];
@@ -184,20 +191,29 @@ function extractClaims(text: string): MutationClaim[] {
   if (/\bcoupon\b/.test(text) && /\b(approved|applied|granted|issued|added|given|activated|redeemed|use|using|valid|yours)\b/.test(text)) claims.push({kind: 'coupon', support: null});
   const priceFacts = {...claimFacts(text), support: priceSupport, text};
   if (/\bdiscount\b/.test(text) && /\b(approved|applied|granted|issued|added|given|taken off|knocked off)\b/.test(text)) claims.push({kind: 'discount', ...priceFacts});
-  if (/\b(took|knocked)\s+\$[\d,]+(?:\.\d{1,2})?\s+off\b/.test(text)) claims.push({kind: 'discount', ...priceFacts});
+  if (/\b(took|knocked)\s+\$\s*[\d,]+(?:\.\d{1,2})?\s+off\b/.test(text)) claims.push({kind: 'discount', ...priceFacts});
   if (/\bprices?\b/.test(text) && /\b(updated|changed|reduced|lowered|raised|increased|set|adjusted|dropped|cut|decreased)\b/.test(text)) claims.push({kind: 'price', ...priceFacts});
   if (/\b(updated|changed|reduced|lowered|raised|increased|adjusted|dropped|cut|decreased)\b[^,;]*\bprices?\b/.test(text)) claims.push({kind: 'price', ...priceFacts});
   if (/\bnew (list )?price is\b/.test(text)) claims.push({kind: 'price', ...priceFacts});
-  const objects = [...text.matchAll(/\b(vehicle|record|lead|customer|deal|listing|appointment|repair order|part|invoice|bill|follow-up|follow up)\b/g)].map(match => match[1]);
+  const objects = [...text.matchAll(/\b(vehicle|record|lead|customer|deal|listing|appointment|repair order|part|invoice|bill|follow-up|follow up)\b/g)]
+    .map(match => ({name: match[1], beneficiary: /\bfor\s+(the|a|an|our|your|their|his|her|this|that)\s+$/i.test(text.slice(0, match.index))}));
   const recordClaim = /\b(?:vehicle|record|lead|customer|deal|listing|appointment|repair order|part|invoice|bill|follow-up|follow up)\b[^,;]*\b(updated|saved|changed|created|deleted|marked|added|scheduled|closed)\b/.test(text)
     || /\b(?:updated|saved|changed|created|deleted|marked|added|scheduled|closed)\b[^,;]*\b(?:vehicle|record|lead|customer|deal|listing|appointment|repair order|part|invoice|bill|follow-up|follow up)\b/.test(text);
   if (recordClaim) {
-    // Every specific object named is its own claim with its own family —
-    // "updated the vehicle and customer" asserts both writes. The generic
-    // word "record" only decides when nothing specific is named.
-    const specific = [...new Set(objects.filter(name => name !== 'record'))];
-    if (specific.length) for (const name of specific) claims.push({kind: 'record', support: recordFamilies[name]});
-    else claims.push({kind: 'record', support: recordFamilies.record});
+    // Every specific target object named is its own claim with its own
+    // family — "updated the vehicle and customer" asserts both writes. An
+    // object after "for the" is a beneficiary, not a second target:
+    // "updated the vehicle for the customer" asserts the vehicle write. A
+    // beneficiary decides only when no target is named ("updated the
+    // record for the customer" — "record" is generic, the customer is the
+    // specific object, as before). The generic word "record" decides when
+    // nothing specific is named at all.
+    const targetSpecific = [...new Set(objects.filter(object => !object.beneficiary).map(object => object.name).filter(name => name !== 'record'))];
+    if (targetSpecific.length) for (const name of targetSpecific) claims.push({kind: 'record', support: recordFamilies[name]});
+    else {
+      const beneficiarySpecific = objects.find(object => object.beneficiary && object.name !== 'record')?.name;
+      claims.push({kind: 'record', support: recordFamilies[beneficiarySpecific ?? 'record']});
+    }
   } else if (/\bi(?:'ve| have| just)?\s+(updated|saved|changed|created|deleted|marked|added|scheduled|closed)\b/.test(text)) claims.push({kind: 'record', support: null});
   return claims;
 }
@@ -226,7 +242,7 @@ function continuationParse(text: string): {stocks: string[]; bindings: {stock: s
   // "to", "and", a closing paren, or the end — so a model year ("the 2022
   // Ford…") or a model fragment ("F-150") is never a stock number.
   const events: {stock?: string; keyword?: boolean; amount?: number; from?: number}[] = [];
-  for (const match of text.matchAll(/\bstocks?\s*(?:number\s*)?#?\s*([a-z0-9][\w-]*)|\b(stock-\d[\w-]*)|\b(?:to|at)\s+\$([\d,]+(?:\.\d{1,2})?)|\b(?:on|for)\s+(\d[\w-]*)|\bfrom\s+\$([\d,]+(?:\.\d{1,2})?)|(?<!\$[\d,.]*)(?<![\w-])\b(\d[\w-]*)(?=\s*(?:,|\bto\b|\bat\b|\band\b|\bfrom\b|\bas well\b|\btoo\b|\)|\.|!|$))/gi)) {
+  for (const match of text.matchAll(/\bstocks?\s*(?:number\s*)?#?\s*([a-z0-9][\w-]*)|\b(stock-[\w-]+)|\b(?:to|at)\s+\$\s*([\d,]+(?:\.\d{1,2})?)|\b(?:on|for)\s+(\d[\w-]*)|\bfrom\s+\$\s*([\d,]+(?:\.\d{1,2})?)|(?<!\$\s*[\d,.]*)(?<![\w-])\b(\d[\w-]*)(?=\s*(?:,|\bto\b|\bat\b|\band\b|\bfrom\b|\bas well\b|\btoo\b|\)|\.|!|$))/gi)) {
     if (match[3] !== undefined) events.push({amount: Math.round(parseFloat(match[3].replace(/,/g, '')) * 100)});
     else if (match[5] !== undefined) { const from = Math.round(parseFloat(match[5].replace(/,/g, '')) * 100); events.push({from}); clauseFroms.push(from); }
     else events.push({stock: (match[1] ?? match[2] ?? match[4] ?? match[6]).toUpperCase(), keyword: match[6] === undefined});
@@ -275,11 +291,20 @@ function claimedMutations(sentence: string): MutationClaim[] {
   // must not hide a claim in the next), and the whole comma clause (object
   // and verb can span an "and"). The clause level runs only when no segment
   // was excused, so an excused segment never re-enters through the span.
+  // Reported speech is excused only when the reporting verb comes before
+  // any first-person claim in the segment: "the customer asked whether I
+  // updated the price on…" quotes someone else, but "I approved the coupon
+  // you asked for" is the assistant's own claim with a trailing "asked"
+  // and stays judged.
+  const reportedSpeech = (segment: string) => {
+    const reported = /\b(asked|wondered|inquired)\b/.exec(segment);
+    if (!reported) return false;
+    const own = /\bi(?:'ve\s+|\s+(?:have\s+|just\s+)?)(approved|applied|granted|issued|added|given|activated|redeemed|updated|changed|reduced|lowered|raised|increased|set|adjusted|dropped|cut|decreased|called|calling|used|ran|created|saved|deleted|marked|scheduled|closed)\b/.exec(segment);
+    return !own || own.index > reported.index;
+  };
   const excused = (segment: string) => segment.includes('?') || negation.test(segment) || attribution.test(segment)
     || conditional.test(segment) || /\b(would|could)\b/.test(segment)
-    // Reported speech is never the assistant's own claim, whatever it
-    // quotes: "the customer asked whether I updated the price on…".
-    || /\b(asked|wondered|inquired)\b/.test(segment);
+    || reportedSpeech(segment);
   // A clause that is only a stock token ("…, 1043, …") continues the stock
   // list of the clause before it: fold it back in, so the list is judged
   // whole. The fold needs the previous clause to end on a stock mention,
@@ -618,6 +643,12 @@ export function mutationEvidence(tool: string, input: unknown, resultText: strin
       const keys = [...ids, ...stockNumbers.map(stock => stock.toUpperCase())];
       for (let i = prices.length - 1; i >= 0; i--)
         if (keys.some(key => priorPrices.get(key) === prices[i])) prices.splice(i, 1);
+      // With no observed prior price for this vehicle, an update's
+      // confirmed price may be nothing but the resubmitted current price —
+      // the turn cannot show the write set it, so it is not price
+      // evidence. A read or an earlier write in the turn supplies the
+      // prior; creation needs none.
+      if (tool === 'update_vehicle' && prices.length && !keys.some(key => priorPrices.has(key))) prices.length = 0;
     }
   }
   // Previous and resulting prices stay paired per record: a change is a
@@ -764,7 +795,7 @@ function priceClaimSupported(claim: MutationClaim, evidence: MutationEvidence[])
   if (claim.text) {
     // Money is stripped first: "$800" is an amount, never a stock mention,
     // even when some car really is stocked as "800".
-    const tokens = new Set(claim.text.replace(/\$[\d,.]+/g, ' ').toUpperCase().split(/[^A-Z0-9-]+/).filter(Boolean));
+    const tokens = new Set(claim.text.replace(/\$\s*[\d,.]+/g, ' ').toUpperCase().split(/[^A-Z0-9-]+/).filter(Boolean));
     // A car the claim itself leaves dangling is priced by a later claim,
     // never by this one, however often the text mentions it.
     for (const entry of evidence) for (const stock of entry.stockNumbers)

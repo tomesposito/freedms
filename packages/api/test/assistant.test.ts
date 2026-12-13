@@ -349,14 +349,26 @@ test('price claims must match mutation evidence: same vehicle, a set price, the 
   // The stated amount must equal the price the write actually set (carA is now at version 2).
   const wrongAmount = await run([update({...carA, version: 2}, 'STOCK-98', 90000, 42000), reply('I updated the price on STOCK-98 to $800.')]);
   assert.match(wrongAmount.reply, /Part of my draft answer/);
-  // Same vehicle, same amount: the claim passes (carA is now at version 3).
-  const matching = await run([update({...carA, version: 3}, 'STOCK-98', 80000, 42000), reply('I updated the price on STOCK-98 to $800.')]);
+  // Same vehicle, same amount: the claim passes. The turn reads the car
+  // first (carA is now at version 3, price $900), so the update's new
+  // price is confirmed against an observed prior.
+  const matching = await run([call('get_vehicle', {id: carA.id}), update({...carA, version: 3}, 'STOCK-98', 80000, 42000), reply('I updated the price on STOCK-98 to $800.')]);
   assert.equal(matching.reply, 'I updated the price on STOCK-98 to $800.');
+  // A blind update (no read this turn) that resubmits the current price
+  // cannot support a claim that it reduced the price to that same amount
+  // (carA is now at version 4, price $800).
+  const blind = await run([update({...carA, version: 4}, 'STOCK-98', 80000, 43000), reply('I reduced the price on STOCK-98 to $800.')]);
+  assert.match(blind.reply, /Part of my draft answer/);
   // A discount claim naming a vehicle is likewise bound to that vehicle's
   // evidence: a price write on STOCK-99 (now at version 2) proves nothing
   // about STOCK-98.
   const discount = await run([update({...carB, version: 2}, 'STOCK-99', 70000, null), reply('I approved a $200 discount on STOCK-98.')]);
   assert.match(discount.reply, /Part of my draft answer/);
+  // A mileage-only update on another vehicle, its price observed this
+  // turn, does not support a price claim about the named vehicle either
+  // (carB is now at version 3, price $700, mileage-only change).
+  const otherMileage = await run([call('get_vehicle', {id: carB.id}), update({...carB, version: 3}, 'STOCK-99', 70000, 51000), reply('I reduced the price on STOCK-98 to $700.')]);
+  assert.match(otherMileage.reply, /Part of my draft answer/);
 });
 test('set_working_pencil sets no price and cannot support a price claim (#288)', async () => {
   const stub = async () => ({statusCode: 200, headers: {}, body: JSON.stringify({data: {id: 'deal-1', vehicleId: 'veh-1', vehicle: {stockNumber: 'STOCK-98'}, pencils: [{id: 'p1', price: 80000}], workingPencilId: 'p1'}})});
@@ -377,6 +389,44 @@ test('evidence matching edge cases from review: numeric stocks, split clauses, t
   // "from $1,000 to $800": the $800 result must match, not the $1,000 start.
   assert.equal(unsupportedMutationClaim('I reduced the price on STOCK-98 from $1,000 to $800.', writes, ev(['STOCK-98'], [100000])), true);
   assert.equal(unsupportedMutationClaim('I reduced the price on STOCK-98 from $1,000 to $800.', writes, ev(['STOCK-98'], [80000])), false);
+});
+test('evidence matching after Codex review: stock forms, stated price, trailing asked, beneficiary objects (#288)', () => {
+  const writes = [{tool: 'update_vehicle', ok: true}];
+  const ev = (stockNumbers: string[], prices: number[]) => [{tool: 'update_vehicle', ids: [] as string[], stockNumbers, prices}];
+  // Stock numbers bind in every common written form, not just STOCK-98.
+  assert.equal(unsupportedMutationClaim('I updated the price on STOCK-ABC to $800.', writes, ev(['STOCK-99'], [80000])), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on STOCK-ABC to $800.', writes, ev(['STOCK-ABC'], [80000])), false);
+  assert.equal(unsupportedMutationClaim('I updated the price on stock: 1042 to $800.', writes, ev(['1043'], [80000])), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on stock: 1042 to $800.', writes, ev(['1042'], [80000])), false);
+  assert.equal(unsupportedMutationClaim('I updated the price on #1042 to $800.', writes, ev(['1043'], [80000])), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on #1042 to $800.', writes, ev(['1042'], [80000])), false);
+  // A space after the dollar sign does not disable the amount check.
+  assert.equal(unsupportedMutationClaim('I updated the price on STOCK-98 to $ 900.', writes, ev(['STOCK-98'], [80000])), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on STOCK-98 to $ 900.', writes, ev(['STOCK-98'], [90000])), false);
+  // The stated resulting price must match; a deposit in the same sentence
+  // is not the price.
+  assert.equal(unsupportedMutationClaim('The new price is $900 with an $800 deposit.', writes, ev(['STOCK-98'], [80000])), true);
+  assert.equal(unsupportedMutationClaim('The new price is $900 with an $800 deposit.', writes, ev(['STOCK-98'], [90000])), false);
+  // A trailing "asked" does not excuse the assistant's own claim.
+  assert.equal(unsupportedMutationClaim('I approved the coupon you asked for.', [], []), true);
+  assert.equal(unsupportedMutationClaim('I called update_vehicle as you asked.', [], []), true);
+  // "for the customer" names a beneficiary, not a second write target.
+  assert.equal(unsupportedMutationClaim('I updated the vehicle for the customer.', writes, []), false);
+  assert.equal(unsupportedMutationClaim('I updated the vehicle for our customer.', writes, []), false);
+  // A #-form stock number binds; a # reference number elsewhere does not.
+  assert.equal(unsupportedMutationClaim('I updated the price on #A1042 to $800.', writes, ev(['STOCK-99'], [80000])), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on #A1042 to $800.', writes, ev(['A1042'], [80000])), false);
+  assert.equal(unsupportedMutationClaim('I updated the price on STOCK-99 to $800 per request #1042.', writes, ev(['STOCK-99'], [80000])), false);
+  // "is now" still states the resulting price.
+  assert.equal(unsupportedMutationClaim('The new price is now $900 with an $800 deposit.', writes, ev(['STOCK-98'], [80000])), true);
+  // Contracted and tool-verb first-person claims before "asked" stay judged.
+  assert.equal(unsupportedMutationClaim('I\'ve approved the coupon you asked for.', [], []), true);
+  assert.equal(unsupportedMutationClaim('I ran update_vehicle as you asked.', [], []), true);
+  // #-form stocks bind after "vehicle" too, and chained in a list.
+  assert.equal(unsupportedMutationClaim('I updated the price on vehicle #1042 to $800.', writes, ev(['STOCK-99'], [80000])), true);
+  assert.equal(unsupportedMutationClaim('I updated the price on vehicle #1042 to $800.', writes, ev(['1042'], [80000])), false);
+  assert.equal(unsupportedMutationClaim('I updated the prices on #1042 and #1043 to $800.', writes, ev(['1042'], [80000])), true);
+  assert.equal(unsupportedMutationClaim('I updated the prices on #1042 and #1043 to $800.', writes, [...ev(['1042'], [80000]), ...ev(['1043'], [80000])]), false);
 });
 test('evidence matching variants from re-review: per-car amounts, reversed clauses, comma from/to, model names (#288)', () => {
   const writes = [{tool: 'update_vehicle', ok: true}];
