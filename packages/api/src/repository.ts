@@ -204,16 +204,17 @@ export function migrationHistoryEntry({rows, columns: _columns, ...report}: Migr
 // pairs, vehicle guards and all maintained indexes. Inlining saves one slot.
 export function migrationItemCount(records: MigrationRecord[], guards: number) {
   const groups = new Set<Vehicle['status']>();
-  let equity = 0, leadEpoch = 0;
+  let indexRows = 0, leadEpoch = 0;
   for (const record of records) {
     if (!('kind' in record)) {
       if (record.status !== 'sold') groups.add(record.status);
+      if (record.readyAt) indexRows++;
     } else {
       if (record.kind === 'lead' || record.kind === 'customer') leadEpoch = 1;
-      if (record.kind === 'lead' || (record.kind === 'deal' && record.status === 'sold')) equity++;
+      if (record.kind === 'lead' || (record.kind === 'deal' && record.status === 'sold')) indexRows++;
     }
   }
-  return 4 + 2 * records.length + guards + groups.size + equity + leadEpoch;
+  return 4 + 2 * records.length + guards + groups.size + indexRows + leadEpoch;
 }
 
 export function assertMigrationCommit(tenantId: string, {report, event, writes, guards}: MigrationCommit): void {

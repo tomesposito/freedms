@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { OutboxEvent, ReconBoard, ReconStep, Vehicle } from '@freedms/shared';
-import { DynamoDBDocumentClient, QueryCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
 import { DynamoRepositories } from '../src/dynamo.js';
 import { MemoryRepositories } from '../src/memory.js';
 import { createHandler, type ApiRequest } from '../src/handler.js';
@@ -204,15 +204,61 @@ test('reconCompletionRows: memory and Dynamo agree, sold included, tenant-isolat
   const memory = new MemoryRepositories();
   for (const v of [...rows, foreign]) await memory.forTenant(v.tenantId).create(v, event(v));
   let corrupt = false;
-  const client = {send: async (command: InstanceType<typeof QueryCommand>) => {
-    assert.equal(command.input.KeyConditionExpression, 'PK = :pk AND begins_with(SK, :prefix)');
-    assert.equal(command.input.ExpressionAttributeValues?.[':prefix'], 'VEHICLE#');
-    const pk = command.input.ExpressionAttributeValues?.[':pk'] as string;
-    const data = pk === 'TENANT#A' ? rows : pk === 'TENANT#B' ? [foreign] : [];
-    const offset = Number((command.input.ExclusiveStartKey as {offset?: number} | undefined)?.offset ?? 0);
-    // Two rows per page, fresh deserialized objects like the real client.
-    return {Items: structuredClone(data.slice(offset, offset + 2).map(data => ({data: corrupt ? {...data, tenantId: 'B'} : data}))),
-      ...(offset + 2 < data.length ? {LastEvaluatedKey: {PK: pk, offset: offset + 2}} : {})};
+  // Generic table fake (extended for #292's index access patterns without
+  // weakening the assertions below): rows keyed by SK per partition, two
+  // rows per page, fresh deserialized objects like the real client.
+  const table = new Map<string, Map<string, unknown>>();
+  for (const v of [...rows, foreign]) {
+    const pk = `TENANT#${v.tenantId}`;
+    if (!table.has(pk)) table.set(pk, new Map());
+    table.get(pk)!.set(`VEHICLE#${v.id}`, v);
+  }
+  const present = (pk: string, sk: string, data: unknown) =>
+    structuredClone(sk.startsWith('VEHICLE#') && corrupt && data && typeof data === 'object' ? {...data, tenantId: 'B'} : data);
+  const client = {send: async (command: GetCommand | PutCommand | QueryCommand | TransactWriteCommand) => {
+    if (command instanceof TransactWriteCommand) {
+      for (const {Put, Delete, ConditionCheck} of command.input.TransactItems!) {
+        const key = (Put?.Item ?? Delete?.Key ?? ConditionCheck?.Key)!;
+        const partition = table.get(key.PK); assert.ok(partition);
+        if (ConditionCheck) {
+          const current = partition.get(key.SK) as Vehicle | undefined;
+          if (!current || current.version !== ConditionCheck.ExpressionAttributeValues![':v']) {
+            throw Object.assign(new Error('cancelled'), {name: 'TransactionCanceledException',
+              CancellationReasons: command.input.TransactItems!.map(item => ({Code: item === command.input.TransactItems![0] ? 'ConditionalCheckFailed' : 'None'}))});
+          }
+        } else if (Delete) partition.delete(key.SK);
+        else partition.set(key.SK, Put!.Item!.data);
+      }
+      return {};
+    }
+    if (command instanceof PutCommand) {
+      const {PK, SK, data} = command.input.Item!;
+      if (!table.has(PK)) table.set(PK, new Map());
+      table.get(PK)!.set(SK, data);
+      return {};
+    }
+    if (command instanceof GetCommand) {
+      const {PK, SK} = command.input.Key!;
+      const data = table.get(PK)?.get(SK);
+      return data === undefined ? {} : {Item: {data: present(PK, SK, data)}};
+    }
+    assert.ok(command instanceof QueryCommand);
+    const input = command.input;
+    const pk = input.ExpressionAttributeValues?.[':pk'] as string;
+    assert.equal(input.ConsistentRead, true);
+    let keys = [...(table.get(pk)?.keys() ?? [])].sort();
+    if (input.KeyConditionExpression === 'PK = :pk AND begins_with(SK, :prefix)') {
+      const prefix = input.ExpressionAttributeValues?.[':prefix'] as string;
+      keys = keys.filter(sk => sk.startsWith(prefix));
+    } else {
+      assert.equal(input.KeyConditionExpression, 'PK = :pk AND SK BETWEEN :from AND :to');
+      const from = input.ExpressionAttributeValues?.[':from'] as string, to = input.ExpressionAttributeValues?.[':to'] as string;
+      keys = keys.filter(sk => sk >= from && sk <= to);
+    }
+    const start = input.ExclusiveStartKey ? keys.indexOf(input.ExclusiveStartKey.SK as string) + 1 : 0;
+    const page = keys.slice(start, start + 2);
+    return {Items: page.map(sk => ({SK: sk, data: present(pk, sk, table.get(pk)!.get(sk))})),
+      ...(start + 2 < keys.length ? {LastEvaluatedKey: {PK: pk, SK: page[page.length - 1]}} : {})};
   }} as unknown as DynamoDBDocumentClient;
   const dynamo = new DynamoRepositories('table', client);
   const expected = ['7001', '7002', '7005'];

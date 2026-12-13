@@ -20,6 +20,7 @@ import { assertBillingLink, type AssistantBillingLink, assertAssistantCommit, as
 import { ApiError, conflict, requireId, requireCycleStart } from './errors.js';
 const forecastKinds = new Set<CrmEntity['kind']>(['deal', 'service-appointment', 'part', 'parts-sale', 'repair-order']);
 interface State {
+  reconCompletions: Map<string, string>;
   equitySold: Map<string, SoldCandidate>;
   equityPointers: Map<EquityPointerKind, Map<string, Set<string>>>;
   billingLink?: AssistantBillingLink; stripeReceipts: Set<string>; assistantPlan?: AssistantPlan; assistantWaitlist?: AssistantWaitlistEntry; assistantCycles: Map<string, AssistantCycle>; assistantLedger: Map<string, AssistantLedgerEntry>; mcpGrants: Map<string, McpGrant>; mcpRegistrations: Map<string, McpRegistration>; mcpAttempts: Map<string, {bucket: number; count: number}>; siteChatAttempts?: {bucket: number; count: number}; ideas: Map<string, Idea>; accessRequests: Map<string, AccessRequest>; leadPageEpoch: number; leadPageCache: Map<string, LeadPage>; accountingEpoch: number; accountingCache: Map<string, AccountBalance[]>; forecastEpoch: number; forecastCache: Map<string, ForecastRows>; serviceBoardEpoch: number; mfa: Map<string, MfaRecord>; webhookEndpoints: Map<string, WebhookEndpoint>; webhookDeliveries: Map<string, WebhookDelivery>; feedConfig?: FeedConfig; feedPointers: Map<string, {runId: string; createdAt: string; fingerprint: string}>; feedRuns: Map<string, FeedRun>; feedDestinations: Map<string, Map<FeedDestinationSnapshot['destination'], FeedDestinationSnapshot>>; imports: Map<string, InventoryImport>; migrations: Map<string, MigrationImport>; migrationVersion: number; analytics: Map<string, AnalyticsRecord>; usage: Map<string, QuickEntryUsage>; crm: Map<string, CrmEntity>; crmByKind: Map<CrmEntity['kind'], Map<string, CrmEntity>>; partNumbers: Map<string, string>; tenant?: Tenant; users: Map<string, User>; memberships: Map<string, Membership>; vehicles: Map<string, Vehicle>; availableByStock: string[]; byStatus: Map<Vehicle['status'], Set<string>>; events: Map<string, OutboxEvent>; eventIds: string[]; eventOffsets: Map<string, number> }
@@ -78,7 +79,7 @@ export class MemoryRepositories implements RepositoryFactory {
   forTenant(tenantId: string): TenantRepository {
     requireId(tenantId);
     let state = this.states.get(tenantId);
-    if (!state) { state = {equitySold: new Map(), equityPointers: new Map(), stripeReceipts: new Set(), assistantCycles: new Map(), assistantLedger: new Map(), mcpGrants: new Map(), mcpRegistrations: new Map(), mcpAttempts: new Map(), ideas: new Map(), accessRequests: new Map(), leadPageEpoch: 0, leadPageCache: new Map(), accountingEpoch: 0, accountingCache: new Map(), forecastEpoch: 0, forecastCache: new Map(), serviceBoardEpoch: 0, mfa: new Map(), webhookEndpoints: new Map(), webhookDeliveries: new Map(), feedPointers: new Map(), feedRuns: new Map(), feedDestinations: new Map(), imports: new Map(), migrations: new Map(), migrationVersion: 0, analytics: new Map(), usage: new Map(), crm: new Map(), crmByKind: new Map(), partNumbers: new Map(), users: new Map(), memberships: new Map(), vehicles: new Map(), availableByStock: [], byStatus: new Map(), events: new Map(), eventIds: [], eventOffsets: new Map()}; this.states.set(tenantId, state); }
+    if (!state) { state = {reconCompletions: new Map(), equitySold: new Map(), equityPointers: new Map(), stripeReceipts: new Set(), assistantCycles: new Map(), assistantLedger: new Map(), mcpGrants: new Map(), mcpRegistrations: new Map(), mcpAttempts: new Map(), ideas: new Map(), accessRequests: new Map(), leadPageEpoch: 0, leadPageCache: new Map(), accountingEpoch: 0, accountingCache: new Map(), forecastEpoch: 0, forecastCache: new Map(), serviceBoardEpoch: 0, mfa: new Map(), webhookEndpoints: new Map(), webhookDeliveries: new Map(), feedPointers: new Map(), feedRuns: new Map(), feedDestinations: new Map(), imports: new Map(), migrations: new Map(), migrationVersion: 0, analytics: new Map(), usage: new Map(), crm: new Map(), crmByKind: new Map(), partNumbers: new Map(), users: new Map(), memberships: new Map(), vehicles: new Map(), availableByStock: [], byStatus: new Map(), events: new Map(), eventIds: [], eventOffsets: new Map()}; this.states.set(tenantId, state); }
     const s = state;
     // Keep search in stock order at write time so even an empty query stops at the limit.
     const stockPosition = (v: Vehicle) => {
@@ -96,6 +97,8 @@ export class MemoryRepositories implements RepositoryFactory {
     };
     const storeVehicle = (v: Vehicle) => {
       const old = s.vehicles.get(v.id);
+      if (old?.readyAt && old.readyAt !== v.readyAt) s.reconCompletions.delete(v.id);
+      if (v.readyAt) s.reconCompletions.set(v.id, v.readyAt);
       if (old && old.status !== v.status) removeFromIndex(old);
       if (v.status === 'available' && (old?.status !== 'available' || old.stockNumber !== v.stockNumber)) {
         if (old?.status === 'available') s.availableByStock.splice(stockPosition(old), 1);
@@ -414,7 +417,11 @@ export class MemoryRepositories implements RepositoryFactory {
       },
       reconCompletionRows: async (since: string) => {
         const rows: Vehicle[] = [];
-        for (const row of s.vehicles.values()) {
+        const entries = [...s.reconCompletions.entries()].filter(([, readyAt]) => readyAt >= since)
+          .sort(([idA, a], [idB, b]) => a < b ? -1 : a > b ? 1 : idA < idB ? -1 : Number(idA > idB));
+        for (const [id] of entries) {
+          const row = s.vehicles.get(id);
+          if (!row) continue;
           assertScope(tenantId, row);
           if (row.readyAt && row.readyAt >= since) rows.push(row);
         }
@@ -574,6 +581,7 @@ export class MemoryRepositories implements RepositoryFactory {
         check(event); assertEvent(id, version + 1, event, 'vehicle.deleted');
         if (s.vehicles.get(id)?.version !== version) throw conflict();
         removeFromIndex(s.vehicles.get(id)!);
+        s.reconCompletions.delete(id);
         s.vehicles.delete(id); storeEvent(event);
         s.forecastEpoch++;
       },

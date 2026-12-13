@@ -32,6 +32,10 @@ function equityRow(record: IndexedRecord) {
     ? {SK: soldPrefix + record.id, data: soldCandidate(record)} : undefined;
   return {SK: pointerPrefix(record.kind, record.customerId) + record.id, data: {id: record.id}};
 }
+const reconMarker = 'RECON-COMPLETION-INDEX#ready';
+const reconPrefix = 'RECON-COMPLETION#';
+const reconUpper = 'RECON-COMPLETION$';
+const reconKey = (readyAt: string, id: string) => `${reconPrefix}${readyAt}#${requireId(id)}`;
 const statusMarker = 'STATUS-INDEX#ready';
 const prefixFor = (status: Status) => status === 'available' ? 'AVAILABLE#' : `STATUS#${status}#`;
 const refsField = (status: Status) => status === 'available' ? 'availableRefs' : status === 'reserved' ? 'reservedRefs' : 'reconRefs';
@@ -103,6 +107,48 @@ export class DynamoRepositories implements RepositoryFactory {
       }
     }
     await this.client.send(new PutCommand({TableName, Item: {PK, SK: equityMarker, data: true}}));
+  }
+  private reconBackfills = new Map<string, Promise<void>>();
+  private async ensureReconIndex(tenantId: string, PK: string): Promise<void> {
+    const marker = await this.client.send(new GetCommand({TableName: this.table, Key: {PK, SK: reconMarker}, ConsistentRead: true}));
+    if (marker.Item?.data) return;
+    let cursor: Record<string, unknown> | undefined;
+    do {
+      const page = await this.client.send(new QueryCommand({TableName: this.table,
+        KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
+        ExpressionAttributeValues: {':pk': PK, ':prefix': 'VEHICLE#'},
+        ConsistentRead: true, ExclusiveStartKey: cursor}));
+      for (const item of page.Items ?? []) {
+        let data = item.data as Vehicle;
+        assertScope(tenantId, data);
+        // A concurrent edit maintains its own row. Never resurrect a moved
+        // completion — but a version bump that keeps readyAt (a sale, say)
+        // must not lose the row either: re-read and retry against the
+        // current record before giving up on this vehicle.
+        for (let attempt = 0; attempt < 3 && data.readyAt; attempt++) {
+          try {
+            await this.client.send(new TransactWriteCommand({TransactItems: [
+              {ConditionCheck: {TableName: this.table, Key: {PK, SK: `VEHICLE#${requireId(data.id)}`},
+                ConditionExpression: '#d.#v = :v', ExpressionAttributeNames: {'#d': 'data', '#v': 'version'},
+                ExpressionAttributeValues: {':v': data.version}}},
+              {Put: {TableName: this.table, Item: {PK, SK: reconKey(data.readyAt, data.id), data: {id: data.id}}}}
+            ]}));
+            break;
+          } catch (error) {
+            if (!(error instanceof Error && error.name === 'TransactionCanceledException' &&
+              (error as {CancellationReasons?: {Code?: string}[]}).CancellationReasons?.[0]?.Code === 'ConditionalCheckFailed')) throw error;
+            if (attempt === 2) break;
+            const fresh = await this.client.send(new GetCommand({TableName: this.table,
+              Key: {PK, SK: `VEHICLE#${requireId(data.id)}`}, ConsistentRead: true}));
+            if (!fresh.Item?.data) break;
+            data = fresh.Item.data as Vehicle;
+            assertScope(tenantId, data);
+          }
+        }
+      }
+      cursor = page.LastEvaluatedKey;
+    } while (cursor);
+    await this.client.send(new PutCommand({TableName: this.table, Item: {PK, SK: reconMarker, data: true}}));
   }
   private backfills = new Map<string, Promise<void>>();
   // Keep the operator entrypoint. Concurrent requests on this instance share
@@ -391,6 +437,12 @@ export class DynamoRepositories implements RepositoryFactory {
         Key: key(`VEHICLE#${requireId(id)}`), ConsistentRead: true}))).Item;
       if (!old || old.data.version !== expectedVersion) throw conflict();
       const changes: NonNullable<TransactWriteCommandInput['TransactItems']> = [];
+      if (old.data.readyAt && old.data.readyAt !== next?.readyAt) changes.push(remove(reconKey(old.data.readyAt, id)));
+      // Put on every write of a ready vehicle, not only on a date change: if
+      // the one-time backfill's version check loses to this write, this put
+      // is what still lands the completion row.
+      if (next?.readyAt) changes.push({Put: {TableName: this.table,
+        Item: {...key(reconKey(next.readyAt, id)), data: {id: requireId(id)}}}});
       if (old.availableGroup) {
         const historyKey = key(`MIGRATION-HISTORY#${old.availableGroup}`);
         const history = await this.client.send(new GetCommand({TableName: this.table, Key: historyKey, ConsistentRead: true}));
@@ -831,6 +883,8 @@ export class DynamoRepositories implements RepositoryFactory {
         const items = [
           ...guardChecks,
           ...equity,
+          ...writes.flatMap(({record}) => !('kind' in record) && record.readyAt
+            ? [{Put: {TableName: this.table, Item: {PK, SK: reconKey(record.readyAt, record.id), data: {id: record.id}}}}] : []),
           ...[...groups].map(([status, refs]) => put(groupKey(status, refs, report.id), refs)),
           epochPut('MIGRATION#EPOCH', expectedVersion),
           ...(inlineReport ? [] : [put(`MIGRATION-REPORT#${report.id}`, report)]),
@@ -926,21 +980,39 @@ export class DynamoRepositories implements RepositoryFactory {
         return rows;
       },
       reconCompletionRows: async (since: string) => {
-        const rows: Vehicle[] = [];
+        let pending = this.reconBackfills.get(PK);
+        if (!pending) {
+          pending = this.ensureReconIndex(tenantId, PK).finally(() => this.reconBackfills.delete(PK));
+          this.reconBackfills.set(PK, pending);
+        }
+        await pending;
+        // Bounded by the window: the index SK encodes readyAt, so the read
+        // starts at `since` and point-reads only in-window vehicles.
+        // A completion moved to a later date mid-scan can appear on two
+        // pages (old row read, new row ahead of the cursor). Dedupe by id.
+        const ids: string[] = [];
+        const seen = new Set<string>();
         let cursor: Record<string, unknown> | undefined;
-        // Still reads every vehicle page; retain only completions in the
-        // window (any status, sold included) before fetching the next.
         do {
           const result = await this.client.send(new QueryCommand({TableName: this.table,
-            KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
-            ExpressionAttributeValues: {':pk': PK, ':prefix': 'VEHICLE#'}, ConsistentRead: true, ExclusiveStartKey: cursor}));
+            KeyConditionExpression: 'PK = :pk AND SK BETWEEN :from AND :to',
+            ExpressionAttributeValues: {':pk': PK, ':from': reconPrefix + since, ':to': reconUpper},
+            Limit: 100, ConsistentRead: true, ExclusiveStartKey: cursor}));
           for (const item of result.Items ?? []) {
-            const row = item.data as Vehicle;
-            assertScope(tenantId, row);
-            if (row.readyAt && row.readyAt >= since) rows.push(row);
+            const id = requireId((item.data as {id: string}).id);
+            if (!seen.has(id)) { seen.add(id); ids.push(id); }
           }
           cursor = result.LastEvaluatedKey;
         } while (cursor);
+        const rows: Vehicle[] = [];
+        for (let start = 0; start < ids.length; start += 32) {
+          const batch = await Promise.all(ids.slice(start, start + 32).map(id => get<Vehicle>(`VEHICLE#${id}`)));
+          for (const row of batch) {
+            if (!row) continue;
+            assertScope(tenantId, row);
+            if (row.readyAt && row.readyAt >= since) rows.push(row);
+          }
+        }
         return rows;
       },
       forecastRows: async window => {
@@ -1177,7 +1249,8 @@ export class DynamoRepositories implements RepositoryFactory {
       listPage: async query => vehiclePage(await list(query), query),
       create: async (v, event) => {
         assertScope(tenantId, v); assertEvent(v.id, v.version, event, 'vehicle.created');
-        await transact([put(`VEHICLE#${requireId(v.id)}`, v), eventPut(event), ...(v.status !== 'sold' ? [refPut(v)] : [])]);
+        await transact([put(`VEHICLE#${requireId(v.id)}`, v), eventPut(event), ...(v.status !== 'sold' ? [refPut(v)] : []),
+          ...(v.readyAt ? [{Put: {TableName: this.table, Item: {...key(reconKey(v.readyAt, v.id)), data: {id: requireId(v.id)}}}}] : [])]);
       },
       update: async (v, version, event) => {
         assertScope(tenantId, v); assertEvent(v.id, version + 1, event, 'vehicle.updated');
@@ -1193,7 +1266,7 @@ export class DynamoRepositories implements RepositoryFactory {
         if (acceptance) assertCrmWrites(tenantId, [acceptance]);
         assertScope(tenantId, membership); assertEvent(tenantId, 1, event, 'tenant.created');
         if (tenant.id !== tenantId || membership.userId !== user.id) throw new Error('Invalid provisioning scope');
-        await transact([...(this.subjectBindings ? [subjectPut(user.id)] : []), put('PROFILE', tenant), put(statusMarker, true), put(equityMarker, true), put(`USER#${requireId(user.id)}`, user), put(`MEMBER#${user.id}`, membership), eventPut(event), ...(acceptance ? [put(`${acceptance.record.kind.toUpperCase()}#${acceptance.record.id}`, acceptance.record), eventPut(acceptance.event)] : [])]);
+        await transact([...(this.subjectBindings ? [subjectPut(user.id)] : []), put('PROFILE', tenant), put(statusMarker, true), put(equityMarker, true), put(reconMarker, true), put(`USER#${requireId(user.id)}`, user), put(`MEMBER#${user.id}`, membership), eventPut(event), ...(acceptance ? [put(`${acceptance.record.kind.toUpperCase()}#${acceptance.record.id}`, acceptance.record), eventPut(acceptance.event)] : [])]);
       }
     };
   }
