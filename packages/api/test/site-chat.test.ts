@@ -267,6 +267,35 @@ test('#243 validator: claims bind to the named vehicle, substrings do not ground
   assert.equal(siteChatClaimsGrounded('Would a callback at 3pm work for you?', [a], info, false), true, 'a callback time is the shopper\'s choice, not a store claim');
 });
 
+test('#287 validator: structured fields win over free text, and day/time validate together', () => {
+  const rec = (stockNumber: string, priceCents: number, mileage: number, description = ''): PublicVehicleRecord =>
+    ({id: stockNumber, stockNumber, name: 'Car', year: 2020, make: 'Ford', model: 'F-150', trim: '', price: `$${(priceCents / 100).toLocaleString('en-US')}`, priceCents, mileage, vin: '1HGCM82633A004352', photoCount: 0, description});
+  const info = {storeName: 'Dealer A', phone: '555-123-4567', address: '', hours: 'Mon–Sat 9–6, Sunday closed', about: ''};
+  // A stale figure in the listing description cannot certify itself: the
+  // structured price and mileage decide alone.
+  const stale = rec('A1', 2_000_000, 42000, 'Was $18,000 last month, only 30,000 miles then');
+  assert.equal(siteChatClaimsGrounded('It costs $18,000.', [stale], info, false), false, 'the description\'s $18,000 must not override the live $20,000');
+  assert.equal(siteChatClaimsGrounded('It has 30,000 miles.', [stale], info, false), false, 'the description\'s mileage must not override the live mileage');
+  assert.equal(siteChatClaimsGrounded('It costs $20,000 with 42,000 miles.', [stale], info, false), true, 'the correct structured figures still ground');
+  // A day the hours text names as closed is a closed day, not an open one.
+  assert.equal(siteChatClaimsGrounded('We are open on Sunday.', [stale], info, true), false);
+  assert.equal(siteChatClaimsGrounded('We are closed on Sunday.', [stale], info, true), true);
+  assert.equal(siteChatClaimsGrounded('We are open on Saturday.', [stale], info, true), true);
+  // A time claimed for a day must be that day's own time.
+  const split = {...info, hours: 'Mon–Fri 9–6, Sat 10–4'};
+  assert.equal(siteChatClaimsGrounded('We are open Saturday until 6pm.', [stale], split, true), false, 'Saturday closes at 4, not 6');
+  assert.equal(siteChatClaimsGrounded('We are open Saturday until 4pm.', [stale], split, true), true);
+  assert.equal(siteChatClaimsGrounded('We are open Monday until 6pm.', [stale], split, true), true);
+  // Hours that cannot be parsed into a schedule ground no day claim.
+  const vague = {...info, hours: 'Call us for our hours'};
+  assert.equal(siteChatClaimsGrounded('We are open on Monday.', [stale], vague, true), false);
+  assert.equal(siteChatClaimsGrounded('We are open until 6pm.', [stale], vague, true), false);
+  // A phone number grounds only from the store's phone field, not free text.
+  const aboutPhone = {...info, about: 'Call our friends at 555-999-8888'};
+  assert.equal(siteChatClaimsGrounded('Call 555-999-8888 for details.', [stale], aboutPhone, true), false);
+  assert.equal(siteChatClaimsGrounded('Call 555-123-4567 for details.', [stale], aboutPhone, true), true);
+});
+
 test('gateway routes both chat endpoints publicly, and the tenant-wide chat cap holds across visitors and environments', async () => {
   const {repositories, handler, newHandler, add, chat, enableChat} = await setup(new FakeProvider('direct'));
   await add(); await enableChat();

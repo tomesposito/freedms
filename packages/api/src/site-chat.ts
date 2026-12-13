@@ -102,14 +102,87 @@ const storeText = (info: SiteInfo) => [info.storeName, info.phone, info.address,
 const DAY_TOKENS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
 const DAY_RE = /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tues?|wed|thurs?|fri|sat|sun)\b/gi;
 const dayIndex = (token: string) => DAY_TOKENS.indexOf(token.toLowerCase().slice(0, 3));
-function storeDays(info: SiteInfo): Set<number> {
-  const text = storeText(info); const days = new Set<number>();
-  for (const match of text.matchAll(new RegExp(`${DAY_RE.source}\\s*[-–—]\\s*(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tues?|wed|thurs?|fri|sat|sun)\\b`, 'gi'))) {
-    const from = dayIndex(match[1]), to = dayIndex(match[2]);
-    if (from >= 0 && to >= from) for (let d = from; d <= to; d++) days.add(d);
+/** #287: the store's hours field, parsed into a per-day schedule. Structured
+ * fields win over free text: a day named anywhere in the store text (an
+ * address, the about blurb, "Sunday closed") is not evidence the store is
+ * open that day. Each day group in the hours text — a single day or a day
+ * range, with the text that follows it up to the next day group — records
+ * whether that day is open or closed and the times that belong to that day,
+ * so a time claim validates against its own day's hours, not any time that
+ * appears anywhere. When the hours text yields no day groups at all, the
+ * schedule is unparsed and day claims fail honestly rather than passing on
+ * raw token presence. */
+interface StoreSchedule {
+  parsed: boolean;
+  open: Set<number>;
+  closed: Set<number>;
+  times: Map<number, Set<number>>;
+  allTimes: Set<number>;
+}
+const DAY_GROUP_RE = /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tues?|wed|thurs?|fri|sat|sun)\b(?:\s*[-–—]\s*(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tues?|wed|thurs?|fri|sat|sun)\b)?/gi;
+const TIME_TOKEN_RE = /\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?\b/gi;
+/** Candidate clock readings for one time token from the hours text. A token
+ * with an explicit meridiem reads one way; a bare hour ("9–6") reads both
+ * ways, so a claimed "6pm" can match the closing 6 and a claimed "9am" the
+ * opening 9, while a claimed time matching neither reading fails. */
+function timeTokenMinutes(raw: string): number[] {
+  const match = raw.trim().toLowerCase().match(/^(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?$/);
+  if (!match) return [];
+  const hour = Number(match[1]), minute = Number(match[2] ?? 0);
+  if (match[3] || hour > 12) { const exact = clockMinutes(raw); return exact === undefined ? [] : [exact]; }
+  const base = (hour % 12) * 60 + minute;
+  return [base, base + 12 * 60];
+}
+function timesIn(text: string): Set<number> {
+  const times = new Set<number>();
+  for (const match of text.matchAll(TIME_TOKEN_RE)) for (const minutes of timeTokenMinutes(match[0])) times.add(minutes);
+  return times;
+}
+function parseStoreSchedule(info: SiteInfo): StoreSchedule {
+  const schedule: StoreSchedule = {parsed: false, open: new Set(), closed: new Set(), times: new Map(), allTimes: timesIn(info.hours)};
+  const groups: {days: number[]; closed: boolean; times: Set<number>; bare: boolean}[] = [];
+  const matches = [...info.hours.matchAll(DAY_GROUP_RE)];
+  if (/\b(daily|every day|7 days a week)\b/i.test(info.hours) && !matches.length) {
+    schedule.parsed = true;
+    for (let day = 0; day < 7; day++) { schedule.open.add(day); schedule.times.set(day, schedule.allTimes); }
+    return schedule;
   }
-  for (const match of text.matchAll(DAY_RE)) days.add(dayIndex(match[0]));
-  return days;
+  for (const [index, match] of matches.entries()) {
+    const rest = info.hours.slice(match.index + match[0].length, matches[index + 1]?.index ?? info.hours.length);
+    const from = dayIndex(match[1]);
+    const days: number[] = [];
+    if (match[2] !== undefined) {
+      const to = dayIndex(match[2]);
+      // A range wraps the week end (Fri–Mon) as readily as it runs forward.
+      for (let step = 0; step < 7; step++) { const day = (from + step) % 7; days.push(day); if (day === to) break; }
+    } else days.push(from);
+    groups.push({days, closed: /\bclosed\b/i.test(rest), times: timesIn(rest), bare: !/[a-z0-9]/i.test(rest.replace(/\bclosed\b/gi, ''))});
+  }
+  // Times written before the first day group ("9–5, Mon–Fri") belong to it.
+  if (matches.length) {
+    const preamble = timesIn(info.hours.slice(0, matches[0].index));
+    if (preamble.size && !groups[0].times.size && !groups[0].closed) groups[0].times = preamble;
+  }
+  // A bare day in a list ("Mon, Wed, Fri 9–5") shares the next group's times.
+  for (let index = groups.length - 2; index >= 0; index--)
+    if (groups[index].bare && !groups[index].closed && !groups[index].times.size) groups[index].times = groups[index + 1].times;
+  for (const group of groups) {
+    schedule.parsed = true;
+    for (const day of group.days) {
+      if (group.closed) schedule.closed.add(day);
+      else {
+        schedule.open.add(day);
+        const times = schedule.times.get(day) ?? new Set<number>();
+        for (const minutes of group.times) times.add(minutes);
+        schedule.times.set(day, times);
+      }
+    }
+  }
+  // A day named in an open group is open even if another group says closed
+  // only by omission; an explicit closed group for a day with no open group
+  // stays closed.
+  for (const day of schedule.open) schedule.closed.delete(day);
+  return schedule;
 }
 function clockMinutes(raw: string): number | undefined {
   const match = raw.trim().toLowerCase().match(/^(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?$/);
@@ -169,6 +242,7 @@ export function siteChatClaimsGrounded(reply: string, vehicles: PublicVehicleRec
   // claim must name a day the store is actually closed, and a time or day
   // inside a callback-preference offer ("shall we call you at 3pm?") is the
   // shopper's choice, not a claim about the store.
+  const schedule = parseStoreSchedule(info);
   const sentences = reply.split(/(?<=[.!?])\s+/).map(part => part.trim()).filter(Boolean);
   return (sentences.length ? sentences : [reply]).every(sentence => {
     const claims = extractSiteChatClaims(sentence);
@@ -176,15 +250,33 @@ export function siteChatClaimsGrounded(reply: string, vehicles: PublicVehicleRec
     const pool = bound.length ? bound : vehicles;
     const preference = /\b(callback|call you|call back|reach you|works for you)\b/i.test(sentence);
     const closed = /\bclosed\b/i.test(sentence);
+    const claimedDays = claims.filter(claim => claim.sub === 'day' && claim.day !== undefined).map(claim => claim.day!);
     return claims.every(claim => {
+      // #287: a claim with a structured predicate is decided by that
+      // predicate alone. The old text fallback searched the listing
+      // description too, so a stale $18,000 in free text certified that
+      // price after the live price moved to $20,000.
       if (claim.kind === 'vehicle')
-        return pool.length > 0 && pool.some(v => claim.vehicle?.(v) || textHasClaim(vehicleText(v), claim.raw));
+        return pool.length > 0 && pool.some(v => claim.vehicle ? claim.vehicle(v) : textHasClaim(vehicleText(v), claim.raw));
       if (claim.kind === 'store') {
         if (preference && claim.sub === 'time') return true;
         if (!usedStoreInfo) return false;
-        if (claim.sub === 'day' && claim.day !== undefined)
-          return closed ? !storeDays(info).has(claim.day) : storeDays(info).has(claim.day);
-        return !!claim.store?.(info) || textHasClaim(storeText(info), claim.raw);
+        if (claim.sub === 'day' && claim.day !== undefined) {
+          if (!schedule.parsed) return false;
+          return closed ? !schedule.open.has(claim.day) : schedule.open.has(claim.day);
+        }
+        if (claim.sub === 'time') {
+          // #287: day and time validate together. A time claimed for a
+          // specific day must be one of that day's own hours; a time with
+          // no day in its sentence matches the hours text's times. An
+          // unparsed schedule grounds neither.
+          if (claim.raw === '24/7') return false;
+          const minutes = clockMinutes(claim.raw);
+          if (minutes === undefined) return false;
+          if (claimedDays.length) return claimedDays.some(day => schedule.times.get(day)?.has(minutes));
+          return schedule.allTimes.has(minutes);
+        }
+        return claim.store ? claim.store(info) : textHasClaim(storeText(info), claim.raw);
       }
       return (vehicles.some(v => textHasClaim(vehicleText(v), claim.raw))
         || (usedStoreInfo && textHasClaim(storeText(info), claim.raw)));
