@@ -4,7 +4,7 @@ import {mkdtempSync, readFileSync, readdirSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {runInNewContext} from 'node:vm';
 import {createHash} from 'node:crypto';
-import {buildMarketing, rootIcons} from './marketing.mjs';
+import {buildMarketing, marketingPages, rootIcons} from './marketing.mjs';
 
 test('marketing image references match immutable packaged assets and pilot links', () => {
   const destination = mkdtempSync(`${tmpdir()}/freedms-marketing-test-`);
@@ -116,6 +116,12 @@ test('marketing image references match immutable packaged assets and pilot links
   } finally {
     rmSync(destination, {recursive: true, force: true});
   }
+});
+
+test('the release role names each packaged marketing page explicitly', () => {
+  const access = readFileSync('infra/release-access.yaml', 'utf8');
+  const pages = [...access.matchAll(/\$\{FrontendBucket\}\/marketing\/([^'\/]+\.html)'/g)].map(match => match[1]);
+  assert.deepEqual(pages.sort(), [...marketingPages].sort());
 });
 
 const template = readFileSync('infra/template.yaml', 'utf8');
