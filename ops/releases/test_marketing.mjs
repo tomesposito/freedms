@@ -160,6 +160,21 @@ test('pilot redirects work and unsupported apex paths do not reach the API', () 
   assert.equal(route('other.example', '/').statusCode, 404);
 });
 
+test('unknown apex paths return the branded 404 page, not an empty body (#296)', () => {
+  // Function-generated error responses bypass CloudFront custom error pages,
+  // so the viewer-request function itself carries the branded body. The full
+  // page also ships as site/404.html for the /404.html path.
+  const response = route('freedms.co', '/this-page-does-not-exist-check');
+  assert.equal(response.statusCode, 404);
+  assert.equal(response.headers['content-type'].value, 'text/html; charset=utf-8');
+  const body = response.body.data;
+  assert.ok(body.length > 500);
+  assert.ok(body.includes('This page doesn&rsquo;t exist.'));
+  for (const href of ['/', '/dms-cost.html', '/switching.html', '/compare.html', '/free-dealer-management-software.html']) {
+    assert.ok(body.includes(`href="${href}"`), href);
+  }
+});
+
 test('only the pilot request POST reaches the API from the marketing host', () => {
   assert.equal(route('freedms.co', '/api/access-requests', 'POST').uri, '/access-requests');
   for (const method of ['GET', 'HEAD', 'OPTIONS', 'PUT', 'DELETE']) {
