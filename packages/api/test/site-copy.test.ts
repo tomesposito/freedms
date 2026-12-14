@@ -305,6 +305,19 @@ test('local page (#241): no city in the address — no page, no nav entry, no ll
   assert.ok(copyC.gaps.some((g: {gap: string; cost: string}) => g.gap === 'Address not set' && /local page/.test(g.cost)), JSON.stringify(copyC.gaps));
 });
 
+test('local page (#294): a state/ZIP-only address has no city — no llms entry for the 404 page', async () => {
+  const repositories = new MemoryRepositories();
+  await repositories.forTenant('D').provision({id: 'D', name: 'State Only Motors', address: '412 W Main St, IL 61101', createdAt: start.toISOString()}, {id: 'admin', name: 'Owner'}, {tenantId: 'D', userId: 'admin', role: 'admin', active: true}, {id: 'provision-D', tenantId: 'D', actorId: 'admin', aggregateId: 'D', aggregateVersion: 1, type: 'tenant.created', occurredAt: start.toISOString(), deliveryStatus: 'pending'});
+  const handler = createHandler(repositories, {decode: async () => {throw new Error('Offline only');}}, () => start, undefined, undefined, undefined, undefined, {assistantProvider: provider('x'), assistantSeedLocalPlan: true});
+  // The page itself 404s: the second segment is a state/ZIP tail, not a city.
+  assert.equal((await handler({path: '/public/D/site/local', method: 'GET'})).statusCode, 404);
+  // So the agent index must not advertise it (the old segment-count check did).
+  const llms = await handler({path: '/public/D/llms.txt', method: 'GET'});
+  assert.equal(llms.statusCode, 200, llms.body);
+  assert.ok(!llms.body.includes('site/local'), llms.body);
+  assert.match(llms.body, /- \/public\/D\/inventory\.json/);
+});
+
 test('local page (#241): tenant isolation — one store\'s approved local copy never renders on another store\'s page', async () => {
   const {add, admin, get} = await setup(provider('Used cars in Rockford.\nWe have 1 vehicles on the lot today at Dealer A.'));
   await add({}, 'A'); await add({}, 'B');

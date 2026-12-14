@@ -3,6 +3,7 @@ import { projectedPhotoUrls, publiclyVisibleVehicles, serveVehiclePhoto } from '
 import { buildFacebookRows, facebookCsv, feedDestinationFingerprint } from './facebook-feed.js';
 import { buildCarsforsaleRows, buildGoogleRows, carsforsaleCsv, googleCsv } from './destination-feeds.js';
 import { destinationFeedVehicles } from './feed-selection.js';
+import { cityOf } from './site-address.js';
 import type { Vehicle } from '@freedms/shared';
 import { ApiError, missing } from './errors.js';
 import { response, type ApiRequest, type ApiResponse } from './handler.js';
@@ -110,11 +111,13 @@ export function createPublicInventoryHandler(documents?: DocumentStore, photoBas
       // #267: the site line names the slug address when one exists; the
       // inventory document links stay on the UUID form, as designed.
       const settings = await repo.crmGet('website-settings', 'website');
-      // #241: the local page joins the agent index only when the store
-      // address names a city — no city, no page, no index entry.
+      // #241/#294: the local page joins the agent index only when the store
+      // address names a city — no city, no page, no index entry. The decision
+      // uses the same cityOf() the page itself resolves with: a segment
+      // count alone lets a state/ZIP-only tail ("412 W Main St, IL 61101")
+      // advertise a page that 404s.
       const address = settings?.address || tenant.address || '';
-      const cityParts = address.split(',').map(part => part.trim()).filter(Boolean);
-      const localLine = cityParts.length >= 2 ? `- /public/${settings?.slug ?? tenantId}/site/local\n` : '';
+      const localLine = cityOf(address) ? `- /public/${settings?.slug ?? tenantId}/site/local\n` : '';
       result.body = `# ${tenant.name}\n\nInventory:\n- /public/${tenantId}/inventory.json\n- /public/${tenantId}/inventory.html\n- /public/${settings?.slug ?? tenantId}/site/\n${localLine}`;
       return result;
     }
