@@ -1,6 +1,6 @@
 import { effectiveVehiclePhotos, MAX_VEHICLE_PHOTO_BYTES, MAX_VEHICLE_PHOTOS, PHOTO_PREP_IMAGE_BYTES, staffVehiclePhotoUrl, vehiclePhotoUrl, type PhotoPrepImage, type PhotoPrepSuggestion, type VehicleView } from '@freedms/shared';
 import { escapeHtml as e } from './format';
-import { encode, fetchStaffPhoto, isStaffPhotoUrl, resize } from './vehicle-photos';
+import { encode, fetchPublicPhoto, fetchStaffPhoto, isStaffPhotoUrl, photoImageSource, resize } from './vehicle-photos';
 
 export interface PhotoPrepScope {
   vehicle: VehicleView;
@@ -30,9 +30,9 @@ function photoUrl(vehicle: VehicleView, index: number, size: 'thumb' | 'display'
   const photo = effectiveVehiclePhotos(vehicle)[index];
   if (!photo) return '';
   if (photo.source === 'url') return /^https?:\/\//i.test(photo.url) ? photo.url : '';
-  const base = (import.meta.env.VITE_API_URL || '/api').replace(/\/$/, '');
+  const base = (import.meta.env?.VITE_API_URL || '/api').replace(/\/$/, '');
   // Non-available vehicles read through the authenticated staff route
-  // (#213); hydrateStaffPhotos swaps these URLs for object URLs in the tray.
+  // (#213); hydrateVehiclePhotos swaps these URLs for object URLs in the tray.
   return vehicle.status !== 'available'
     ? staffVehiclePhotoUrl(photo, vehicle.id, base, size)
     : vehiclePhotoUrl(photo, vehicle.tenantId, base, size);
@@ -81,15 +81,15 @@ async function preparePhoto(scope: PhotoPrepScope, index: number): Promise<{imag
   try {
     const url = photoUrl(scope.vehicle, index, 'display');
     if (!url) throw new Error('Photo unavailable');
-    // Staff-route URLs need the bearer token; public and external URLs keep
-    // the plain same-origin fetch.
-    const blob = isStaffPhotoUrl(url)
-      ? await fetchStaffPhoto(url)
-      : await (async () => {
-          const response = await fetch(url, {credentials: 'same-origin', referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(6000)});
-          if (!response.ok) throw new Error('Photo unavailable');
-          return response.blob();
-        })();
+    // Only external links use a direct fetch. Uploads share the API queue.
+    let blob: Blob;
+    if (isStaffPhotoUrl(url)) blob = await fetchStaffPhoto(url);
+    else if (effectiveVehiclePhotos(scope.vehicle)[index]?.source === 'upload') blob = await fetchPublicPhoto(url);
+    else {
+      const response = await fetch(url, {credentials: 'same-origin', referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(6000)});
+      if (!response.ok) throw new Error('Photo unavailable');
+      blob = await response.blob();
+    }
     if (blob.size > MAX_VEHICLE_PHOTO_BYTES) throw new Error('Photo is too large');
     const bitmap = await createImageBitmap(blob);
     let jpeg: string, quality: number;
@@ -164,7 +164,7 @@ export function scopeHtml(scope: PhotoPrepScope, balance: number, cap: number, o
     <label><input type="radio" name="prep-scope" value="selected" ${scope.mode === 'selected' ? 'checked' : ''}> Selected photos</label>
     <label><input type="radio" name="prep-scope" value="description" ${scope.mode === 'description' ? 'checked' : ''}> Listing description only</label>
     ${scope.mode === 'selected' ? `<div class="prep-pick">${photos.map((_, index) =>
-      `<label><img src="${e(photoUrl(scope.vehicle, index, 'thumb'))}" alt=""><span><input type="checkbox" data-prep-photo="${index}" ${scope.selected.has(index) ? 'checked' : ''}> Photo ${index + 1}</span></label>`).join('')}</div>` : ''}
+      `<label><img ${photoImageSource(photoUrl(scope.vehicle, index, 'thumb'))} loading="lazy" alt=""><span><input type="checkbox" data-prep-photo="${index}" ${scope.selected.has(index) ? 'checked' : ''}> Photo ${index + 1}</span></label>`).join('')}</div>` : ''}
     ${scope.backgroundAvailable && scope.mode !== 'description' ? `<label><input type="checkbox" data-prep-background ${scope.replaceBackground ? 'checked' : ''}> Replace exterior photo backgrounds</label>` : ''}
     </fieldset>
     <div class="assistant-note prep-estimate"><strong>${scope.mode === 'description' ? 'Listing description' : `Photo prep · ${count} × ${price}`} = ${estimate} credits</strong><br>
@@ -178,7 +178,7 @@ export function scopeHtml(scope: PhotoPrepScope, balance: number, cap: number, o
 export function reviewHtml(review: PrepReview, index: number, busy: boolean, locked: boolean) {
   if (!review.suggestions.length && !review.missing.length) return '';
   const beforeAfter = (before: string, after: string, labels: [string, string]) => `<div class="prep-comparison">${[before, after].map((url, index) =>
-    `<figure><img src="${e(url)}" alt=""><figcaption>${labels[index]}</figcaption></figure>`).join('')}</div>`;
+    `<figure><img ${photoImageSource(url)} alt=""><figcaption>${labels[index]}</figcaption></figure>`).join('')}</div>`;
   const disabled = busy || locked ? 'disabled' : '';
   const derivativeFits = review.vehiclePhotoCount < MAX_VEHICLE_PHOTOS;
   const rows = review.suggestions.map((suggestion, i) => {

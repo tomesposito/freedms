@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { staffVehiclePhotoUrl, vehiclePhotoUrl, type VehiclePhoto, type VehicleView } from '@freedms/shared';
 import { fetchAllVehicles } from '../src/vehicles.js';
-import { isStaffPhotoUrl } from '../src/vehicle-photos.js';
+import { fetchWithRetry } from '../src/api-client.js';
+import { fetchPublicPhoto, inventoryPhoto, isStaffPhotoUrl, photoImageSource } from '../src/vehicle-photos.js';
 
 test('only app-constructed staff URLs are fetched with credentials (#213 review)', () => {
   assert.equal(isStaffPhotoUrl('/api/vehicles/v1/photo-files/v1_123e4567-e89b-12d3-a456-426614174000'), true);
@@ -26,6 +27,49 @@ test('staff photo URLs mirror the public suffix rules on the authenticated route
   assert.equal(staffVehiclePhotoUrl(derived, 'veh', '/api', 'feed'), '/api/vehicles/veh/photo-files/veh_123e4567-e89b-12d3-a456-426614174001-feed');
   assert.equal(staffVehiclePhotoUrl({source: 'url', url: 'https://example.com/x.jpg'}, 'veh', '/api'), 'https://example.com/x.jpg');
   assert.equal(vehiclePhotoUrl(upload, 'A', '/api'), '/api/public/A/photos/veh_123e4567-e89b-12d3-a456-426614174000');
+});
+
+test('inventory defers native loads for uploads and preserves linked photos and local previews (#204)', () => {
+  const vehicle = {id: 'v1', tenantId: 'demo', status: 'available', photos: [{source: 'upload', id: 'v1_photo'}]} as VehicleView;
+  const available = inventoryPhoto(vehicle, '/api');
+  assert.match(available, /data-public-photo="\/api\/public\/demo\/photos\/v1_photo-thumb"/);
+  assert.doesNotMatch(available, /\ssrc=/);
+  const sold = inventoryPhoto({...vehicle, status: 'sold'}, '/api');
+  assert.match(sold, /data-staff-url="\/api\/vehicles\/v1\/photo-files\/v1_photo-thumb"/);
+  assert.doesNotMatch(sold, /\ssrc=/);
+  for (const url of ['https://example.org/api/public/A/photos/front', 'blob:preview', 'data:image/jpeg;base64,YQ==']) {
+    assert.equal(photoImageSource(url), `src="${url}"`);
+  }
+});
+
+test('a public photo shares the two API slots and rechecks visibility on the next load (#204)', async t => {
+  const path = '/api/public/demo/photos/v1_photo-thumb';
+  const started: string[] = [];
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  let seen = false;
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    started.push(input);
+    if (input !== path) return new Response('data');
+    assert.equal(init?.cache, 'no-store');
+    assert.equal(init?.credentials, 'omit');
+    assert.equal(new Headers(init?.headers).has('authorization'), false);
+    if (seen) return new Response(null, {status: 404});
+    seen = true;
+    await wait;
+    return new Response('photo');
+  });
+  const first = fetchWithRetry('/one');
+  const photo = fetchPublicPhoto(path);
+  const last = fetchWithRetry('/two');
+  release();
+  assert.deepEqual(started, ['/one', path]);
+  const [, blob] = await Promise.all([first, photo, last]);
+  assert.equal(await blob.text(), 'photo');
+  assert.deepEqual(started, ['/one', path, '/two']);
+  await assert.rejects(fetchPublicPhoto(path), /Photo unavailable/);
+  await assert.rejects(fetchPublicPhoto(path, () => false), /no longer needed/);
+  assert.deepEqual(started, ['/one', path, '/two', path]);
 });
 
 test('fetchAllVehicles collects every page, preserves filters and stops at a short page', async () => {

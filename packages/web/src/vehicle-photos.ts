@@ -9,7 +9,7 @@ type QueuedPhoto = {source: 'queued'; file: File; preview: string};
 function src(photo: VehiclePhoto, vehicle: VehicleView, base: string, size: 'display' | 'thumb') {
   // Staff see a vehicle's photos in any status (#213): uploads on a vehicle
   // that is not publicly visible are addressed through the authenticated
-  // staff route and hydrated by hydrateStaffPhotos, since an <img> tag
+  // staff route and hydrated by hydrateVehiclePhotos, since an <img> tag
   // cannot send the bearer token. Available vehicles keep the public URL.
   const url = photo.source === 'upload' && vehicle.status !== 'available'
     ? staffVehiclePhotoUrl(photo, vehicle.id, base, size)
@@ -17,13 +17,23 @@ function src(photo: VehiclePhoto, vehicle: VehicleView, base: string, size: 'dis
   return photo.source === 'upload' || /^https?:\/\//i.test(url) ? url : '';
 }
 
+const apiBase = (import.meta.env?.VITE_API_URL || '/api').replace(/\/$/, '');
+function isPublicPhotoUrl(url: string): boolean {
+  return url.startsWith(`${apiBase}/public/`) && url.includes('/photos/');
+}
+
+// Keep uploaded images out of the browser's native loader until they can
+// take an API slot. Linked photos and local previews still use native src.
+export function photoImageSource(url: string): string {
+  const attribute = isPublicPhotoUrl(url) ? 'data-public-photo' : isStaffPhotoUrl(url) ? 'data-staff-url' : 'src';
+  return `${attribute}="${e(url)}"`;
+}
+
 /** True only for staff photo URLs this app constructed under its own API
  * base. Photo URLs are dealer-supplied data: an external URL that merely
  * contains '/photo-files/' must never be fetched with the session token,
- * or the token would leak to that server. Read lazily: import.meta.env is
- * undefined outside the Vite runtime. */
+ * or the token would leak to that server. */
 export function isStaffPhotoUrl(url: string): boolean {
-  const apiBase = (import.meta.env?.VITE_API_URL || '/api').replace(/\/$/, '');
   return url.startsWith(`${apiBase}/vehicles/`) && url.includes('/photo-files/');
 }
 
@@ -36,16 +46,64 @@ export async function fetchStaffPhoto(url: string): Promise<Blob> {
   return response.blob();
 }
 
+// The public endpoint checks visibility on each request. Never share a
+// previous response across renders, even when the URL has not changed.
+export async function fetchPublicPhoto(url: string, current = () => true): Promise<Blob> {
+  if (!isPublicPhotoUrl(url)) throw new Error('Photo unavailable');
+  const response = await fetchWithRetry(url, undefined, {
+    prepareAttempt: () => {
+      if (!current()) throw new Error('Photo no longer needed');
+      return {credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store', signal: AbortSignal.timeout(6000)};
+    },
+  });
+  if (!response.ok) throw new Error('Photo unavailable');
+  return response.blob();
+}
+
+async function loadPublicPhoto(image: HTMLImageElement) {
+  const url = image.dataset.publicPhoto;
+  if (!url) return;
+  delete image.dataset.publicPhoto;
+  const current = () => image.isConnected && !image.hasAttribute('src');
+  try {
+    const blob = await fetchPublicPhoto(url, current);
+    if (!current()) return;
+    const objectUrl = URL.createObjectURL(blob);
+    image.loading = 'eager';
+    image.src = objectUrl;
+    try { await image.decode(); }
+    finally { URL.revokeObjectURL(objectUrl); }
+  } catch { /* The photo was withdrawn, failed to load or left the view. */ }
+}
+
+// Keep inventory and gallery thumbnails lazy. An offscreen image must not
+// occupy a slot while the browser waits for it to become visible.
+function hydratePublicPhotos(root: ParentNode): void {
+  let lazy: IntersectionObserver | undefined;
+  root.querySelectorAll<HTMLImageElement>('img[data-public-photo]').forEach(image => {
+    if (image.loading !== 'lazy' || typeof IntersectionObserver === 'undefined') {
+      void loadPublicPhoto(image);
+      return;
+    }
+    lazy ??= new IntersectionObserver((entries, observer) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting && entry.target.isConnected) continue;
+        observer.unobserve(entry.target);
+        if (entry.isIntersecting) void loadPublicPhoto(entry.target as HTMLImageElement);
+      }
+    }, {rootMargin: '200px'});
+    lazy.observe(image);
+  });
+}
+
+// Staff photos share authenticated object URLs across images and links.
+// A failed fetch is evicted so reopening the view retries.
 const staffObjectUrls = new Map<string, Promise<string>>();
-/** Swap every staff photo URL under root for an authenticated object URL.
- * Object URLs are cached per page load and never revoked: the set is
- * bounded by the photos a dealer actually views in a session. A failed
- * fetch is evicted, so reopening the view retries instead of staying
- * broken until a reload. */
-export function hydrateStaffPhotos(root: ParentNode): void {
-  root.querySelectorAll<HTMLImageElement | HTMLAnchorElement>('img, a').forEach(element => {
+export function hydrateVehiclePhotos(root: ParentNode): void {
+  hydratePublicPhotos(root);
+  root.querySelectorAll<HTMLImageElement | HTMLAnchorElement>('img[data-staff-url], a[href]').forEach(element => {
     const attribute = element instanceof HTMLImageElement ? 'src' : 'href';
-    const url = element.getAttribute(attribute);
+    const url = element.dataset.staffUrl ?? element.getAttribute(attribute);
     if (!url || !isStaffPhotoUrl(url) || element.dataset.staffPhoto === url) return;
     element.dataset.staffPhoto = url;
     let pending = staffObjectUrls.get(url);
@@ -61,7 +119,7 @@ export function hydrateStaffPhotos(root: ParentNode): void {
 export function inventoryPhoto(vehicle: VehicleView, base: string) {
   const photo = effectiveVehiclePhotos(vehicle)[0];
   const url = photo && src(photo, vehicle, base, 'thumb');
-  return url ? `<img class="inventory-photo" src="${e(url)}" alt="" loading="lazy">` : '<span class="inventory-photo">No photo</span>';
+  return url ? `<img class="inventory-photo" ${photoImageSource(url)} alt="" loading="lazy">` : '<span class="inventory-photo">No photo</span>';
 }
 
 export const vehiclePhotosCard = '<section class="card vehicle-photos" aria-label="Photos"></section>';
@@ -195,10 +253,10 @@ export function mountVehiclePhotos(card: HTMLElement, initial: VehicleView | und
   function render() {
     if (draftCheckbox) draftCheckbox.checked = photos.some(photo => photo.source === 'queued' && photo.file === draftPhoto);
     card.innerHTML = `<h2>Photos</h2>${photos.length ? `
-      <a class="vehicle-gallery" href="${e(photoSrc(photos[0], 'display'))}" target="_blank" rel="noopener"><img src="${e(photoSrc(photos[0], 'display'))}" alt="Vehicle cover photo"></a>
+      <a class="vehicle-gallery" href="${e(photoSrc(photos[0], 'display'))}" target="_blank" rel="noopener"><img ${photoImageSource(photoSrc(photos[0], 'display'))} alt="Vehicle cover photo"></a>
       <div class="photo-grid">${photos.map((photo, index) => `
         <div class="photo-tile">
-          <a href="${e(photoSrc(photo, 'display'))}" target="_blank" rel="noopener"><img src="${e(photoSrc(photo, 'thumb'))}" alt="Vehicle photo ${index + 1}" loading="lazy"></a>
+          <a href="${e(photoSrc(photo, 'display'))}" target="_blank" rel="noopener"><img ${photoImageSource(photoSrc(photo, 'thumb'))} alt="Vehicle photo ${index + 1}" loading="lazy"></a>
           ${index === 0 ? '<span class="photo-cover">COVER</span>' : ''}
           <div class="photo-caption">${e(photo.source === 'upload' ? photo.name : photo.source === 'queued' ? photo.file.name : `Photo ${index + 1}`)}</div>
           <div class="photo-tile-actions">
@@ -239,7 +297,7 @@ export function mountVehiclePhotos(card: HTMLElement, initial: VehicleView | und
       button.onclick = () => move(Number(button.dataset.index), Number(button.dataset.move)));
     card.querySelectorAll<HTMLButtonElement>('[data-delete]').forEach(button =>
       button.onclick = () => void save(photos.filter((_, index) => index !== Number(button.dataset.delete))));
-    hydrateStaffPhotos(card);
+    hydrateVehiclePhotos(card);
   }
   card.addEventListener('dragover', event => { if (event.dataTransfer?.types.includes('Files')) event.preventDefault(); });
   card.addEventListener('drop', event => {
