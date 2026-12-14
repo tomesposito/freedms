@@ -26,7 +26,8 @@ export function buildMarketing(source, destination, env = process.env) {
       .replace(/\s*<script src="https:\/\/challenges\.cloudflare\.com\/turnstile\/v0\/api\.js" async defer><\/script>/g, '');
   }
   for (const name of readdirSync(`${source}/assets`).sort()) {
-    if (!/^[A-Za-z0-9_-]+\.(png|svg|jpg)$/.test(name) || !lstatSync(`${source}/assets/${name}`).isFile()) throw Error('Unexpected marketing asset');
+    const allowed = /^[A-Za-z0-9_-]+\.(png|svg|jpg)$/.test(name) || /^lot-tour\.(css|js)$/.test(name);
+    if (!allowed || !lstatSync(`${source}/assets/${name}`).isFile()) throw Error('Unexpected marketing asset');
     const data = readFileSync(`${source}/assets/${name}`);
     const hash = createHash('sha256').update(data).digest('hex').slice(0, 20);
     const dot = name.lastIndexOf('.');

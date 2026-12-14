@@ -54,7 +54,7 @@
       "name": "Is it really free? What's the catch?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "The DMS is free — every module, unlimited users. The business makes money two ways: anonymized, aggregated data benchmarks on the free tier (with a paid option to restrict sharing), and pay-as-you-go AI features. If neither ever earns a cent from you, you still keep the whole system."
+        "text": "freeDMS is a free, open-source dealer management system for independent used-car dealers. Every department gets unlimited users for $0 per rooftop per month. Free-tier stores contribute to anonymized, aggregated benchmarks and can pay to restrict sharing. You can export all your data for free. The optional AI assistant costs $15, $29, or $49 per assigned user per month. Credits pool across the store. Prepaid top-ups carry forward, and the assistant stops when you run out of credits. There are no automatic overages."
       }
     },
     {
@@ -146,16 +146,13 @@ footer .brand img{height:30px}
 .btn.small{padding:8px 16px;font-size:.92rem}
 
 /* hero */
-.hero{padding:76px 0 0;text-align:center}
-.hero h1{font-size:clamp(2.4rem,5.4vw,4rem);font-weight:850;max-width:20ch;margin:0 auto}
-.hero h1 em{font-style:normal;color:var(--accent)}
-.hero .lede{margin:20px auto 0}
+.nav-in,.hero{max-width:1248px}
+.hero{padding:clamp(32px,4vw,62px) 24px 44px;text-align:center}
+.hero h1{font-size:clamp(2.2rem,4.6vw,3.82rem);font-weight:750;letter-spacing:-.035em;line-height:1.06;margin:0 auto;text-wrap:balance}
+.hero h1 em{font-style:normal;color:var(--accent);white-space:nowrap;margin-inline-start:.06em}
+.hero .lede{margin:14px auto 28px;max-width:58em;font-size:clamp(1rem,1.48vw,1.18rem);text-wrap:balance}
 .ctas{display:flex;gap:14px;justify-content:center;flex-wrap:wrap;margin-top:30px}
 .fineprint{color:var(--muted);font-size:.9rem;margin-top:14px}
-.frame{margin:52px auto 0;max-width:1020px;border:1px solid var(--line);border-radius:14px;overflow:hidden;box-shadow:0 30px 60px -18px rgba(24,38,49,.28);background:#fff;text-align:left}
-.frame-bar{display:flex;gap:7px;align-items:center;padding:10px 14px;background:#eef2f4;border-bottom:1px solid var(--line)}
-.frame-bar i{width:11px;height:11px;border-radius:50%;background:#c3ced4;display:inline-block}
-.frame-bar .url{margin-left:10px;font-size:.8rem;color:var(--muted);background:#fff;border:1px solid var(--line);border-radius:6px;padding:2px 10px}
 .stats{border-top:1px solid var(--line);margin-top:0}
 .stats-in{display:grid;grid-template-columns:repeat(4,1fr);gap:20px;padding-top:30px;padding-bottom:30px}
 .stat b{display:block;font-size:1.35rem;letter-spacing:-.01em}
@@ -226,10 +223,18 @@ footer a:hover{color:#fff}
 .foot-links{display:flex;gap:22px;flex-wrap:wrap}
 .foot-note{margin-top:26px;font-size:.88rem;color:#7e939f}
 
+@media (min-width:950px) and (max-height:840px){
+  .hero{max-width:clamp(1000px,143vh,1200px);padding-top:30px}
+  .hero h1{font-size:clamp(38px,4.1vw,54px)}
+  .hero .lede{margin:12px auto 22px}
+}
 @media (max-width:900px){
   .grid,.price-grid,.steps{grid-template-columns:1fr 1fr}
   .stats-in{grid-template-columns:1fr 1fr}
   .split{grid-template-columns:1fr;gap:30px}
+  .nav-links{display:none;position:absolute;top:64px;left:0;right:0;background:#fff;flex-direction:column;align-items:flex-start;padding:16px 24px 22px;border-bottom:1px solid var(--line);gap:16px}
+  .nav-links.open{display:flex}
+  .nav-toggle{display:block}
 }
 @media (max-width:640px){
   section{padding:56px 0}
@@ -237,17 +242,18 @@ footer a:hover{color:#fff}
   .stats-in{gap:14px;padding-top:24px;padding-bottom:24px}
   .stat b{font-size:1.12rem}
   .stat span{font-size:.86rem}
-  .frame{margin-top:36px}
-  .frame-bar .url{font-size:.7rem;margin-left:6px}
   .problem p{font-size:1.15rem}
   .price .amount{font-size:1.75rem}
   .card,.price,.step{padding:20px}
   .tour-thumbs button{padding:7px 13px;font-size:.88rem}
   .grid,.price-grid,.steps{grid-template-columns:1fr}
-  .nav-links{display:none;position:absolute;top:64px;left:0;right:0;background:#fff;flex-direction:column;align-items:flex-start;padding:16px 24px 22px;border-bottom:1px solid var(--line);gap:16px}
-  .nav-links.open{display:flex}
-  .nav-toggle{display:block}
-  .hero{padding-top:52px}
+  .hero{padding:30px 12px}
+  .hero h1{font-size:clamp(1.6rem,8.35vw,2.85rem)}
+  .hero .lede{margin:14px auto 22px;padding:0 8px;font-size:.98rem}
+  .hero .btn{font-size:.9rem;padding:10px 14px}
+  .hero .ctas{gap:10px;margin-top:22px}
+  .hero .fineprint{padding:0 14px;text-wrap:balance}
+  .hero .reel{border-radius:16px}
 }
 /* pilot access form */
 .access-request{margin-top:36px;max-width:760px}
@@ -268,6 +274,8 @@ footer a:hover{color:#fff}
 .access-status-error h4{color:var(--accent-dark)}
 @media(max-width:600px){.access-fields{grid-template-columns:1fr}}
 </style>
+<link rel="stylesheet" href="assets/lot-tour.css">
+<script defer src="assets/lot-tour.js"></script>
 <script>
 (() => {
   // Queue initialization for the asynchronously loaded PostHog web SDK.
@@ -315,6 +323,7 @@ footer a:hover{color:#fff}
     <a class="brand" href="#top"><img src="assets/logo.svg" alt="freeDMS"></a>
     <button class="nav-toggle" id="navToggle" aria-label="Menu" aria-expanded="false">&#9776;</button>
     <nav class="nav-links" id="navLinks" aria-label="Main">
+      <a href="#demo">Demo</a>
       <a href="#features">Features</a>
       <a href="#tour">Tour</a>
       <a href="#ai">AI</a>
@@ -331,19 +340,240 @@ footer a:hover{color:#fff}
 
 <!-- HERO -->
 <div class="hero wrap">
-  <p class="eyebrow">Free &middot; Open source &middot; Built for independent dealers</p>
-  <h1>The dealer management system that&rsquo;s <em>actually free</em>.</h1>
-  <p class="lede">freeDMS is a free, open-source dealer management system for independent and used-car dealers. It covers the whole deal in one system: inventory, leads, desking, F&amp;I, accounting, service, and parts, from stocking a car to the deal jacket and the export. The software costs $0 per rooftop per month, forever, under the MIT license. You can self-host the code today. Hosted access is invite-only while the pilot runs. The business makes money two ways: an optional AI assistant at $15, $29, or $49 per assigned user a month, with credits pooled across the store and top-ups prepaid that carry forward, and anonymized, aggregated benchmarks from free-tier dealers, with a paid option to restrict sharing. There is no automatic overage: when the credit pool is empty, the assistant stops. Your data exports in full, for free, any time you want to leave.</p>
-  <p class="lede">Inventory, leads, desking, F&amp;I, accounting, service, and parts &mdash; the whole DMS, in your browser, for $0. No per-rooftop fees. No tolls on your own data.</p>
+  <h1>Your whole dealership. <em>One free DMS.</em></h1>
+  <p class="lede">Open-source software for independent dealers. In 48 seconds, see how to sell a truck and decide what to stock next.</p>
+
+  <div id="demo" class="reel-home">
+    <div class="reel" role="region" aria-label="From listing a truck to planning the next purchase, 48-second animated demo">
+      <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+        <defs>
+          <symbol id="d-star" viewBox="0 0 24 24"><path fill="currentColor" d="M10.1 1.9Q11.9 10.8 20 12q-8.1 1.3-9.9 10.1Q8.3 13.3.2 12q8.1-1.2 9.9-10.1ZM19.5 0q.8 3.9 4.5 4.6-3.7.7-4.5 4.6-.8-3.9-4.5-4.6Q18.7 3.9 19.5 0Z"/></symbol>
+          <symbol id="d-check" viewBox="0 0 24 24"><path d="m5 12 4.5 4.5L19 7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+        </defs>
+      </svg>
+      <div class="stage" aria-hidden="true">
+        <svg class="road" viewBox="0 0 1200 520" preserveAspectRatio="xMaxYMax slice" aria-hidden="true">
+          <g fill="none" stroke="currentColor">
+            <path d="M140 635C700 375 1095 752 1330 -130" stroke-width="1.3"/>
+            <path d="M106 620C678 360 1050 734 1310 -160" stroke-width="1.4" stroke-dasharray="18 16"/>
+            <path d="M80 606C654 345 1004 716 1290 -190" stroke-width="1.3"/>
+            <path d="M185 664C738 409 1169 790 1368 -70M220 686C781 440 1221 829 1405 -10"/>
+          </g>
+        </svg>
+
+        <!-- Each chapter shows a simplified workspace with fictional records. -->
+        <div class="scene" data-duration="10">
+          <div class="story">
+            <div class="role">Inventory manager</div>
+            <h2>Turn a photo<br> into a listing.</h2>
+            <p>The assistant drafts a listing from the photo and stock record. You approve the wording for your dealer site.</p>
+            <div class="feature"><svg><use href="#d-star"/></svg>Optional AI assistant</div>
+          </div>
+          <div class="screen">
+            <div class="appbar"><img src="assets/logo-reversed.svg" alt=""><span>Inventory</span><b><svg><use href="#d-star"/></svg>AI assistant</b></div>
+            <div class="workspace listing">
+              <img class="truck" src="assets/demo-f150.jpg" alt="" width="1080" height="720" fetchpriority="high">
+              <div class="photo-review" data-in="2.3" data-out="3.43"><i></i></div>
+              <div class="vehicle-info">
+                <div class="minirow"><span class="tag-good">Available</span> #1042</div>
+                <div class="name">2021 Ford F-150 XLT</div>
+                <div class="muted">61,240 miles</div>
+                <strong class="asking">$29,995</strong>
+                <div class="action" data-tap="1.65"><svg><use href="#d-star"/></svg>Run photo prep</div>
+                <div class="cost">1 photo &middot; 3 credits</div>
+              </div>
+              <div class="under-photo"><div class="name">2021 Ford F-150 XLT</div><div class="muted">#1042 &nbsp; &middot; &nbsp; 61,240 mi &nbsp; &middot; &nbsp; $29,995</div></div>
+              <div class="draft-tray">
+                <div class="demo-label"><svg><use href="#d-star"/></svg>Prep listing photos</div>
+                <div class="working" data-in="2.1" data-out="3.3">Reviewing photo<span>...</span></div>
+                <div class="draft" data-in="3.35">
+                  <strong>Listing description draft</strong>
+                  <div class="draft-copy">This blue 2021 Ford F-150 XLT has 61,240 miles and a four-door cab. Listed at $29,995.</div>
+                  <div class="approve-row" data-out="7.45"><span class="action" data-tap="7.3">Approve</span><span>Dismiss</span></div>
+                  <div class="done" data-in="7.48"><svg><use href="#d-check"/></svg>Added to your listing</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="scene" data-duration="10" hidden>
+          <div class="story">
+            <div class="role">Sales rep</div>
+            <h2>Line up a<br> test drive.</h2>
+            <p>Maya asks about the F-150. The assistant checks inventory and drafts a reply. You decide what to send.</p>
+            <div class="feature"><svg><use href="#d-star"/></svg>Optional AI assistant</div>
+          </div>
+          <div class="screen">
+            <div class="appbar"><img src="assets/logo-reversed.svg" alt=""><span>Leads</span><b><svg><use href="#d-star"/></svg>AI assistant</b></div>
+            <div class="workspace crm">
+              <div class="lead">
+                <div class="lead-id"><b>MC</b><div><div class="name">Maya Chen</div><div class="muted">New website lead</div></div></div>
+                <div class="lead-vehicle"><img src="assets/demo-f150.jpg" alt=""><div><strong>Ford F-150 XLT</strong><div class="muted">Stock #1042</div></div></div>
+                <div class="question">“Can I test drive the blue F-150 after 4 tomorrow?”</div>
+              </div>
+              <div class="conversation">
+                <div class="demo-label"><svg><use href="#d-star"/></svg>AI assistant</div>
+                <div class="composer" data-out="5.07">
+                  <div class="typebox"><span id="demo-prompt">Draft a reply to Maya. Offer 4:30 tomorrow.</span><i></i></div>
+                  <span class="action" data-tap="4.94">Send</span>
+                </div>
+                <div class="sent" data-in="5.07">Draft a reply to Maya. Offer 4:30 tomorrow.</div>
+                <div class="working" data-in="5.26" data-out="6.04">Working<span>...</span></div>
+                <div class="reply" data-in="6.05">
+                  <div class="checked"><svg><use href="#d-check"/></svg>Open vehicle record</div>
+                  <div>Hi Maya, the blue F-150 is available! Does 4:30 tomorrow work for a test drive?</div>
+                  <div class="muted">Draft only &middot; Nothing sent</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="scene" data-duration="8" hidden>
+          <div class="story">
+            <div class="role">Sales manager</div>
+            <h2>Find a payment<br> that fits.</h2>
+            <p>Maya wants to stay under $550 a month. Compare nine options, then try another $1,000 down.</p>
+            <div class="feature"><svg><use href="#d-check"/></svg>Included in the free DMS</div>
+          </div>
+          <div class="screen">
+            <div class="appbar"><img src="assets/logo-reversed.svg" alt=""><span>Deal worksheet</span><small>Maya Chen &middot; #1042</small></div>
+            <div class="workspace pencil">
+              <div class="worksheet">
+                <div><span>Cash down</span><strong class="down" data-tap="3.45">$2,000</strong></div>
+                <div><span>Term</span><strong>60 mo</strong></div>
+                <div><span>APR</span><strong>6.90%</strong></div>
+                <div class="payment"><span>Est. monthly</span><strong>$553.01</strong></div>
+              </div>
+              <table aria-label="Sample monthly payments">
+                <thead><tr><th>Term / down</th><th data-next="$3,000">$2,000</th><th data-next="$3,500">$2,500</th><th data-next="$4,000">$3,000</th></tr></thead>
+                <tbody>
+                  <tr><th>48 mo</th><td data-next="$645.18">$669.08</td><td data-next="$633.23">$657.13</td><td data-next="$621.28">$645.18</td></tr>
+                  <tr><th>60 mo</th><td class="selected" data-next="$533.26">$553.01</td><td data-next="$523.38">$543.14</td><td data-next="$513.51">$533.26</td></tr>
+                  <tr><th>72 mo</th><td data-next="$458.94">$475.94</td><td data-next="$450.44">$467.44</td><td data-next="$441.94">$458.94</td></tr>
+                </tbody>
+              </table>
+              <div class="example">$29,995 price &middot; Example only, before tax and fees</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="scene" data-duration="8" hidden>
+          <div class="story">
+            <div class="role">Office manager</div>
+            <h2>See the gross<br> on the deal.</h2>
+            <p>Mark the truck sold and the sale posts to the ledger. Your bookkeeper gets the numbers without retyping them.</p>
+            <div class="feature"><svg><use href="#d-check"/></svg>Included in the free DMS</div>
+          </div>
+          <div class="screen">
+            <div class="appbar"><img src="assets/logo-reversed.svg" alt=""><span>Deals</span><small>Maya Chen &middot; #1042</small></div>
+            <div class="workspace closeout">
+              <div class="sold-car">
+                <div class="sold-photo"><img src="assets/demo-f150.jpg" alt=""><span data-in="2.45"><svg><use href="#d-check"/></svg>Sold</span></div>
+                <div class="name">2021 Ford F-150 XLT</div>
+                <div class="muted">Stock #1042 &nbsp; &middot; &nbsp; Maya Chen</div>
+              </div>
+              <div class="close-details" data-out="2.33">
+                <div class="name">Deal worksheet</div>
+                <div class="minirow"><span class="tag-good">Approved</span> Finance</div>
+                <div class="sale-line"><span>Selling price</span><strong>$29,995</strong></div>
+                <div class="action" data-tap="2.17">Save &amp; mark sold</div>
+              </div>
+              <div class="ledger" data-in="2.45">
+                <div class="demo-label">Deal accounting pack</div>
+                <div class="sale-line" data-in="2.7"><span>Selling price</span><strong>$29,995</strong></div>
+                <div class="sale-line" data-in="3.1"><span>Vehicle cost</span><strong>&minus;$25,000</strong></div>
+                <div class="sale-line" data-in="3.5"><span>Recon</span><strong>&minus;$750</strong></div>
+                <div class="gross" data-in="4"><span>Front gross</span><strong>$4,245</strong></div>
+                <div class="done" data-in="5.2"><svg><use href="#d-check"/></svg>Posted to the ledger</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="scene" data-duration="12" hidden>
+          <div class="story">
+            <div class="role">Dealer owner</div>
+            <h2>What should<br> we buy next?</h2>
+            <p>That sale leaves just two Fords. See what’s moving and where cash is tied up before the next auction.</p>
+            <div class="feature"><svg><use href="#d-star"/></svg>Free analytics &middot; Optional AI review</div>
+          </div>
+          <div class="screen">
+            <div class="appbar"><img src="assets/logo-reversed.svg" alt=""><span>Lot analytics</span><b><svg><use href="#d-star"/></svg>AI assistant</b></div>
+            <div class="workspace lot">
+              <div class="lot-metrics">
+                <div>Turn rate<strong>8.0×</strong></div>
+                <div>Median to sell<strong>33 days</strong></div>
+                <div>Gross per day<strong>$75</strong></div>
+                <div>Tied up at 91+ days<strong>$38,400</strong></div>
+              </div>
+              <div class="aging">
+                <div class="demo-label">Days on lot <small>32 cars</small></div>
+                <div class="age-bands">
+                  <div><b>14</b><span>0–30</span></div>
+                  <div><b>9</b><span>31–60</span></div>
+                  <div><b>6</b><span>61–90</span></div>
+                  <div><b>3</b><span>91+</span></div>
+                </div>
+              </div>
+              <div class="lot-review">
+                <div class="supply" data-in="1.35" data-out="4.6">
+                  <div class="demo-label">Ford inventory</div>
+                  <strong>15 days of supply</strong>
+                  <div>2 on lot &middot; 12 sold in 90 days</div>
+                  <div class="action" data-tap="4.4"><svg><use href="#d-star"/></svg>Lot review &middot; 1 credit</div>
+                </div>
+                <div class="working" data-in="4.65" data-out="5.85">Reviewing the lot<span></span></div>
+                <div class="suggestions" data-in="5.9">
+                  <div class="demo-label"><svg><use href="#d-star"/></svg>AI suggestions</div>
+                  <div data-in="6.1"><strong>Stock more Fords</strong>Only 15 days of supply left.</div>
+                  <div data-in="7.15"><strong>Camry #1018 &middot; 96 days</strong><b>$18,995 &rarr; $17,995</b>Median of 7 Camry sales.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="demo-pointer">
+          <svg viewBox="0 0 34 38"><path fill="#0a1e2a" stroke="white" stroke-width="2.5" stroke-linejoin="round" d="M2 2 31 19l-12 2-6 13Z"/></svg>
+        </div>
+      </div>
+
+      <div class="reel-controls" hidden>
+        <button type="button" class="play" aria-label="Play demo">
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path class="go" d="M6 3.7v16.6L20 12Z"/><path class="pause" d="M5 4h5v16H5zM14 4h5v16h-5z"/></svg>
+        </button>
+        <div class="chapters" role="group" aria-label="Demo chapters">
+          <button type="button">Listing</button>
+          <button type="button"><span>Follow-up</span><span>Leads</span></button>
+          <button type="button"><span>Payments</span><span>Terms</span></button>
+          <button type="button"><span>Accounting</span><span>Sold</span></button>
+          <button type="button"><span>Lot analytics</span><span>Analytics</span></button>
+        </div>
+        <span class="reel-time" aria-hidden="true">0:00 / 0:48</span>
+        <button type="button" class="expand" aria-label="Enlarge demo">
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path class="open" d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/>
+            <path class="dismiss" d="m5 5 14 14M19 5 5 19"/>
+          </svg>
+        </button>
+      </div>
+      <div class="transcript">
+        <p>Illustrated demo with fictional data. In this example, the optional AI assistant uses one truck photo and the inventory record to draft a listing for a 2021 Ford F-150 XLT. The inventory manager reviews the draft and approves it.</p>
+        <p>Sales asks the assistant to draft a reply to Maya offering a test drive at 4:30. The message stays a draft. On the free deal worksheet, raising cash down from $2,000 to $3,000 changes the estimated 60-month payment from $553.01 to $533.26 at 6.90% APR before tax and fees.</p>
+        <p>When the dealer marks the truck sold, the sale posts to the ledger. The $29,995 selling price less $25,000 in vehicle cost and $750 in recon leaves $4,245 in front gross.</p>
+        <p>Free lot analytics shows $38,400 tied up in three vehicles on the lot for 91 days or more. After selling 12 Fords in 90 days, the store has two left, or 15 days of supply. The owner runs the optional one-credit AI lot review. It suggests stocking more Fords and lowering the price of a 96-day Camry from $18,995 to $17,995, the median of seven Camry sales. The owner decides whether to act.</p>
+      </div>
+    </div>
+  </div>
+  <dialog class="reel-dialog" aria-label="Enlarged dealership demo"></dialog>
+
   <div class="ctas">
-    <a class="btn" href="#signup">Pilot access</a>
-    <a class="btn ghost" href="https://github.com/tomesposito/freedms">See the code on GitHub</a>
+    <a class="btn" href="#signup">Request pilot access</a>
+    <a class="btn ghost" href="#tour">Explore the product</a>
   </div>
-  <p class="fineprint">Hosted access is invite-only during the pilot. Explore the code or sign in with your invitation.</p>
-  <div class="frame">
-    <div class="frame-bar"><i></i><i></i><i></i><span class="url">app.freedms.co</span></div>
-    <img src="assets/hero-lot-overview.png" alt="freeDMS Lot overview: vehicles on lot, inventory cost, deals sold, and the lead pipeline" width="1440" height="900">
-  </div>
+  <p class="fineprint">Hosted access is invite-only. <a href="https://github.com/tomesposito/freedms">Self-host freeDMS</a> under the MIT license.</p>
 </div>
 
 <div class="stats">
@@ -377,7 +607,7 @@ footer a:hover{color:#fff}
       <div class="card"><span class="tag">Back office</span><h3>Documents &amp; compliance</h3><p>Deal jackets, signatures with an audit trail, retention controls, Red Flags / OFAC records, and privacy-request handling.</p></div>
       <div class="card"><span class="tag">Fixed ops</span><h3>Service</h3><p>Appointment board, repair orders, technician dispatch with skills, labor grids, photo inspections, and recommendations.</p></div>
       <div class="card"><span class="tag">Fixed ops</span><h3>Parts</h3><p>Catalog and bins, purchase and special orders, vendor returns, matrix pricing, counter sales, and stock that depletes as ROs close.</p></div>
-      <div class="card"><span class="tag">Insight</span><h3>Reporting</h3><p>Core KPIs, inventory turn, F&amp;I metrics, technician efficiency, custom reports you can save, and honest forecasting from your own history.</p></div>
+      <div class="card"><span class="tag">Insight</span><h3>Lot analytics &amp; reports</h3><p>See where cash is tied up, compare prices to past sales, and check days of supply by make. Save custom reports and track F&amp;I and service performance.</p></div>
     </div>
   </div>
 </section>
@@ -394,11 +624,12 @@ footer a:hover{color:#fff}
 <section id="tour" class="wash">
   <div class="wrap">
     <p class="eyebrow">Product tour</p>
-    <h2>This is the real product, not a mockup</h2>
+    <h2>Inside freeDMS</h2>
     <p class="lede">Every screenshot below is the shipping app, captured from a live workspace.</p>
     <div class="tour-main"><img id="tourImg" src="assets/desking.png" alt="freeDMS product screenshot"></div>
     <div class="tour-thumbs" id="tourThumbs">
       <button data-src="assets/desking.png" data-cap="Desking: cash, finance, and lease pencils with the full worksheet.">Desking</button>
+      <button data-src="assets/hero-lot-overview.png" data-cap="Lot overview shows inventory aging, sales, and your lead pipeline.">Overview</button>
       <button data-src="assets/accounting.png" data-cap="Accounting: the general ledger, fed automatically by every department.">Accounting</button>
       <button data-src="assets/service.png" data-cap="Service: the day board, dispatch, and repair orders.">Service</button>
       <button data-src="assets/parts.png" data-cap="Parts: catalog, bins, orders, and live stock.">Parts</button>
@@ -426,9 +657,10 @@ footer a:hover{color:#fff}
     <div>
       <p class="eyebrow">AI</p>
       <h2>Less typing. Less clicking. Less grind.</h2>
-      <p class="lede">The point of AI in freeDMS is not AI features. It is less work for the dealer.</p>
+      <p class="lede">Give the assistant a task while you stay on the vehicle, lead, or deal you’re working on.</p>
       <ul class="ticks">
         <li><b>The assistant, in the app.</b> Tell it to find a car, move a lead, run a pencil, draft a follow-up, or clean up a record. It works inside freeDMS with your permissions, and every action is recorded as yours. It cannot sign anything, attest a compliance check, or make a credit decision. Those stay with a person.</li>
+        <li><b>Listing photos.</b> Get a suggested cover and an editable description from your photos and vehicle record. You approve what appears on your dealer site and in the feed.</li>
         <li><b>Quick entry.</b> Type &ldquo;stock a 2019 Silverado, cost $18,500, list $24,995&rdquo; or snap a photo of a window sticker. You get a filled draft. Nothing saves until you confirm it.</li>
         <li><b>Priced in credits, known up front.</b> Plans run $15 to $49 per assigned AI user a month, and the credits pool across your store. Skills show their price before they run, and every turn ends with a receipt. When the pool is empty, it stops. It does not run up a tab.</li>
         <li><b>Search is free.</b> One bar finds any vehicle, person, or deal as you type. If the bar can&rsquo;t find it, the same box asks the assistant, which can work through names and details the way a person would.</li>
@@ -475,8 +707,8 @@ footer a:hover{color:#fff}
       </div>
       <div class="price">
         <h3>AI features</h3>
-        <p class="amount">Pay as you go</p>
-        <p class="per">only for AI work that actually runs</p>
+        <p class="amount">From $15</p>
+        <p class="per">per assigned AI user per month</p>
         <ul>
           <li>Quick entry from text and photos</li>
           <li>Drafted follow-ups and summaries</li>
@@ -497,7 +729,7 @@ footer a:hover{color:#fff}
         <a class="btn ghost" href="#deal">How sharing works</a>
       </div>
     </div>
-    <p class="fineprint" style="text-align:center;margin-top:26px">That&rsquo;s the whole price list. No setup fees, no per-seat charges, no integration tolls.</p>
+    <p class="fineprint" style="text-align:center;margin-top:26px">That&rsquo;s the whole price list. The free DMS has no setup fees, per-seat charges, or integration tolls.</p>
   </div>
 </section>
 
@@ -575,7 +807,8 @@ footer a:hover{color:#fff}
     <h2>Fair questions, straight answers</h2>
     <details>
       <summary>Is it really free? What&rsquo;s the catch?</summary>
-      <p>The DMS is free &mdash; every module, unlimited users. The business makes money two ways: anonymized, aggregated data benchmarks on the free tier (with a paid option to restrict sharing), and pay-as-you-go AI features. If neither ever earns a cent from you, you still keep the whole system.</p>
+      <p>freeDMS is a free, open-source dealer management system for independent used-car dealers. Every department gets unlimited users for $0 per rooftop per month. Free-tier stores contribute to anonymized, aggregated benchmarks and can pay to restrict sharing. You can export all your data for free.</p>
+      <p>The optional AI assistant costs $15, $29, or $49 per assigned user per month. Credits pool across the store. Prepaid top-ups carry forward, and the assistant stops when you run out of credits. There are no automatic overages.</p>
     </details>
     <details>
       <summary>Do you sell my dealership&rsquo;s data?</summary>
@@ -624,6 +857,7 @@ footer a:hover{color:#fff}
         <p style="margin:10px 0 0;max-width:22rem">The free, open-source dealer management system for independent dealers.</p>
       </div>
       <nav class="foot-links" aria-label="Footer">
+        <a href="#demo">Demo</a>
         <a href="#features">Features</a>
         <a href="#tour">Tour</a>
         <a href="#pricing">Pricing</a>

@@ -5,12 +5,16 @@ import {tmpdir} from 'node:os';
 import {runInNewContext} from 'node:vm';
 import {createHash} from 'node:crypto';
 import {buildMarketing, marketingPages, rootIcons} from './marketing.mjs';
+import {defaultSettings, paymentGrid, pencilMath} from '../../packages/shared/src/desking.ts';
 
 test('marketing image references match immutable packaged assets and pilot links', () => {
   const destination = mkdtempSync(`${tmpdir()}/freedms-marketing-test-`);
   try {
     buildMarketing('site', destination, {});
     const html = readFileSync(`${destination}/index.html`, 'utf8');
+    assert.match(html, /<script defer src="assets\/lot-tour-[a-f0-9]{20}\.js"/);
+    assert.match(html, /<link rel="stylesheet" href="assets\/lot-tour-[a-f0-9]{20}\.css"/);
+    assert.match(html, /src="assets\/demo-f150-[a-f0-9]{20}\.jpg"/);
     const references = [...html.matchAll(/(?:src|data-src)="(assets\/[^"]+)"/g)].map(match => match[1]);
     assert.ok(references.length >= 10);
     for (const path of references) {
@@ -116,6 +120,32 @@ test('marketing image references match immutable packaged assets and pilot links
   } finally {
     rmSync(destination, {recursive: true, force: true});
   }
+});
+
+test('each demo scene has a chapter and the advertised length includes the lot review', () => {
+  const html = readFileSync('site/index.html', 'utf8');
+  const chapters = html.split('<div class="chapters"')[1].split('</div>')[0];
+  const scenes = [...html.matchAll(/class="scene" data-duration="(\d+)"/g)];
+  const seconds = scenes.reduce((sum, scene) => sum + Number(scene[1]), 0);
+  assert.equal(chapters.match(/<button /g).length, scenes.length);
+  assert.ok(chapters.includes('Lot analytics'));
+  assert.ok(html.includes(`In ${seconds} seconds`));
+  assert.ok(html.includes(`0:00 / 0:${seconds}`));
+});
+
+test('both demo payment grids and front gross match the real deal worksheet', () => {
+  const html = readFileSync('site/index.html', 'utf8');
+  const cells = [...html.matchAll(/data-next="([^"]+)">([^<]+)</g)];
+  const vehicle = {cost: 2_500_000, reconCosts: [{description: 'Recon', amount: 75_000}]};
+  const pencil = {price: 2_999_500, term: 60, aprBps: 690, type: 'finance', fiSelections: []};
+  const cents = text => Math.round(Number(text.replace(/[$,]/g, '')) * 100);
+  for (const [column, down] of [[2, 200_000], [1, 300_000]]) {
+    const grid = paymentGrid({...pencil, down}, null, defaultSettings, vehicle);
+    const amounts = [...grid[0].options.map(o => o.down), ...grid.flatMap(row => row.options.map(o => o.payment))];
+    assert.deepEqual(cells.map(cell => cents(cell[column])), amounts);
+  }
+  const result = pencilMath({...pencil, down: 300_000}, null, defaultSettings, vehicle, 'finance');
+  assert.equal(cents(html.match(/Front gross<\/span><strong>([^<]+)/)[1]), result.frontGross);
 });
 
 test('the release role names each packaged marketing page explicitly', () => {
