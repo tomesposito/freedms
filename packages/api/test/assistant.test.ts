@@ -869,6 +869,16 @@ test('local test double uses the shared inventory tool and identifies itself', a
   assert.match(result.reply, /STOCK-98/);
 });
 
+test('local test double routes a bare make to search_vehicles and answers with that vehicle (#303)', async () => {
+  const s = await setup(new LocalAssistantProvider());
+  await s.handle({method: 'POST', path: '/vehicles', claims, body: JSON.stringify({...vehicle, stockNumber: 'STOCK-150', vin: '1FTEW1E50LFA00150', year: 2020, make: 'Ford', model: 'F-150', trim: 'XLT'})});
+  const result = JSON.parse((await s.chat({messages: [{role: 'user', text: 'Ford'}]})).body).data;
+  assert.deepEqual(result.transcript, [{tool: 'search_vehicles', ok: true}]);
+  assert.match(result.reply, /Local test double: Found 1 vehicle/);
+  assert.match(result.reply, /STOCK-150/);
+  assert.doesNotMatch(result.reply, /F&I/);
+});
+
 test('local test double routes a free-text lot review to get_lot_analytics and restates Analytics (#229)', async () => {
   const s = await setup(new LocalAssistantProvider());
   await s.handle({method: 'POST', path: '/vehicles', claims, body: JSON.stringify(vehicle)});

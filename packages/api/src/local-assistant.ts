@@ -177,8 +177,11 @@ export class LocalAssistantProvider implements AssistantProvider {
     if (/\bequity review\b/i.test(text) || /who should I call/i.test(text)) {
       return {role: 'assistant', content: [{toolUse: {toolUseId: 'local-equity-review', name: 'get_equity_opportunities', input: {}}}]};
     }
-    if (/vehicle|\bvin\b|\bstock\b/i.test(text)) {
-      const search = text.match(/\b[A-HJ-NPR-Z0-9]{17}\b/i)?.[0] ?? text.match(/\bstock\s+(?:number\s+)?[#:]?\s*([\w-]+)/i)?.[1];
+    // #303: a bare vehicle make or model name is an inventory question —
+    // the double searches vehicles with that term, never F&I products.
+    const makeModel = text.match(/f-150|camry|corolla|accord|civic|cr-v|silverado|ford|toyota|honda|chevrolet|chevy|jeep|nissan|mazda|subaru|hyundai|kia|gmc/i)?.[0];
+    if (/vehicle|\bvin\b|\bstock\b/i.test(text) || makeModel) {
+      const search = text.match(/\b[A-HJ-NPR-Z0-9]{17}\b/i)?.[0] ?? text.match(/\bstock\s+(?:number\s+)?[#:]?\s*([\w-]+)/i)?.[1] ?? makeModel;
       return {role: 'assistant', content: [{toolUse: {toolUseId: 'local-lookup', name: 'search_vehicles', input: {limit: 10, ...(search ? {search} : {})}}}]};
     }
     return {role: 'assistant', content: [{text: 'This is the local assistant test double.'}]};

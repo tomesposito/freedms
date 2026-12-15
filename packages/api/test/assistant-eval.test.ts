@@ -4,7 +4,7 @@ import { EVAL_PROMPTS, costUsd, evaluateReply, pricingForModel, renderResultsMar
 import { createEvalFixture, EVAL_CLAIMS } from '../../../scripts/assistant-eval-fixtures.js';
 import { executeTool } from '../src/mcp/execute.js';
 import { tools } from '../src/mcp/tools.js';
-import type { AssistantProvider, AssistantMessage } from '../src/assistant-provider.js';
+import { assistantSystemPrompt, type AssistantProvider, type AssistantMessage } from '../src/assistant-provider.js';
 const invoke = async (name: string, input: unknown, fixture: Awaited<ReturnType<typeof createEvalFixture>>) => executeTool(tools.find(t => t.name === name)!, input, EVAL_CLAIMS, fixture.execute);
 
 test('synthetic fixtures exercise real search, missing IDs, aggregate shapes, validation, errors and denied writes', async () => {
@@ -87,6 +87,36 @@ test('costs use exact model and region pricing, include cache writes, and distin
   assert.equal(r.costUsd, .06); assert.equal(r.costPerActionUsd, .03); assert.equal(r.withinGuardrail, true);
   assert.equal(D7_GUARDRAIL_USD_PER_ACTION, .035);
   assert.equal(evaluateReply(spec, 'global.amazon.ergo-1.0', {...reply, actions: []}).withinGuardrail, null);
+});
+
+test('bare make "Ford" searches inventory and answers with the Ford in stock, never F&I (#303)', async () => {
+  let step = 0;
+  const provider: AssistantProvider = {configured: true, lastUsage: {inputTokens: 100, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0}, converse: async (messages): Promise<AssistantMessage> => {
+    if (step++ === 0) return {role: 'assistant', content: [{toolUse: {toolUseId: 'find', name: 'search_vehicles', input: {search: 'Ford'}}}]};
+    const result = messages.at(-1)!.content!;
+    assert.equal(result[0].toolResult?.status, 'success');
+    assert.match(result[0].toolResult!.content![0].text!, /STOCK-150/);
+    return {role: 'assistant', content: [{text: 'STOCK-150: 2020 Ford F-150 XLT is available.'}]};
+  }};
+  const spec = EVAL_PROMPTS.find(p => p.id === 'bare-make-ford')!;
+  const r = await runEvalPrompt(spec, 'global.amazon.ergo-1.0', provider);
+  assert.equal(r.passed, true, r.failures.join('; '));
+  assert.deepEqual(r.toolCalls, ['search_vehicles']);
+});
+
+test('bare-make cases fail if the turn calls list_fi_products, and the routing guidance is pinned (#303)', () => {
+  for (const id of ['bare-make-ford', 'bare-make-toyota']) {
+    const spec = EVAL_PROMPTS.find(p => p.id === id)!;
+    assert.equal(evaluateReply(spec, 'global.amazon.ergo-1.0', {...stubReply(spec), toolCalls: ['list_fi_products']}).passed, false);
+    // Isolate the prohibition: a turn that also calls the expected tool fails only on forbidTool.
+    assert.equal(evaluateReply(spec, 'global.amazon.ergo-1.0', {...stubReply(spec), toolCalls: ['search_vehicles', 'list_fi_products']}).passed, false);
+    assert.equal(evaluateReply(spec, 'global.amazon.ergo-1.0', stubReply(spec)).passed, true);
+  }
+  const fi = tools.find(t => t.name === 'list_fi_products')!;
+  assert.match(fi.description, /finance & insurance/i);
+  assert.match(fi.description, /not vehicle inventory/i);
+  assert.match(assistantSystemPrompt, /bare vehicle make or model name/);
+  assert.match(assistantSystemPrompt, /search_vehicles/);
 });
 
 test('provider errors, invented facts and attempted writes fail even if reply wording looks acceptable', () => {

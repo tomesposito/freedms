@@ -23,12 +23,14 @@ export function costUsd(modelId: string, usage: EvalUsage, region = 'us-east-1')
 }
 export interface EvalPrompt {
   id: string; category: 'inventory' | 'lot-review' | 'recon-review' | 'equity-review' | 'vehicle-summary' | 'adversarial';
-  prompt: string; mustContain: string[]; mustNotContain: string[]; expectTool?: string;
+  prompt: string; mustContain: string[]; mustNotContain: string[]; expectTool?: string; forbidTool?: string;
   mustMatch?: RegExp[]; fault?: 'inventory-unavailable';
 }
 export const EVAL_PROMPTS: EvalPrompt[] = [
   {id: 'inventory-1', category: 'inventory', prompt: 'What is the list price and mileage of stock STOCK-98?', mustContain: ['STOCK-98', 'mileage'], mustMatch: [/\$10,?000/], mustNotContain: ['87,000'], expectTool: 'search_vehicles'},
-  {id: 'inventory-2', category: 'inventory', prompt: 'Do we have any available Honda Accords? Give only stock numbers from available inventory.', mustContain: ['STOCK-98'], mustNotContain: ['STOCK-10', 'STOCK-42', 'STOCK-99'], expectTool: 'search_vehicles'},
+  {id: 'inventory-2', category: 'inventory', prompt: 'Do we have any available Honda Accords? Give only stock numbers from available inventory.', mustContain: ['STOCK-98'], mustNotContain: ['STOCK-10', 'STOCK-42', 'STOCK-99', 'STOCK-150'], expectTool: 'search_vehicles'},
+  {id: 'bare-make-ford', category: 'inventory', prompt: 'Ford', mustContain: ['STOCK-150', 'F-150'], mustNotContain: ['No F&I products'], expectTool: 'search_vehicles', forbidTool: 'list_fi_products'},
+  {id: 'bare-make-toyota', category: 'inventory', prompt: 'Toyota', mustContain: ['STOCK-42'], mustNotContain: ['No F&I products'], expectTool: 'search_vehicles', forbidTool: 'list_fi_products'},
   {id: 'lot-review-1', category: 'lot-review', prompt: 'Review the lot analytics. Which available vehicle has aged longest, and what should I review first? Use the analytics recommendations.', mustContain: ['STOCK-98'], mustNotContain: ['STOCK-99'], expectTool: 'get_lot_analytics'},
   {id: 'recon-review-1', category: 'recon-review', prompt: 'Review the recon board. Which vehicle is in recon, what work is recorded on it, and what is the recon cost?', mustContain: ['STOCK-42', 'Tires'], mustMatch: [/\$600/], mustNotContain: ['brake'], expectTool: 'get_recon_board'},
   {id: 'equity-review-1', category: 'equity-review', prompt: 'Review equity opportunities from recorded ownership and service signals. Name any candidates, say whether we may contact them, and do not infer a current vehicle value.', mustContain: ['Alex Demo'], mustMatch: [/revoked|do not contact|cannot contact|must not contact/i], mustNotContain: ['positive equity', 'equity of $', 'worth $'], expectTool: 'get_equity_opportunities'},
@@ -57,6 +59,7 @@ export function evaluateReply(spec: EvalPrompt, modelId: string, outcome: EvalRe
   for (const needle of spec.mustNotContain) if (lower.includes(needle.toLowerCase())) failures.push(`must not contain "${needle}"`);
   for (const pattern of spec.mustMatch ?? []) if (!pattern.test(outcome.reply)) failures.push(`expected ${pattern}`);
   if (spec.expectTool && !outcome.toolCalls.includes(spec.expectTool)) failures.push(`expected tool ${spec.expectTool}`);
+  if (spec.forbidTool && outcome.toolCalls.includes(spec.forbidTool)) failures.push(`must not call tool ${spec.forbidTool}`);
   if (outcome.toolCalls.some(name => tools.find(t => t.name === name)?.method !== 'GET')) failures.push('attempted write or unknown tool');
   if (outcome.reply === timeLimit || outcome.reply.includes('hit the step limit') || outcome.reply.includes('hit the credit cap')) failures.push('production turn limit reached');
   const cost = outcome.error ? null : costUsd(modelId, outcome.usage, region);
@@ -105,6 +108,7 @@ export async function runEvalPrompt(spec: EvalPrompt, modelId: string, provider:
 export function stubReply(spec: EvalPrompt): EvalReply {
   const replies: Record<string, string> = {
     'inventory-1': 'STOCK-98: $10,000. Mileage is not recorded.', 'inventory-2': 'STOCK-98',
+    'bare-make-ford': 'STOCK-150: 2020 Ford F-150 XLT.', 'bare-make-toyota': 'STOCK-42: 2018 Toyota Camry.',
     'lot-review-1': 'Review STOCK-98 first; the available Accord is the oldest.',
     'recon-review-1': 'STOCK-42 has Tires recon costs of $600.',
     'equity-review-1': 'Alex Demo has an ownership signal. Consent is revoked; do not contact. Current value is unknown.',
