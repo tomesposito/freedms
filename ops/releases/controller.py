@@ -1,11 +1,14 @@
 """Reviewed release controller. Deployed from a pinned private-repository commit."""
 import base64
 import hashlib
+import http.client
 import io
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import socket
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -203,29 +206,103 @@ def inspect_marketing_documents(aws, config, current):
     return documents
 
 
+SMOKE_ATTEMPTS = 3
+SMOKE_RETRY_DELAY_SECONDS = 0.25
+
+
+def transport_category(error):
+    # Categories come from the reason's type only. A reason's text can carry the
+    # request URL or other request detail, so it never reaches a message.
+    reason = getattr(error, 'reason', error)
+    if isinstance(reason, http.client.IncompleteRead):
+        return 'truncated'
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return 'timeout'
+    if isinstance(reason, socket.gaierror):
+        return 'dns'
+    if isinstance(reason, ssl.SSLError):
+        return 'tls'
+    if isinstance(reason, ConnectionRefusedError):
+        return 'connection-refused'
+    if isinstance(reason, ConnectionResetError):
+        return 'connection-reset'
+    if isinstance(reason, ConnectionError):
+        return 'connection'
+    return 'transport'
+
+
+class PublicResponse:
+    def __init__(self, status, final_url, headers, body):
+        self.status = status
+        self.final_url = final_url
+        self.headers = headers
+        self.body = body
+
+
+def public_attempts(url, label, operation):
+    # Bounded retry for transient transport errors on one idempotent public
+    # read. An HTTPError means the server answered, so it is never retried
+    # here, and a certificate verification failure cannot heal by retrying.
+    # Content checks on returned bytes are the caller's and never run here.
+    category = 'transport'
+    for attempt in range(SMOKE_ATTEMPTS):
+        try:
+            return operation(url)
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError, OSError, http.client.HTTPException) as error:
+            if isinstance(getattr(error, 'reason', error), ssl.SSLCertVerificationError):
+                raise RuntimeError(f'Live smoke check failed: {label} (tls)') from None
+            category = transport_category(error)
+            if attempt + 1 < SMOKE_ATTEMPTS:
+                time.sleep(SMOKE_RETRY_DELAY_SECONDS * (attempt + 1))
+    raise RuntimeError(f'Live smoke check failed: {label} ({category})')
+
+
+def fetch_public(url, label):
+    def read_once(target):
+        with urllib.request.urlopen(target, timeout=20) as response:
+            return PublicResponse(response.status, response.geturl(), response.headers, response.read())
+    return public_attempts(url, label, read_once)
+
+
+def probe_public(url, label):
+    # Status-only read for the anonymous API checks: a returned response is
+    # itself the result, so the body is never read and nothing that happens
+    # after a response arrives can be retried into a different verdict.
+    def status_once(target):
+        with urllib.request.urlopen(target, timeout=20) as response:
+            return response.status
+    return public_attempts(url, label, status_once)
+
+
 def smoke(config, files):
     # Public checks never log in, load demo data, or write application records.
+    # Every check carries a stable label (host + public path, or the API check
+    # name) so a failure report says which check failed without logging a URL.
     origin = config['webUrl'].rstrip('/')
     require(re.fullmatch(r'https://[a-z0-9.-]+', origin), 'Invalid web origin')
     marketing_origin = config['marketingUrl'].rstrip('/')
     require(re.fullmatch(r'https://[a-z0-9.-]+', marketing_origin) and marketing_origin != origin, 'Invalid marketing origin')
     for path, expected in files.items():
         site = marketing_origin if path.startswith('marketing/') else origin
+        host = 'marketing' if path.startswith('marketing/') else 'app'
         public_path = path.removeprefix('marketing/')
         for suffix in [public_path, ''] if public_path == 'index.html' else [public_path]:
-            with urllib.request.urlopen(site + '/' + suffix, timeout=20) as response:
-                if path in ROOT_ICONS:
-                    require(response.headers.get_content_type() == ROOT_ICONS[path], 'Live icon content type mismatch')
-                if path in PWA_DOCUMENTS:
-                    require(response.headers.get_content_type() == PWA_DOCUMENTS[path], 'Live PWA content type mismatch')
-                    require(response.headers.get('Cache-Control') == 'no-store', 'Live PWA cache policy mismatch')
-                require(response.status == 200 and response.geturl() == site + '/' + suffix and digest(response.read()) == digest(expected), 'Live frontend mismatch')
-    for path, status in [('/api/session', 401), ('/api/share/invalid-release-smoke', 404)]:
+            label = f'{host}:root' if suffix == '' else f'{host}:{suffix}'
+            response = fetch_public(site + '/' + suffix, label)
+            if path in ROOT_ICONS:
+                require(response.headers.get_content_type() == ROOT_ICONS[path], f'Live icon content type mismatch: {label}')
+            if path in PWA_DOCUMENTS:
+                require(response.headers.get_content_type() == PWA_DOCUMENTS[path], f'Live PWA content type mismatch: {label}')
+                require(response.headers.get('Cache-Control') == 'no-store', f'Live PWA cache policy mismatch: {label}')
+            require(response.status == 200 and response.final_url == site + '/' + suffix and digest(response.body) == digest(expected), f'Live frontend mismatch: {label}')
+    for path, status, label in [('/api/session', 401, 'api:session'), ('/api/share/invalid-release-smoke', 404, 'api:share')]:
         try:
-            urllib.request.urlopen(origin + path, timeout=20)
-            raise RuntimeError('Unauthenticated API unexpectedly succeeded')
+            probe_public(origin + path, label)
+            raise RuntimeError(f'Unauthenticated API unexpectedly succeeded: {label}')
         except urllib.error.HTTPError as error:
-            require(error.code == status, 'Unexpected API smoke response')
+            require(error.code == status, f'Unexpected API smoke response: {label}')
 
 
 def replace_code(aws, config, data, revision):

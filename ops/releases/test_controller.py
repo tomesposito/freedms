@@ -2,6 +2,7 @@ import base64
 import hashlib
 import io
 import json
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -217,6 +218,118 @@ class PackageTests(unittest.TestCase):
         for field, value in [('source', 'other'), ('manifest', 'other'), ('currentETag', 'old'), ('configuration', 'old'), ('expiresAt', 999), ('expiresAt', 999999)]:
             with self.assertRaises(RuntimeError):
                 c.check_approval({**approval, field: value}, 'etag', 'config', SOURCE, 'digest', now=1000)
+
+
+class SmokeTransportTests(unittest.TestCase):
+    def ok_response(self, url, body):
+        result = io.BytesIO(body)
+        result.status = 200
+        result.geturl = lambda: url
+        result.headers = Message()
+        return result
+
+    def api_error(self, url):
+        raise c.urllib.error.HTTPError(url, 401 if url.endswith('/session') else 404, '', {}, None)
+
+    def test_one_off_connection_failure_is_retried_and_passes(self):
+        files = {'index.html': b'app index'}
+        calls = []
+        def response(url, timeout):
+            if '/api/' in url:
+                self.api_error(url)
+            calls.append(url)
+            if len(calls) == 1:
+                raise c.urllib.error.URLError(ConnectionResetError(104, 'reset by peer'))
+            return self.ok_response(url, files['index.html'])
+        with patch.object(c, 'SMOKE_RETRY_DELAY_SECONDS', 0), patch('controller.urllib.request.urlopen', side_effect=response):
+            c.smoke(CONFIG, files)
+        self.assertEqual(len(calls), 3)  # one failure, then both index variants pass
+
+    def test_persistent_failure_reports_label_and_category_without_the_url(self):
+        calls = []
+        def response(url, timeout):
+            calls.append(url)
+            raise c.urllib.error.URLError(socket.gaierror(-2, 'Name or service not known'))
+        with patch.object(c, 'SMOKE_RETRY_DELAY_SECONDS', 0), patch('controller.urllib.request.urlopen', side_effect=response):
+            with self.assertRaises(RuntimeError) as caught:
+                c.smoke(CONFIG, {'index.html': b'app index'})
+        message = str(caught.exception)
+        self.assertIn('app:index.html', message)
+        self.assertIn('(dns)', message)
+        self.assertNotIn('https://', message)
+        self.assertNotIn('example.test', message)
+        self.assertEqual(len(calls), c.SMOKE_ATTEMPTS)
+
+    def test_incorrect_digest_is_not_retried_and_names_the_check(self):
+        calls = []
+        def response(url, timeout):
+            if '/api/' in url:
+                self.api_error(url)
+            calls.append(url)
+            return self.ok_response(url, b'different bytes')
+        with patch.object(c, 'SMOKE_RETRY_DELAY_SECONDS', 0), patch('controller.urllib.request.urlopen', side_effect=response):
+            with self.assertRaisesRegex(RuntimeError, 'Live frontend mismatch: app:index.html'):
+                c.smoke(CONFIG, {'index.html': b'app index'})
+        self.assertEqual(len(calls), 1)
+
+    def test_certificate_verification_failure_is_not_retried(self):
+        import ssl
+        calls = []
+        def response(url, timeout):
+            calls.append(url)
+            raise c.urllib.error.URLError(ssl.SSLCertVerificationError(1, 'self-signed certificate'))
+        with patch.object(c, 'SMOKE_RETRY_DELAY_SECONDS', 0), patch('controller.urllib.request.urlopen', side_effect=response):
+            with self.assertRaisesRegex(RuntimeError, r'app:index\.html \(tls\)'):
+                c.smoke(CONFIG, {'index.html': b'app index'})
+        self.assertEqual(len(calls), 1)
+
+    def test_truncated_response_reports_label_and_truncated_category(self):
+        import http.client
+        class Truncated:
+            status = 200
+            headers = Message()
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                raise http.client.IncompleteRead(b'partial', 10)
+        calls = []
+        def response(url, timeout):
+            if '/api/' in url:
+                self.api_error(url)
+            calls.append(url)
+            result = Truncated()
+            result.geturl = lambda: url
+            return result
+        with patch.object(c, 'SMOKE_RETRY_DELAY_SECONDS', 0), patch('controller.urllib.request.urlopen', side_effect=response):
+            with self.assertRaisesRegex(RuntimeError, r'app:index\.html \(truncated\)'):
+                c.smoke(CONFIG, {'index.html': b'app index'})
+        self.assertEqual(len(calls), c.SMOKE_ATTEMPTS)
+
+    def test_api_success_is_reported_once_and_never_masked_by_a_retry(self):
+        calls = []
+        def response(url, timeout):
+            if '/api/' in url:
+                calls.append(url)
+                return self.ok_response(url, b'{}')
+            return self.ok_response(url, b'app index')
+        with patch.object(c, 'SMOKE_RETRY_DELAY_SECONDS', 0), patch('controller.urllib.request.urlopen', side_effect=response):
+            with self.assertRaisesRegex(RuntimeError, 'Unauthenticated API unexpectedly succeeded: api:session'):
+                c.smoke(CONFIG, {'index.html': b'app index'})
+        self.assertEqual(len(calls), 1)
+
+    def test_api_transport_failure_reports_its_own_label_and_category(self):
+        calls = []
+        def response(url, timeout):
+            if '/api/' in url:
+                calls.append(url)
+                raise c.urllib.error.URLError(TimeoutError('timed out'))
+            return self.ok_response(url, b'app index')
+        with patch.object(c, 'SMOKE_RETRY_DELAY_SECONDS', 0), patch('controller.urllib.request.urlopen', side_effect=response):
+            with self.assertRaisesRegex(RuntimeError, r'api:session \(timeout\)'):
+                c.smoke(CONFIG, {'index.html': b'app index'})
+        self.assertEqual(len(calls), c.SMOKE_ATTEMPTS)
 
 
 class FakeAws:
