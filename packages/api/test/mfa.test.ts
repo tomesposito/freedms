@@ -82,21 +82,40 @@ test('setup replaces pending secret; enabling reveals recovery codes once and se
   for (const value of [first.secret, second.secret, ...codes, ...stored.recoveryHashes]) assert.ok(!publicJson.includes(value));
   assert.deepEqual((await s.memory.forTenant('A').events()).filter(e => e.type.startsWith('mfa.')).map(e => e.type), ['mfa.setup', 'mfa.setup', 'mfa.verified', 'mfa.enabled']);
 });
-test('legacy recovery codes verify once and regeneration migrates all remaining hashes', async () => {
+test('legacy recovery codes are rejected and a TOTP verify strips the legacy hashes (#304)', async () => {
   const s = await setup(); const {secret, codes} = await s.enable();
   const repo = s.memory.forTenant('A'), old = (await repo.mfa('admin'))!;
   const record = {...old, version: old.version + 1, recoveryHashes: codes.map(code => createHash('sha256').update(code.replace('-', '')).digest('hex'))};
   await repo.saveMfa(record, old.version, {id: 'legacy-fixture', tenantId: 'A', actorId: 'admin', aggregateId: 'admin', aggregateVersion: record.version, type: 'mfa.recovery_regenerated', occurredAt: s.now().toISOString(), deliveryStatus: 'pending'});
-  assert.equal((await s.post('verify', codes[0].toLowerCase().replace('-', ' '))).status, 200);
-  assert.equal((await repo.mfa('admin'))!.lastTotpStep, old.lastTotpStep);
-  assert.equal((await s.call('/account/mfa')).data.recoveryCodesRemaining, 7);
+  // A legacy-hashed code no longer verifies, in any formatting.
+  assert.equal((await s.post('verify', codes[0].toLowerCase().replace('-', ' '))).status, 401);
   assert.equal((await s.post('verify', codes[0])).status, 401);
-  assert.equal((await s.call('/account/mfa')).data.recoveryCodesRemaining, 7);
+  assert.equal((await s.call('/account/mfa')).data.recoveryCodesRemaining, 8);
+  // The next successful TOTP verify strips every legacy entry in the same save.
+  s.advance(); assert.equal((await s.post('verify', totp(secret, s.now()))).status, 200);
+  assert.deepEqual((await repo.mfa('admin'))!.recoveryHashes, []);
+  assert.equal((await s.call('/account/mfa')).data.recoveryCodesRemaining, 0);
+  // Regeneration via TOTP issues a fresh scrypt set; the old codes stay dead.
   s.advance(); assert.equal((await s.post('recovery-codes', totp(secret, s.now()))).status, 200);
   const migrated = (await repo.mfa('admin'))!;
   assert.equal(migrated.recoveryHashes.length, 8);
   for (const entry of migrated.recoveryHashes) assert.match(entry, /^scrypt:v1:[0-9a-f]{32}:[0-9a-f]{64}$/);
   assert.equal((await s.post('verify', codes[1])).status, 401);
+});
+test('a scrypt recovery verify consumes exactly one code and strips legacy hashes (#304)', async () => {
+  const s = await setup(); const {codes} = await s.enable();
+  const repo = s.memory.forTenant('A'), old = (await repo.mfa('admin'))!;
+  const legacy = createHash('sha256').update('ZZZZ9999').digest('hex');
+  const record = {...old, version: old.version + 1, recoveryHashes: [legacy, ...old.recoveryHashes]};
+  await repo.saveMfa(record, old.version, {id: 'mixed-fixture', tenantId: 'A', actorId: 'admin', aggregateId: 'admin', aggregateVersion: record.version, type: 'mfa.recovery_regenerated', occurredAt: s.now().toISOString(), deliveryStatus: 'pending'});
+  assert.equal((await s.post('verify', codes[0])).status, 200);
+  const after = (await repo.mfa('admin'))!;
+  assert.equal(after.recoveryHashes.length, 7);
+  assert.ok(!after.recoveryHashes.includes(legacy));
+  for (const entry of after.recoveryHashes) assert.match(entry, /^scrypt:v1:/);
+  assert.equal((await s.post('verify', codes[0])).status, 401);
+  assert.equal((await s.post('verify', codes[1])).status, 200);
+  assert.equal((await s.call('/account/mfa')).data.recoveryCodesRemaining, 6);
 });
 test('wrong recovery-shaped code persists a failed attempt', async () => {
   const s = await setup(); const {codes} = await s.enable();
@@ -117,10 +136,13 @@ test('malformed recovery entries are skipped and fresh TOTP does not consume rec
   ]};
   await repo.saveMfa(record, old.version, {id: 'malformed-fixture', tenantId: 'A', actorId: 'admin', aggregateId: 'admin', aggregateVersion: record.version, type: 'mfa.recovery_regenerated', occurredAt: s.now().toISOString(), deliveryStatus: 'pending'});
   assert.equal((await s.post('verify', code)).status, 200);
-  assert.deepEqual((await repo.mfa('admin'))!.recoveryHashes, record.recoveryHashes);
+  // Only the legacy-shaped (bare 64-hex) entry is stripped by the TOTP verify
+  // (#304); the other malformed entries and all scrypt entries are preserved.
+  const afterTotp = record.recoveryHashes.filter(entry => entry !== createHash('sha256').update(code).digest('hex'));
+  assert.deepEqual((await repo.mfa('admin'))!.recoveryHashes, afterTotp);
   assert.equal((await s.post('verify', codes[0])).status, 200);
   const verified = (await repo.mfa('admin'))!;
-  assert.equal(verified.recoveryHashes.length, record.recoveryHashes.length - 1);
+  assert.equal(verified.recoveryHashes.length, afterTotp.length - 1);
   assert.equal(verified.lastTotpStep, Math.floor(s.now().getTime() / 30000));
 });
 test('TOTP rejects replay across operations; normalized recovery code works exactly once, including concurrent calls', async () => {

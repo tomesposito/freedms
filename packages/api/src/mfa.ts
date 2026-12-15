@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import type { MfaRecord, OutboxEvent, Principal, PublicMfaStatus } from '@freedms/shared';
 import { ApiError, conflict, missing, requireId } from './errors.js';
@@ -14,19 +14,18 @@ async function hashRecoveryCode(code: string): Promise<string> {
   const key = await deriveKey(normalize(code), salt);
   return `scrypt:v1:${salt.toString('hex')}:${key.toString('hex')}`;
 }
+const isLegacyRecoveryHash = (entry: string) => /^[0-9a-f]{64}$/i.test(entry);
 async function matchRecoveryCode(code: string, hashes: string[]): Promise<number> {
   const candidate = normalize(code);
-  let legacyKey: Buffer | undefined;
   for (const [index, entry] of hashes.entries()) {
     const match = /^scrypt:v1:([0-9a-f]{32}):([0-9a-f]{64})$/.exec(entry);
     if (match) {
       const key = await deriveKey(candidate, Buffer.from(match[1], 'hex'));
       if (timingSafeEqual(key, Buffer.from(match[2], 'hex'))) return index;
-    } else if (/^[0-9a-f]{64}$/i.test(entry)) {
-      // Read-only compatibility until the user's next recovery-code regeneration.
-      legacyKey ??= createHash('sha256').update(candidate).digest();
-      if (timingSafeEqual(legacyKey, Buffer.from(entry, 'hex'))) return index;
     }
+    // Legacy unsalted SHA-256 entries (#147 pre-fix format) never match: they
+    // are brute-forceable offline, so accepting them would keep a leaked hash
+    // array password-equivalent. They are stripped on the next TOTP verify.
   }
   return -1;
 }
@@ -98,6 +97,10 @@ export async function mfa(request: ApiRequest, principal: Principal, repo: Tenan
   record.failedAttempts = 0; record.lockedUntil = null;
   if (recoveryIndex >= 0) record.recoveryHashes.splice(recoveryIndex, 1);
   else record.lastTotpStep = step;
+  // Forced migration (#304): any successful verification drops leftover legacy
+  // SHA-256 recovery hashes in the same save. A user left with no codes
+  // regenerates once through the TOTP-gated recovery-codes action.
+  if (record.recoveryHashes.some(isLegacyRecoveryHash)) record.recoveryHashes = record.recoveryHashes.filter(entry => !isLegacyRecoveryHash(entry));
   if (action === 'disable') { Object.assign(record, cleared); await save('mfa.disabled'); return response(200, {data: publicMfaStatus(userId, record)}); }
   if (action === 'enable' || action === 'recovery-codes') {
     if (action === 'enable') { record.enabled = true; record.secret = record.pendingSecret; record.pendingSecret = null; }
