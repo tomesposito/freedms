@@ -82,3 +82,29 @@ test('lambda.ts wires module-scope shared buckets and keeps per-request billing 
   assert.ok(lambda.indexOf('stripe: await loadBilling()') > handlerStart, 'loadBilling must be called inside the exported handler, not at module load');
   assert.ok(lambda.indexOf('const hostedRateLimitBuckets') < handlerStart, 'shared buckets must be module scope, before the handler');
 });
+
+test('dealer-site lead POSTs share a tenant ceiling across processes, IPs and forms for one minute', async () => {
+  const {repositories} = await setup();
+  const freshProcess = (now = start) => createHandler(repositories, {decode: async () => { throw new Error('Offline only'); }}, () => now,
+    undefined, undefined, undefined, undefined, {hosted: true, rateLimitBuckets: {dealerSite: new Map(), publicInventory: new Map()}});
+  const body = new URLSearchParams({name: 'Shopper', contact: 'shopper@example.com', message: 'Hello'}).toString();
+  const contact = {path: '/public/A/site/contact', method: 'POST', body, sourceIp: '203.0.113.9'};
+  assert.equal((await freshProcess()({...contact, method: 'GET', body: undefined})).statusCode, 200);
+  for (let process = 0; process < 10; process++) {
+    const handle = freshProcess();
+    for (let i = 0; i < 10; i++) assert.equal((await handle(contact)).statusCode, 200);
+  }
+  const repo = repositories.forTenant('A');
+  assert.equal((await repo.crmList('lead')).length, 100);
+  for (const page of ['contact', 'vehicles/V1', 'chat/lead']) {
+    const blocked = await freshProcess()({...contact, path: `/public/A/site/${page}`, sourceIp: '203.0.113.10'});
+    assert.equal(blocked.statusCode, 429, page);
+    assert.equal(JSON.parse(blocked.body).error.code, 'RATE_LIMITED');
+  }
+  assert.equal((await repo.crmList('lead')).length, 100);
+  assert.equal(await repo.consumeSiteChatAttempt(Math.floor(start.getTime() / 60000), 1), true);
+  assert.equal((await freshProcess()({...contact, path: '/public/B/site/contact'})).statusCode, 200);
+  assert.equal((await repositories.forTenant('B').crmList('lead')).length, 1);
+  assert.equal((await freshProcess(new Date(start.getTime() + 60000))(contact)).statusCode, 200);
+  assert.equal((await repo.crmList('lead')).length, 101);
+});

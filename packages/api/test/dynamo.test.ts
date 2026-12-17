@@ -597,7 +597,10 @@ test('live status indexes bound hosted reads as sold history grows and stays in 
   assert.ok(queries.every(q => q.input.ExpressionAttributeValues?.[':prefix'].startsWith('STATUS#')));
 });
 
-test('Dynamo site chat rate counter retries contention and isolates tenants and windows', async () => {
+for (const [kind, consume, prefix] of [
+  ['chat', 'consumeSiteChatAttempt', 'SITECHATRATE'],
+  ['lead', 'consumeSiteLeadAttempt', 'SITELEADRATE'],
+] as const) test(`Dynamo site ${kind} rate counter retries contention and isolates tenants and windows`, async () => {
   const stored = new Map<string, {bucket: number; count: number}>();
   let collide = true;
   const client = {send: async (command: GetCommand | TransactWriteCommand) => {
@@ -609,7 +612,7 @@ test('Dynamo site chat rate counter retries contention and isolates tenants and 
     assert.equal(command.input.TransactItems?.length, 1);
     const put = command.input.TransactItems![0].Put!;
     const {PK, SK, data} = put.Item!;
-    assert.equal(SK, `SITECHATRATE#${data.bucket}`);
+    assert.equal(SK, `${prefix}#${data.bucket}`);
     const key = `${PK}/${SK}`;
     const old = stored.get(key);
     assert.equal(put.ConditionExpression, old ? '#d.#b = :b AND #d.#c = :c' : 'attribute_not_exists(PK)');
@@ -624,13 +627,13 @@ test('Dynamo site chat rate counter retries contention and isolates tenants and 
   }} as unknown as DynamoDBDocumentClient;
   const repositories = new DynamoRepositories('table', client);
   const repo = repositories.forTenant('A');
-  assert.equal(await repo.consumeSiteChatAttempt(1, 2), true);
-  assert.equal(await repo.consumeSiteChatAttempt(1, 2), false);
-  assert.equal(await repo.consumeSiteChatAttempt(2, 2), true);
-  assert.equal(await repositories.forTenant('B').consumeSiteChatAttempt(1, 2), true);
+  assert.equal(await repo[consume](1, 2), true);
+  assert.equal(await repo[consume](1, 2), false);
+  assert.equal(await repo[consume](2, 2), true);
+  assert.equal(await repositories.forTenant('B')[consume](1, 2), true);
   assert.deepEqual([...stored], [
-    ['TENANT#A/SITECHATRATE#1', {bucket: 1, count: 2}],
-    ['TENANT#A/SITECHATRATE#2', {bucket: 2, count: 1}],
-    ['TENANT#B/SITECHATRATE#1', {bucket: 1, count: 1}],
+    [`TENANT#A/${prefix}#1`, {bucket: 1, count: 2}],
+    [`TENANT#A/${prefix}#2`, {bucket: 2, count: 1}],
+    [`TENANT#B/${prefix}#1`, {bucket: 1, count: 1}],
   ]);
 });

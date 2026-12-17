@@ -86,6 +86,9 @@ function leadForm(action: string, dealer: string, success: boolean, error: strin
   if (success) return '<div class="lead success" role="status">Thank you. Your message has been sent to the store. We will reply during open hours.</div>';
   return `<form class="lead" action="${e(action)}" method="post"><h2>Get in touch</h2>${error ? `<p class="error" role="alert">${e(error)}</p>` : ''}<label>Your name<input name="name" autocomplete="name" required maxlength="200" value="${e(values.name ?? '')}"></label><label>Phone or email<input name="contact" required maxlength="254" value="${e(values.contact ?? '')}"></label><label>Message<textarea name="message" rows="3" maxlength="2000">${e(values.message ?? '')}</textarea></label><button class="btn">Send to ${e(dealer)}</button><p class="note">Goes straight to the store. We reply during open hours.</p></form>`;
 }
+// Above the 10/min per-IP cap so shoppers are unaffected while floods across IPs or processes are bounded.
+const SITE_LEADS_PER_TENANT_PER_MINUTE = 100;
+
 export type RateLimitBuckets = Map<string, {start: number; count: number}>;
 export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps, buckets: RateLimitBuckets = new Map()) {
   // Best effort per-process fixed windows, like the public inventory surface.
@@ -140,8 +143,13 @@ export function createDealerSiteHandler(photoBase = '', chatDeps?: SiteChatDeps,
       // dealer's credit pool cannot be drained by spreading across addresses.
       hit(`${tenantId}:${ip}:chat`, 20);
       if (!await repo.consumeSiteChatAttempt(Math.floor(time / 60000), 200)) throw new ApiError(429, 'RATE_LIMITED', 'Too many requests. Try again later.');
-    } else if (page === 'chat/lead') hit(`${tenantId}:${ip}:lead`, 10);
-    else hit(`${tenantId}:${ip}:${method}`, method === 'POST' ? 10 : 120);
+    } else {
+      if (page === 'chat/lead') hit(`${tenantId}:${ip}:lead`, 10);
+      else hit(`${tenantId}:${ip}:${method}`, method === 'POST' ? 10 : 120);
+      if (method === 'POST' && !await repo.consumeSiteLeadAttempt(Math.floor(time / 60000), SITE_LEADS_PER_TENANT_PER_MINUTE)) {
+        throw new ApiError(429, 'RATE_LIMITED', 'Too many requests. Try again later.');
+      }
+    }
     const query = {...request.query ?? {}}; onlyKeys(query, page === 'inventory' ? ['q', 'make', 'under', 'sort', 'store'] : vehicleId ? ['store'] : []);
     // #212: Google Vehicle Ads appends ?store={store_code} to every feed link
     // and substitutes a real code before the click. The value names the
