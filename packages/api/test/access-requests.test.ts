@@ -320,7 +320,17 @@ test('unconfigured Turnstile is never invoked and preserves storage and notifica
 
 test('Turnstile sends form-encoded credentials via injectable fetch and fails closed', async () => {
   for (const [reply, expected] of [
-    [{success: true}, true], [{success: false}, false], [{success: 'true'}, false], [{}, false], [null, false]
+    [{success: true, hostname: 'freedms.co'}, true],
+    [{success: true, hostname: 'app.freedms.co'}, true],
+    [{success: true, hostname: 'FREEDMS.CO'}, true],
+    [{success: true, hostname: 'freedms.co.'}, true],
+    [{success: true, hostname: 'evil.example.com'}, false],
+    [{success: true, hostname: 'notfreedms.co'}, false],
+    [{success: true, hostname: 'freedms.co.evil.example.com'}, false],
+    [{success: true}, false],
+    [{success: true, hostname: ''}, false],
+    [{success: true, hostname: 42}, false],
+    [{success: false, hostname: 'freedms.co'}, false], [{success: 'true', hostname: 'freedms.co'}, false], [{}, false], [null, false]
   ] as const) {
     const verifier = turnstileVerifierFromEnv({TURNSTILE_SECRET: ' test-secret '}, async (url, options) => {
       assert.equal(url, 'https://challenges.cloudflare.com/turnstile/v0/siteverify');
@@ -334,7 +344,7 @@ test('Turnstile sends form-encoded credentials via injectable fetch and fails cl
   }
   for (const fetchRequest of [
     async () => { throw Error('Network failure'); },
-    async () => new Response('{"success":true}', {status: 503}),
+    async () => new Response('{"success":true,"hostname":"freedms.co"}', {status: 503}),
     async () => new Response('invalid json')
   ]) {
     const verifier = turnstileVerifierFromEnv({TURNSTILE_SECRET: 'test-secret'}, fetchRequest);
@@ -344,4 +354,16 @@ test('Turnstile sends form-encoded credentials via injectable fetch and fails cl
     assert.deepEqual(await repo.accessRequests(), []);
     assert.deepEqual(sent, []);
   }
+});
+
+test('Turnstile expected hostnames can be overridden with TURNSTILE_HOSTNAMES', async () => {
+  const reply = (hostname: string) => async () => new Response(JSON.stringify({success: true, hostname}));
+  const custom = turnstileVerifierFromEnv({TURNSTILE_SECRET: 'test-secret', TURNSTILE_HOSTNAMES: 'dealer.example, other.example'}, reply('www.dealer.example'));
+  assert.equal(await custom.verify('token'), true);
+  const customSecond = turnstileVerifierFromEnv({TURNSTILE_SECRET: 'test-secret', TURNSTILE_HOSTNAMES: ' dealer.example , Other.Example. '}, reply('OTHER.example'));
+  assert.equal(await customSecond.verify('token'), true);
+  const customMiss = turnstileVerifierFromEnv({TURNSTILE_SECRET: 'test-secret', TURNSTILE_HOSTNAMES: 'dealer.example'}, reply('freedms.co'));
+  assert.equal(await customMiss.verify('token'), false);
+  const blank = turnstileVerifierFromEnv({TURNSTILE_SECRET: 'test-secret', TURNSTILE_HOSTNAMES: ' , '}, reply('freedms.co'));
+  assert.equal(await blank.verify('token'), true);
 });

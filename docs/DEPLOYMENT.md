@@ -198,6 +198,12 @@ with the usual release environment). Set the matching secret in the stack parame
 `TurnstileSecret`, which supplies `TURNSTILE_SECRET` to the API. The secret is
 `NoEcho` and must never go in the site build.
 
+The API also binds each successful verification to the hostname Cloudflare
+reports: it must be `freedms.co` or a subdomain of it. Set the optional
+`TURNSTILE_HOSTNAMES` environment variable (comma-separated domains, subdomains
+included) only if the widget serves other domains; it replaces the default
+list, so include `freedms.co` in it if that domain must keep working.
+
 Both settings are optional. With neither set, the form retains honeypot-only
 protection; without a site key the packager removes the widget and script.
 Without the secret the API does not require a challenge. If the site key is unset
