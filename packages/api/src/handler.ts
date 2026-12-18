@@ -36,7 +36,7 @@ import { accounting } from './accounting.js';
 import { fiProducts } from './fi.js';
 import { documentControls } from './documents.js';
 import { mfa } from './mfa.js';
-import { dispatchWebhooks, scheduleWebhookDispatch, fetchWebhookSender, hostedWebhookSender, guardHostedWebhookSender, webhooks, type WebhookSender } from './webhooks.js';
+import { dispatchWebhooks, scheduleWebhookDispatch, hostedWebhookSender, publicWebhookSender, guardWebhookSender, webhooks, type WebhookSender } from './webhooks.js';
 import { feeds } from './feed.js';
 import { inventoryImport } from './import.js';
 import { migrationImport } from './migration.js';
@@ -78,7 +78,7 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
   const publicBase = publicBaseUrl(options.appBaseUrl);
   const publicInventory = createPublicInventoryHandler(documents, photoBase, publicBase, options.rateLimitBuckets?.publicInventory);
   const dealerSite = createDealerSiteHandler(photoBase, {provider: options.assistantProvider ?? new UnconfiguredAssistantProvider(), seedLocalPlan: options.assistantSeedLocalPlan === true && !options.hosted}, options.rateLimitBuckets?.dealerSite);
-  const sender = options.hosted ? guardHostedWebhookSender(webhookSender ?? hostedWebhookSender()) : webhookSender ?? fetchWebhookSender;
+  const sender = guardWebhookSender(webhookSender ?? (options.hosted ? hostedWebhookSender() : publicWebhookSender()), options.hosted === true);
   const postCommit = async (repo: TenantRepository, defer = false) => {
     try {
       // Mutations already committed their outbox atomically. Dispatch claims deliveries

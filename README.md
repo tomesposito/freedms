@@ -1239,7 +1239,12 @@ list responses and delivery logs omit it. Local memory is cleared on API restart
 | POST | `/webhooks/dispatch` | `{}`; returns `{created, delivered, failed}` counts after draining all pending deliveries |
 
 Bodies are limited to 4096 bytes. URLs require HTTPS, except HTTP loopback
-receivers (`localhost`, `127.0.0.1`, `[::1]`); credentials in URLs are rejected.
+receivers (`localhost`, `127.0.0.1`, `[::1]`) in this local, non-hosted mode;
+credentials in URLs are rejected.
+In every mode, non-loopback destinations must be public addresses: private,
+link-local (including cloud metadata), and other special-use IP literals are
+rejected at endpoint writes and again at dispatch, and public hostnames are
+delivered only to the DNS answer that passed the same public-address check.
 Subscriptions must be nonempty, distinct values from the returned event list.
 Endpoint writes emit metadata-only `webhook.created` / `webhook.updated` events;
 these configuration events are never subscribable or dispatched.

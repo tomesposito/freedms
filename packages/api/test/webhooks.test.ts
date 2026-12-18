@@ -13,7 +13,7 @@ import { MemoryRepositories } from '../src/memory.js';
 import { DynamoRepositories } from '../src/dynamo.js';
 import { createHandler } from '../src/handler.js';
 import { LocalTokens } from '../src/auth.js';
-import { drainWebhooks, dispatchWebhooks, fetchWebhookSender, hostedWebhookSender, MAX_DELIVERIES_PER_PASS, scheduleWebhookDispatch, type WebhookSender } from '../src/webhooks.js';
+import { drainWebhooks, dispatchWebhooks, fetchWebhookSender, hostedWebhookSender, publicWebhookSender, MAX_DELIVERIES_PER_PASS, scheduleWebhookDispatch, type WebhookSender } from '../src/webhooks.js';
 const now = new Date('2026-10-22T12:00:00Z');
 const date = now.toISOString();
 const input = {mileage: null, stockNumber: 'S2', vin: '1HGCM82633A004352', year: 2003, make: 'Honda', model: 'Accord', trim: 'EX', status: 'available', listPrice: 1234567, cost: 990000, reconCosts: [], notes: 'Private note', dateStocked: '2026-10-01', location: 'Lot'};
@@ -310,6 +310,91 @@ test('hosted create and update reject non-public destinations after URL normaliz
   }
   for (const url of ['https://8.8.8.8/hook', 'https://[2606:4700:4700::1111]/hook', 'https://[::ffff:8.8.8.8]/hook']) assert.equal((await endpoint('A', url)).status, 201, url);
   for (const host of ['0x7f.0.0.1', '2130706433', '0177.0.0.1']) assert.equal(new URL(`https://${host}`).hostname, '127.0.0.1');
+});
+
+// #317: the public-address checks run in non-hosted mode too. Only the
+// loopback local receiver is exempt; the encoded loopback forms in
+// blockedHostedUrls normalize to 127.0.0.1, so they are that same receiver.
+const blockedNonHostedUrls = [
+  'https://10.0.0.5/hook', 'https://172.16.0.9/hook', 'https://192.168.1.1/hook', 'https://192.168.1.10/hook',
+  'https://169.254.169.254/latest', 'https://169.254.169.254/latest/meta-data', 'https://[fe80::1]/hook',
+  'https://[fc00::1]/hook', 'https://0.0.0.0/hook', 'https://100.64.0.1/hook',
+  'https://192.0.0.1/hook', 'https://192.0.2.1/hook', 'https://198.51.100.1/hook',
+  'https://203.0.113.1/hook', 'https://198.18.0.1/hook', 'https://198.19.255.255/hook',
+  'https://240.0.0.1/hook', 'https://224.0.0.1/hook', 'https://192.88.99.1/hook',
+  'https://[::]/hook', 'https://[ff02::1]/hook', 'https://[2001:db8::1]/hook',
+  'https://[::ffff:127.0.0.1]/hook', 'https://[::ffff:192.168.1.1]/hook',
+  'http://example.invalid/hook', 'http://10.0.0.5/hook'
+];
+test('non-hosted create and update reject non-public destinations, loopback receiver exempt', async () => {
+  const {call, endpoint} = await setup();
+  const record = (await endpoint('A', 'https://example.invalid/hook')).data;
+  assert.ok(record.id);
+  for (const url of blockedNonHostedUrls) {
+    assert.equal((await endpoint('A', url)).status, 400, url);
+    assert.equal((await call(`/webhooks/endpoints/${record.id}`, 'PUT', {version: 1, url})).status, 400, url);
+  }
+  for (const url of ['https://example.invalid/hook', 'https://8.8.8.8/hook', 'https://[2606:4700:4700::1111]/hook', 'http://127.0.0.1:1234/hook', 'http://localhost/hook', 'https://localhost/hook', 'http://[::1]/hook']) assert.equal((await endpoint('A', url)).status, 201, url);
+});
+
+test('non-hosted stored private endpoints never reach even an injected sender on automatic or manual dispatch', async () => {
+  for (const manual of [false, true]) {
+    let calls = 0;
+    const {repositories, endpoint, add, call} = await setup(async () => { calls++; return {status: 204}; });
+    if (manual) await add();
+    const record = (await endpoint('A', 'https://example.invalid/hook')).data;
+    const repo = repositories.forTenant('A');
+    await repo.saveWebhookEndpoint({...record, url: 'https://169.254.169.254/latest/meta-data', version: 2}, 1, event('A', 'unsafe-update', 'webhook.updated', record.id, 2));
+    if (manual) await call('/webhooks/dispatch', 'POST'); else await add();
+    await waitFor(async () => (await repo.webhookDeliveries()).length === 1);
+    assert.equal(calls, 0); assert.equal((await repo.webhookDeliveries())[0].lastError, 'Network or timeout failure');
+  }
+});
+
+test('default non-hosted sender pins public DNS answers and never connects to non-public ones', async () => {
+  const init = {headers: {}, body: '{}'};
+  for (const answers of [[{address: '10.0.0.5', family: 4}], [{address: '8.8.8.8', family: 4}, {address: '169.254.169.254', family: 4}], []]) {
+    let connections = 0;
+    const sender = publicWebhookSender({resolve: async () => answers, request: fakeHttps(204, () => { connections++; })});
+    await assert.rejects(sender('https://example.invalid/hook', init));
+    assert.equal(connections, 0);
+  }
+  let resolutions = 0, connections = 0;
+  const sender = publicWebhookSender({
+    resolve: async hostname => { assert.equal(hostname, 'example.invalid'); resolutions++; return [{address: '8.8.8.8', family: 4}]; },
+    request: fakeHttps(204, (_url, options) => {
+      connections++;
+      const lookup = options.lookup!;
+      lookup('example.invalid', {}, (error, address, family) => { assert.equal(error, null); assert.equal(address, '8.8.8.8'); assert.equal(family, 4); });
+    })
+  });
+  assert.deepEqual(await sender('https://example.invalid/hook', init), {status: 204});
+  assert.equal(resolutions, 1); assert.equal(connections, 1);
+  // Loopback local receivers bypass DNS pinning entirely (plain fetch path).
+  let loopbackResolutions = 0;
+  const loopback = publicWebhookSender({resolve: async () => { loopbackResolutions++; return [{address: '8.8.8.8', family: 4}]; }, request: fakeHttps(204, () => assert.fail('No pinned connection for loopback'))});
+  await assert.rejects(loopback('http://127.0.0.1:1/hook', init));
+  assert.equal(loopbackResolutions, 0);
+});
+
+test('default non-hosted sender delivers to a real loopback receiver', async t => {
+  const bodies: string[] = [];
+  const server = createServer(async (req, res) => { let body = ''; for await (const chunk of req) body += chunk; bodies.push(body); res.writeHead(204); res.end(); });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>((resolve, reject) => { server.close(error => error ? reject(error) : resolve()); server.closeAllConnections(); }));
+  const repositories = new MemoryRepositories();
+  await repositories.forTenant('A').provision({id: 'A', name: 'A', createdAt: date}, {id: 'user', name: 'Test'}, {tenantId: 'A', userId: 'user', role: 'admin', active: true}, event('A', 'provision', 'tenant.created', 'A'));
+  const handler = createHandler(repositories, {decode: async () => { throw Error('No network'); }}, () => now, undefined, undefined, undefined, undefined, {});
+  const tokens = new LocalTokens('test-secret-must-be-at-least-32-characters', () => now.getTime());
+  const call = async (path: string, method = 'GET', body: unknown = {}) => {
+    const result = await handler({path, method, body: JSON.stringify(body), claims: tokens.verify(tokens.issue('user', 'A'))});
+    return {status: result.statusCode, ...JSON.parse(result.body)};
+  };
+  const created = await call('/webhooks/endpoints', 'POST', {url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/hook`, eventTypes: ['vehicle.created']});
+  assert.equal(created.status, 201);
+  assert.equal((await call('/vehicles', 'POST', input)).status, 201);
+  await waitFor(async () => (await call('/webhooks/deliveries')).data[0]?.status === 'delivered');
+  assert.equal(bodies.length, 1);
 });
 
 function fakeHttps(status: number, inspect: (url: URL, options: import('node:https').RequestOptions, body: string) => void): typeof httpsRequest {

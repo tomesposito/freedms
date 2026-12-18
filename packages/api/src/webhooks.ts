@@ -81,9 +81,22 @@ export function hostedWebhookSender(dependencies: {
   };
 }
 
+/** The default non-hosted sender: loopback local receivers keep plain fetch;
+ * every other destination goes through the DNS-checking, address-pinning
+ * sender, so a public name that resolves to a private address never connects. */
+export function publicWebhookSender(dependencies: {
+  resolve?: (hostname: string) => Promise<{address: string; family: number}[]>;
+  request?: typeof httpsRequest;
+} = {}): WebhookSender {
+  const pinned = hostedWebhookSender(dependencies);
+  return async (url, init) => loopbackReceiver(new URL(url)) ? fetchWebhookSender(url, init) : pinned(url, init);
+}
 /** Apply URL policy even to stored endpoints and caller-supplied senders. */
+export function guardWebhookSender(sender: WebhookSender, hosted = false): WebhookSender {
+  return async (url, init) => sender(endpointUrl(url, hosted), init);
+}
 export function guardHostedWebhookSender(sender: WebhookSender): WebhookSender {
-  return async (url, init) => sender(endpointUrl(url, true), init);
+  return guardWebhookSender(sender, true);
 }
 export const MAX_ATTEMPTS = 3;
 export const MAX_DELIVERIES_PER_PASS = 25;
@@ -205,12 +218,23 @@ export async function drainWebhooks(repositories: RepositoryFactory, sender: Web
   return summary;
 }
 function publicEndpoint({secret: _secret, ...record}: WebhookEndpoint): PublicWebhookEndpoint { return record; }
+/** Loopback destinations are the local-receiver carve-out: a self-hosted
+ * dealer's own machine. Private LAN, link-local and metadata addresses are
+ * not loopback and never qualify. */
+function loopbackReceiver(url: URL): boolean {
+  const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  return hostname === 'localhost' || hostname.endsWith('.localhost') || hostname === '::1' || (isIP(hostname) === 4 && hostname.startsWith('127.'));
+}
 function endpointUrl(value: unknown, hosted = false): string {
   if (typeof value !== 'string' || !value.trim()) throw invalid('A webhook URL is required.');
   let url: URL;
   try { url = new URL(value); } catch { throw invalid('Invalid webhook URL.'); }
-  if (url.username || url.password || (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) throw invalid('Use HTTPS, or HTTP with a local receiver, without URL credentials.');
-  if (hosted) {
+  const loopback = loopbackReceiver(url);
+  if (url.username || url.password) throw invalid('Use HTTPS, or HTTP with a local receiver, without URL credentials.');
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && !hosted && loopback)) throw invalid(hosted ? 'Use a public HTTPS webhook URL without URL credentials.' : 'Use HTTPS, or HTTP with a local receiver, without URL credentials.');
+  // The public-address checks run in every mode (#317): only the loopback
+  // local receiver above is exempt, and only when not hosted.
+  if (hosted || !loopback) {
     const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
     if (url.protocol !== 'https:' || hostname === 'localhost' || hostname.endsWith('.localhost') || (isIP(hostname) && !publicAddress(hostname))) throw invalid('Use a public HTTPS webhook URL without URL credentials.');
   }
