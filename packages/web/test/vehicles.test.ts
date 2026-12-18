@@ -101,7 +101,7 @@ test('fetchAllVehicles checks the next page when the last populated page is full
 
 test('vehicle detail and form expose the saved listing description (#266)', async () => {
   const {readFileSync} = await import('node:fs');
-  const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
+  const main = readFileSync(new URL('../src/inventory.ts', import.meta.url), 'utf8');
   // Detail: rendered in the Vehicle details list, escaped through e(), with an empty-state fallback.
   assert.match(main, /<dt>Listing description<\/dt><dd class="notes">\$\{e\(v\.listingDescription\) \|\| 'No listing description saved\.'\}<\/dd>/);
   // Form: labeled textarea carrying the API's 5,000-character limit, prefilled from the vehicle.

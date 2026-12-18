@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
 import {
   PWA_CACHE_NAME,
   PWA_CACHE_VERSION,
@@ -24,6 +26,34 @@ import { installOfferHtml, iosInstallGuideHtml } from '../src/install.js';
 const webRoot = new URL('../', import.meta.url);
 const publicFile = (name: string) => new URL(`public/${name}`, webRoot);
 const readPublic = (name: string) => readFileSync(publicFile(name), 'utf8');
+
+test('sign-in defers signed-in screens and the workspace includes offline lead entry', async () => {
+  // Follow transitive imports too. A shared formatter can accidentally pull
+  // an entire screen back into the shell.
+  const {metafile} = await build({
+    absWorkingDir: fileURLToPath(webRoot), entryPoints: ['src/main.ts'],
+    bundle: true, format: 'esm', packages: 'external', outdir: 'dist',
+    write: false, metafile: true,
+  });
+  function staticImports(entry: string) {
+    const paths = new Set([entry]);
+    for (const path of paths) {
+      for (const dependency of metafile.inputs[path]?.imports ?? []) {
+        if (dependency.kind !== 'dynamic-import') paths.add(dependency.path);
+      }
+    }
+    return paths;
+  }
+  const login = staticImports('src/main.ts');
+  assert.ok(login.has('amazon-cognito-identity-js'));
+  for (const path of ['src/workspace.ts', 'src/assistant.ts', 'src/inventory.ts', 'src/lead-entry.ts', 'src/crm.ts',
+    'src/service.ts', 'src/accounting.ts', 'echarts/core', 'qrcode-generator', '@zxing/browser', '@zxing/library']) {
+    assert.ok(!login.has(path), `${path} must stay out of the sign-in bundle`);
+  }
+  const workspace = staticImports('src/workspace.ts');
+  assert.ok(workspace.has('src/lead-entry.ts'));
+  assert.ok(!workspace.has('src/crm.ts'));
+});
 
 function pngSize(name: string): {width: number; height: number} {
   const bytes = readFileSync(publicFile(name));

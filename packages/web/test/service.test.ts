@@ -29,7 +29,7 @@ test('Service navigation, history sections and form route are wired into vehicle
   assert.ok(sidebarNavigation(true).includes('href="#/deals" title="Deals"'));
   assert.ok(sidebarNavigation(true).includes('href="#/service" title="Service"'));
   assert.ok(sidebarNavigation(true).includes('href="#/accounting" title="Accounting"'));
-  for (const [source,scope] of [[main,'vehicleId'],[crm,'customerId']]) { assert.ok(source.includes(`/service/repair-orders?${scope}=`)); assert.match(source,/<h2>Service history<\/h2>\$\{serviceHistoryHtml\(serviceHistory\)\}/); }
+  for (const [source,scope] of [[read('inventory'),'vehicleId'],[crm,'customerId']]) { assert.ok(source.includes(`/service/repair-orders?${scope}=`)); assert.match(source,/<h2>Service history<\/h2>\$\{serviceHistoryHtml\(serviceHistory\)\}/); }
   assert.match(main,/serviceRoute\(parts/); assert.match(service,/repair-orders\/new\/\$\{encodeURIComponent\(a.id\)\}/); assert.doesNotMatch(service.slice(service.indexOf("if (parts[1] === 'history'")),/disabled/);
 });
 
