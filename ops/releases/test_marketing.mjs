@@ -158,7 +158,27 @@ const template = readFileSync('infra/template.yaml', 'utf8');
 const code = template.split('      FunctionCode: !Sub |\n')[1].split('\n  WebAcl:')[0]
   .replaceAll('${RootDomain}', 'freedms.co');
 const handler = runInNewContext(code + '\nhandler;');
-const route = (host, uri, method = 'GET') => handler({request: {headers: {host: {value: host}}, uri, method}});
+const route = (host, uri, method = 'GET', querystring = {}) =>
+  handler({request: {headers: {host: {value: host}}, uri, method, querystring}});
+
+test('www redirects only navigation to the HTTPS apex before app or API routing', () => {
+  for (const method of ['GET', 'HEAD']) {
+    for (const path of ['/', '/switching.html', '/unknown', '/api/session', '/login', '//example.org/a']) {
+      const response = route('www.freedms.co', path, method);
+      assert.equal(response.statusCode, 301);
+      assert.equal(response.headers.location.value, 'https://freedms.co' + path);
+    }
+  }
+  const response = route('www.freedms.co', '/guide%20one', 'GET', {
+    tag: {value: 'a%2Bb', multiValue: [{value: 'a%2Bb'}, {value: 'c%26d'}]},
+    'ref%20id': {value: 'one+two'}, empty: {value: ''},
+  });
+  assert.equal(response.headers.location.value, 'https://freedms.co/guide%20one?tag=a%2Bb&tag=c%26d&ref%20id=one+two&empty=');
+  for (const method of ['POST', 'PUT', 'DELETE']) {
+    assert.equal(route('www.freedms.co', '/api/access-requests', method).statusCode, 405);
+  }
+  assert.equal(route('www.freedms.co.example.org', '/').statusCode, 404);
+});
 
 test('apex routes to marketing objects without sharing the app asset cache keys', () => {
   for (const path of ['/', '/index.html']) assert.equal(route('freedms.co', path).uri, '/marketing/index.html');

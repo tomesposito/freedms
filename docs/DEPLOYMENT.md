@@ -8,6 +8,15 @@ subscription. The application frontend uses `/api`; CloudFront
 removes that prefix and adds a private origin header. Lambda rejects direct
 origin traffic without that credential. API responses are never cached.
 
+The same distribution redirects HTTPS `www.<RootDomain>` GET and HEAD requests
+to the apex with a 301, preserving the path and query values. HTTP first upgrades
+to HTTPS. For an existing pilot, update the certificate, aliases and viewer
+function first. Verify that ACM issued the certificate for all three names and
+CloudFront finished deploying before publishing the `www` CNAME in `SiteDns`.
+Check a guide URL with repeated query parameters and both existing hosts.
+Keep the previous certificate until rollback checks are complete. Review unused
+retained certificates after the rollback window.
+
 The pilot launched at `https://app.freedms.co/` on October 25, 2026. The marketing
 site is published at `https://freedms.co/`. CloudFormation completed successfully and the CloudFront Free
 subscription was verified active with this distribution, WAF, and DNS zone.
