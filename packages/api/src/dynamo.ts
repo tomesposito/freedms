@@ -718,6 +718,7 @@ export class DynamoRepositories implements RepositoryFactory {
         return consumeSiteAttempt(`PUBLICREADRATE#${source}#${bucket}`, bucket, limit);
       },
       consumeSiteLeadAttempt: (bucket, limit) => consumeSiteAttempt(`SITELEADRATE#${bucket}`, bucket, limit),
+      consumeAdfIntakeAttempt: (bucket, limit) => consumeSiteAttempt(`ADFRATE#${bucket}`, bucket, limit),
       accessRequest: email => get<AccessRequest>(`ACCESSREQUEST#${email.toLowerCase()}`),
       accessRequests: () => listRows<AccessRequest>('ACCESSREQUEST#'),
       saveAccessRequest: async (record, expectedVersion) => {

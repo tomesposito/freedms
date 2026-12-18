@@ -12,12 +12,13 @@ const customer: CustomerInput = {name: 'Jamie Rivera', phone: '5551234567', emai
 async function setup(role: 'admin' | 'staff' = 'admin', active = true) {
   const repositories = new MemoryRepositories(); const tokens = new LocalTokens('crm-test-secret-at-least-32-characters', () => now.getTime());
   for (const tenantId of ['A', 'B']) await repositories.forTenant(tenantId).provision({id: tenantId, name: tenantId, createdAt: now.toISOString()}, {id: `user${tenantId}`, name: `User ${tenantId}`}, {tenantId, userId: `user${tenantId}`, role, active}, {id: 'provision', tenantId, actorId: `user${tenantId}`, aggregateId: tenantId, aggregateVersion: 1, type: 'tenant.created', occurredAt: now.toISOString(), deliveryStatus: 'pending'});
-  const handler = createHandler(repositories, {decode: async () => { throw new Error('No network'); }}, () => now);
+  const freshHandler = (time = now) => createHandler(repositories, {decode: async () => { throw new Error('No network'); }}, () => time);
+  const handler = freshHandler();
   const call = async (tenant: string, method = 'GET', path = '/leads', body?: unknown, query?: ApiRequest['query']) => {
     const result = await handler({method, path, body: body === undefined ? undefined : JSON.stringify(body), query, claims: tokens.verify(tokens.issue(`user${tenant}`, tenant))});
     return {status: result.statusCode, ...JSON.parse(result.body)};
   };
-  const intake = async (token: string, xml: string, query?: ApiRequest['query']) => { const r = await handler({method: 'POST', path: '/intake/adf', intakeToken: token, body: xml, query}); return {status: r.statusCode, ...JSON.parse(r.body)}; };
+  const intake = async (token: string, xml: string, query?: ApiRequest['query'], time = now) => { const r = await freshHandler(time)({method: 'POST', path: '/intake/adf', intakeToken: token, body: xml, query}); return {status: r.statusCode, ...JSON.parse(r.body)}; };
   const makeLead = async (tenant = 'A', overrides = {}) => (await call(tenant, 'POST', '/leads', {customer, source: 'walk-in', ...overrides})).data.lead as Lead;
   return {repositories, handler, call, intake, makeLead};
 }
@@ -104,9 +105,95 @@ test('intake authenticates independently, resolves only token tenant, links inve
   assert.equal((await intake(`A.${tokenB.split('.')[1]}`, fixture('website'))).status, 401);
   const second = await intake(tokenB, fixture('website')); assert.equal(second.data.lead.tenantId, 'B'); assert.equal(second.data.lead.vehicleId, null);
   assert.equal(repositories.eventsForTest('A').length, before);
-  await call('A', 'POST', '/intake-token', {}); assert.equal((await intake(tokenA, fixture('website'))).status, 401);
+  assert.notEqual(second.data.lead.id, first.data.lead.id);
+  const rotated = (await call('A', 'POST', '/intake-token', {})).data;
+  assert.equal(rotated.expiresAt, '2027-01-17T12:00:00.000Z');
+  assert.equal((await repositories.forTenant('A').crmGet('intake', 'token'))?.expiresAt, rotated.expiresAt);
+  assert.equal((await intake(tokenA, fixture('website'))).status, 401);
+  const stockOnly = await intake(rotated.token, fixture('website').replace('<vin>1HGCM82633A004352</vin>', ''));
+  assert.equal(stockOnly.status, 201);
+  assert.equal(stockOnly.data.lead.vehicleId, v.id);
   assert.equal((await call('A', 'GET', '/intake-token')).status, 404);
 });
+test('ADF expiry and legacy updatedAt cutoffs give the same 401 as a wrong secret', async () => {
+  const {call, intake, repositories} = await setup();
+  const {token, expiresAt} = (await call('A', 'POST', '/intake-token', {})).data;
+  const body = fixture('website');
+  const wrong = await intake('A.' + '0'.repeat(64), body);
+  assert.equal(wrong.status, 401);
+  assert.equal(wrong.error.code, 'INTAKE_UNAUTHORIZED');
+  const expiry = Date.parse(expiresAt);
+  assert.deepEqual(await intake(token, body, undefined, new Date(expiry)), wrong);
+  assert.deepEqual(await intake(token, body, undefined, new Date(expiry + 1)), wrong);
+
+  const repo = repositories.forTenant('A');
+  const credential = await repo.crmGet('intake', 'token');
+  assert.ok(credential);
+  delete credential.expiresAt;
+  const updatedAt = new Date(now.getTime() + 86400000).toISOString();
+  await repo.crmWrite([{record: {...credential, updatedAt, version: 2}, expectedVersion: 1, event: {
+    id: 'legacy', tenantId: 'A', actorId: 'userA', aggregateId: 'token', aggregateVersion: 2,
+    type: 'intake.updated', occurredAt: updatedAt, deliveryStatus: 'pending'
+  }}]);
+  const legacyExpiry = expiry + 86400000;
+  assert.equal((await intake(token, body, undefined, new Date(legacyExpiry - 1))).status, 201);
+  assert.deepEqual(await intake(token, body, undefined, new Date(legacyExpiry)), wrong);
+  assert.deepEqual(await intake(token, body, undefined, new Date(legacyExpiry + 1)), wrong);
+});
+
+test('15 identical ADF submissions return one lead with one customer and no replay events', async () => {
+  const {call, intake, repositories} = await setup();
+  const {token} = (await call('A', 'POST', '/intake-token', {})).data;
+  const body = fixture('website');
+  const first = await intake(token, body);
+  assert.equal(first.status, 201);
+  assert.equal(first.data.captureId, '24293e9f-e120-857d-aa52-1313e798875d');
+  const events = repositories.eventsForTest('A').length;
+  for (let i = 1; i < 15; i++) {
+    const replay = await intake(token, body);
+    assert.equal(replay.status, 201);
+    assert.equal(replay.data.lead.id, first.data.lead.id);
+  }
+  const repo = repositories.forTenant('A');
+  assert.equal((await repo.crmList('lead')).length, 1);
+  assert.equal((await repo.crmList('customer')).length, 1);
+  assert.equal(repositories.eventsForTest('A').length, events);
+  const changed = await intake(token, body + ' ');
+  assert.equal(changed.status, 201);
+  assert.notEqual(changed.data.lead.id, first.data.lead.id);
+});
+
+test('fresh ADF handlers share 100 attempts per tenant per minute', async () => {
+  const {call, intake, repositories} = await setup();
+  const {token} = (await call('A', 'POST', '/intake-token', {})).data;
+  const other = (await call('B', 'POST', '/intake-token', {})).data.token;
+  const body = fixture('website');
+  const distinct = (i: number) => body.replace('web-123', 'submission-' + i);
+  assert.equal((await intake('A.' + other.split('.')[1], body)).status, 401);
+  for (let i = 0; i < 100; i++) assert.equal((await intake(token, distinct(i))).status, 201);
+  const blocked = await intake(token, body);
+  assert.equal(blocked.status, 429);
+  assert.equal(blocked.error.code, 'RATE_LIMITED');
+  const repo = repositories.forTenant('A');
+  assert.equal((await repo.crmList('lead')).length, 100);
+  assert.equal((await repo.crmList('customer')).length, 100);
+  assert.equal((await intake(other, body)).status, 201);
+  assert.equal((await intake(token, body, undefined, new Date(now.getTime() + 60000))).status, 201);
+});
+
+test('ADF counts malformed and replayed submissions but excludes expired credentials', async () => {
+  const {call, intake, repositories} = await setup();
+  const {token, expiresAt} = (await call('A', 'POST', '/intake-token', {})).data;
+  const body = fixture('website');
+  const time = new Date(Date.parse(expiresAt) + 1);
+  assert.equal((await intake(token, body, undefined, time)).status, 401);
+  const repo = repositories.forTenant('A');
+  assert.equal(await repo.consumeAdfIntakeAttempt(Math.floor(time.getTime() / 60000), 1), true);
+  assert.equal((await intake(token, '<adf/>')).status, 400);
+  for (let i = 0; i < 99; i++) assert.equal((await intake(token, body)).status, 201);
+  assert.equal((await intake(token, body)).status, 429);
+});
+
 test('malformed XML, entity declarations, invalid ADF, and wrong tokens leave zero business writes', async () => {
   const {call, intake, repositories} = await setup(); const token = (await call('A', 'POST', '/intake-token', {})).data.token;
   const invalidXml = [fixture('malformed'), '<adf/>', '<adf><prospect/><prospect/></adf>', fixture('website').replace('</adf>', ''),

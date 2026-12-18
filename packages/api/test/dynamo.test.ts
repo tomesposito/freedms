@@ -603,6 +603,7 @@ for (const [kind, consume, prefix] of [
   ['public read', 'consumePublicReadAttempt', `PUBLICREADRATE#${createHash('sha256').update(publicIp).digest('hex')}`],
   ['chat', 'consumeSiteChatAttempt', 'SITECHATRATE'],
   ['lead', 'consumeSiteLeadAttempt', 'SITELEADRATE'],
+  ['ADF intake', 'consumeAdfIntakeAttempt', 'ADFRATE'],
 ] as const) test(`Dynamo site ${kind} rate counter retries contention and isolates tenants and windows`, async () => {
   const stored = new Map<string, {bucket: number; count: number}>();
   let collide = true;

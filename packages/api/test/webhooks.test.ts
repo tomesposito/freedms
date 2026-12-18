@@ -193,6 +193,8 @@ test('authenticated ADF intake dispatches only its tenant events; invalid intake
   assert.equal(requests.length, 0);
   assert.equal((await handler({method: 'POST', path: '/intake/adf', intakeToken: token, body})).statusCode, 201);
   await waitFor(async () => (await call('/webhooks/deliveries')).data.length === 1);
+  assert.equal((await handler({method: 'POST', path: '/intake/adf', intakeToken: token, body})).statusCode, 201);
+  assert.equal((await call('/webhooks/deliveries')).data.length, 1);
   assert.equal(requests.length, 1); assert.equal(JSON.parse(requests[0].body).tenantId, 'A');
   assert.deepEqual((await call('/webhooks/deliveries', 'GET', {}, 'B')).data, []);
 });

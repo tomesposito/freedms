@@ -51,6 +51,7 @@ export interface TenantRepository {
   consumeSiteChatAttempt(bucket: number, limit: number): Promise<boolean>;
   consumePublicReadAttempt(sourceIp: string, bucket: number, limit: number): Promise<boolean>;
   consumeSiteLeadAttempt(bucket: number, limit: number): Promise<boolean>;
+  consumeAdfIntakeAttempt(bucket: number, limit: number): Promise<boolean>;
   mcpGrants(): Promise<McpGrant[]>;
   mcpGrant(id: string): Promise<McpGrant | undefined>;
   saveMcpGrant(record: McpGrant, expectedVersion: number, event?: OutboxEvent): Promise<void>;

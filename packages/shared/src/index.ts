@@ -119,7 +119,7 @@ export interface Lead extends CrmRecord {
   activities: Activity[]; followUps: FollowUp[];
   captureId?: string; captureDuplicateCustomerIds?: string[];
 }
-export interface IntakeCredential extends CrmRecord { kind: 'intake'; hash: string }
+export interface IntakeCredential extends CrmRecord { kind: 'intake'; hash: string; expiresAt?: string }
 export * from './fi.js';
 import type { FiProduct } from './fi.js';
 export interface Invite extends CrmRecord { kind: 'invite'; name: string; email: string; role: Role; tokenHash: string; expiresAt: string; status: 'pending' | 'revoked' | 'accepted'; closedTokenHash?: string; acceptedAt?: string; acceptedUserId?: string; acceptedName?: string }

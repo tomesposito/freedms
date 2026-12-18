@@ -8,7 +8,9 @@ import { parseBody, response, type ApiRequest, type ApiResponse } from './handle
 import { pageNumber, invalid, onlyKeys, text, version } from './validation.js';
 import { choice, communicationType, customerInput, normalizedPhone, source, stage, timestamp } from './crm-validation.js';
 import { parseAdf } from './adf.js';
-const hash = (token: string) => createHash('sha256').update(token).digest('hex');
+const INTAKE_TOKEN_LIFETIME_MS = 90 * 24 * 60 * 60 * 1000;
+const ADF_ATTEMPTS_PER_MINUTE = 100;
+const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 function context(principal: Principal, now: Date, agent = false) {
   const date = now.toISOString();
   const base = () => ({id: randomUUID(), tenantId: principal.tenantId, version: 1, createdAt: date, updatedAt: date});
@@ -71,17 +73,32 @@ export async function createLead(repo: TenantRepository, principal: Principal, b
   }
   return result(lead, duplicateIds);
 }
+function adfCaptureId(body: string): string {
+  // UUIDv8 with the standard variant and the remaining bits from SHA-256.
+  const digest = hash(body);
+  const variant = ((parseInt(digest[16], 16) & 3) | 8).toString(16);
+  return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-8${digest.slice(13, 16)}-${variant}${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
+}
 export async function intake(request: ApiRequest, repositories: RepositoryFactory, now: Date): Promise<ApiResponse> {
   const token = request.intakeToken ?? ''; const [tenantId, secret, extra] = token.split('.');
   const unauthorized = () => new ApiError(401, 'INTAKE_UNAUTHORIZED', 'A valid intake token is required.');
   if (!tenantId || !secret || extra || !/^[\w-]{1,128}$/.test(tenantId) || !/^[a-f0-9]{64}$/.test(secret)) throw unauthorized();
   const repo = repositories.forTenant(tenantId); const credential = await repo.crmGet('intake', 'token');
   if (!credential || !timingSafeEqual(Buffer.from(hash(token)), Buffer.from(credential.hash))) throw unauthorized();
+  const expiry = credential.expiresAt === undefined
+    ? Date.parse(credential.updatedAt) + INTAKE_TOKEN_LIFETIME_MS
+    : Date.parse(credential.expiresAt);
+  if (!Number.isFinite(expiry) || expiry <= now.getTime()) throw unauthorized();
+  if (!await repo.consumeAdfIntakeAttempt(Math.floor(now.getTime() / 60000), ADF_ATTEMPTS_PER_MINUTE)) {
+    throw new ApiError(429, 'RATE_LIMITED', 'Too many requests. Try again later.');
+  }
   onlyKeys(request.query ?? {}, []);
-  const parsed = parseAdf(request.body ?? '');
+  const body = request.body ?? '';
+  const parsed = parseAdf(body);
+  const captureId = adfCaptureId(body);
   const vehicles = await repo.list({});
   const matches = vehicles.filter(v => (parsed.vin && v.vin === parsed.vin) || (!parsed.vin && parsed.stockNumber && v.stockNumber === parsed.stockNumber));
-  const data = await createLead(repo, {tenantId, userId: 'intake', role: 'staff'}, {...parsed.input, vehicleId: matches.length === 1 ? matches[0].id : null}, now);
+  const data = await createLead(repo, {tenantId, userId: 'intake', role: 'staff'}, {...parsed.input, captureId, vehicleId: matches.length === 1 ? matches[0].id : null}, now);
   return response(201, {data});
 }
 export async function crm(request: ApiRequest, principal: Principal, repo: TenantRepository, now: Date): Promise<ApiResponse> {
@@ -121,8 +138,9 @@ export async function crm(request: ApiRequest, principal: Principal, repo: Tenan
     if (principal.role !== 'admin') throw new ApiError(403, 'FORBIDDEN', 'Only administrators can rotate the intake token.');
     onlyKeys(parseBody(request.body), []); onlyKeys(query, []);
     const old = await repo.crmGet('intake', 'token'); const token = `${principal.tenantId}.${randomBytes(32).toString('hex')}`;
-    const record = {...ctx.base(), id: 'token', kind: 'intake' as const, hash: hash(token), version: (old?.version ?? 0) + 1, createdAt: old?.createdAt ?? ctx.date};
-    await repo.crmWrite([ctx.write(record, old?.version ?? 0)]); return response(201, {data: {token}});
+    const expiresAt = new Date(now.getTime() + INTAKE_TOKEN_LIFETIME_MS).toISOString();
+    const record = {...ctx.base(), id: 'token', expiresAt, kind: 'intake' as const, hash: hash(token), version: (old?.version ?? 0) + 1, createdAt: old?.createdAt ?? ctx.date};
+    await repo.crmWrite([ctx.write(record, old?.version ?? 0)]); return response(201, {data: {token, expiresAt}});
   }
   const [collection, rawId, action, taskId] = parts;
   if (!['customers', 'leads'].includes(collection) || parts.length > 4) throw missing();
