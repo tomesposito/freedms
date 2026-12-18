@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
@@ -597,7 +598,9 @@ test('live status indexes bound hosted reads as sold history grows and stays in 
   assert.ok(queries.every(q => q.input.ExpressionAttributeValues?.[':prefix'].startsWith('STATUS#')));
 });
 
+const publicIp = '203.0.113.20';
 for (const [kind, consume, prefix] of [
+  ['public read', 'consumePublicReadAttempt', `PUBLICREADRATE#${createHash('sha256').update(publicIp).digest('hex')}`],
   ['chat', 'consumeSiteChatAttempt', 'SITECHATRATE'],
   ['lead', 'consumeSiteLeadAttempt', 'SITELEADRATE'],
 ] as const) test(`Dynamo site ${kind} rate counter retries contention and isolates tenants and windows`, async () => {
@@ -626,11 +629,14 @@ for (const [kind, consume, prefix] of [
     return {};
   }} as unknown as DynamoDBDocumentClient;
   const repositories = new DynamoRepositories('table', client);
-  const repo = repositories.forTenant('A');
-  assert.equal(await repo[consume](1, 2), true);
-  assert.equal(await repo[consume](1, 2), false);
-  assert.equal(await repo[consume](2, 2), true);
-  assert.equal(await repositories.forTenant('B')[consume](1, 2), true);
+  const attempt = (tenant: string, bucket: number) => {
+    const repo = repositories.forTenant(tenant);
+    return consume === 'consumePublicReadAttempt' ? repo[consume](publicIp, bucket, 2) : repo[consume](bucket, 2);
+  };
+  assert.equal(await attempt('A', 1), true);
+  assert.equal(await attempt('A', 1), false);
+  assert.equal(await attempt('A', 2), true);
+  assert.equal(await attempt('B', 1), true);
   assert.deepEqual([...stored], [
     [`TENANT#A/${prefix}#1`, {bucket: 1, count: 2}],
     [`TENANT#A/${prefix}#2`, {bucket: 2, count: 1}],

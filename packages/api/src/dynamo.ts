@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { equityMining, soldCandidate, type EquityPointerKind, type EquityCustomer, type EquityDeal, type SoldCandidate } from './equity-mining.js';
 import { assembleFeedRun, splitFeedRun, type FeedDestinationSnapshot } from './feed-snapshot.js';
 import type { MigrationImport, MigrationHistory } from '@freedms/shared';
@@ -486,7 +487,7 @@ export class DynamoRepositories implements RepositoryFactory {
       }
     };
     const consumeSiteAttempt = async (SK: string, bucket: number, limit: number) => {
-      // One persistent row per tenant and window. Conditional writes
+      // One persistent row per rate key and window. Conditional writes
       // enforce the limit across concurrent requests and Lambda instances.
       for (let attempt = 0; attempt <= limit; attempt++) {
         const old = await get<{bucket: number; count: number}>(SK);
@@ -712,6 +713,10 @@ export class DynamoRepositories implements RepositoryFactory {
         return false;
       },
       consumeSiteChatAttempt: (bucket, limit) => consumeSiteAttempt(`SITECHATRATE#${bucket}`, bucket, limit),
+      consumePublicReadAttempt: (sourceIp, bucket, limit) => {
+        const source = createHash('sha256').update(sourceIp).digest('hex');
+        return consumeSiteAttempt(`PUBLICREADRATE#${source}#${bucket}`, bucket, limit);
+      },
       consumeSiteLeadAttempt: (bucket, limit) => consumeSiteAttempt(`SITELEADRATE#${bucket}`, bucket, limit),
       accessRequest: email => get<AccessRequest>(`ACCESSREQUEST#${email.toLowerCase()}`),
       accessRequests: () => listRows<AccessRequest>('ACCESSREQUEST#'),

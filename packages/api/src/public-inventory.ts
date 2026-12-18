@@ -45,11 +45,11 @@ export function publicInventoryHtml(dealer: string, document: ReturnType<typeof 
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${escapeHtml(document.name)}</title><meta name="description" content="${escapeHtml(`Used cars for sale at ${dealer}: ${document.numberOfItems} vehicles with live prices from the store's own records.`.slice(0, 160))}"><script type="application/ld+json">${JSON.stringify(document).replace(/</g, '\\u003c')}</script></head><body><h1>${escapeHtml(dealer)}</h1>${list ? `<ul>${list}</ul>` : '<p>No vehicles are currently available.</p>'}</body></html>`;
 }
 
+const PUBLIC_READS_PER_IP_PER_MINUTE = 120;
 export type RateLimitBuckets = Map<string, {start: number; count: number}>;
 export function createPublicInventoryHandler(documents?: DocumentStore, photoBase = '', publicBase = '', buckets: RateLimitBuckets = new Map()) {
-  // Best-effort per-process protection only: Lambda instances do not share buckets.
-  // #216: the hosted path injects a module-scope map so limits survive
-  // across Lambda invocations in the same process.
+  // The module-scope Lambda map rejects local bursts before a repository
+  // call. The tenant repository enforces the same cap across instances.
   return async (request: ApiRequest, repositories: RepositoryFactory, now: Date): Promise<ApiResponse> => {
     const match = /^\/public\/([\w-]{1,128})\/(inventory\.json|inventory\.html|llms\.txt|facebook\.csv|google\.csv|carsforsale\.csv|photos\/([\w-]{1,128}))$/.exec(request.path);
     if (!match || Object.keys(request.query ?? {}).length) throw missing();
@@ -77,10 +77,14 @@ export function createPublicInventoryHandler(documents?: DocumentStore, photoBas
     const time = now.getTime();
     // Expire idle keys so public traffic cannot accumulate buckets indefinitely.
     for (const [key, bucket] of buckets) if (time - bucket.start >= 60000) buckets.delete(key);
-    const key = `${tenantId}:${request.sourceIp ?? 'shared'}`;
+    const sourceIp = request.sourceIp ?? 'shared';
+    const key = `${tenantId}:${sourceIp}`;
     const bucket = buckets.get(key) ?? {start: time, count: 0};
     buckets.set(key, bucket);
-    if (++bucket.count > 120) throw new ApiError(429, 'RATE_LIMITED', 'Too many requests. Try again later.');
+    if (++bucket.count > PUBLIC_READS_PER_IP_PER_MINUTE ||
+        !await repo.consumePublicReadAttempt(sourceIp, Math.floor(time / 60000), PUBLIC_READS_PER_IP_PER_MINUTE)) {
+      throw new ApiError(429, 'RATE_LIMITED', 'Too many requests. Try again later.');
+    }
     if (photoId) return serveVehiclePhoto(repo, photoId, documents?.forTenant(tenantId));
     if (format === 'facebook.csv' || format === 'google.csv' || format === 'carsforsale.csv') {
       // Bounded published-feed pointer (#171, generalized to every

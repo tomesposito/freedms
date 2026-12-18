@@ -108,3 +108,37 @@ test('dealer-site lead POSTs share a tenant ceiling across processes, IPs and fo
   assert.equal((await freshProcess(new Date(start.getTime() + 60000))(contact)).statusCode, 200);
   assert.equal((await repo.crmList('lead')).length, 101);
 });
+
+test('public reads share 120 per tenant and IP across processes and formats for one minute', async () => {
+  const {repositories} = await setup();
+  let listings = 0, attempts = 0;
+  const forTenant = repositories.forTenant.bind(repositories);
+  repositories.forTenant = id => {
+    const repo = forTenant(id);
+    return {...repo,
+      list: query => { listings++; return repo.list(query); },
+      listStatuses: statuses => { listings++; return repo.listStatuses(statuses); },
+      consumePublicReadAttempt: (...args) => { attempts++; return repo.consumePublicReadAttempt(...args); },
+    };
+  };
+  const freshProcess = (now = start) => createHandler(repositories, {decode: async () => { throw new Error('Offline only'); }}, () => now,
+    undefined, undefined, undefined, undefined, {hosted: true, rateLimitBuckets: {dealerSite: new Map(), publicInventory: new Map()}});
+  const read = {path: '/public/A/inventory.json', method: 'GET', sourceIp: '203.0.113.20'};
+  const first = freshProcess(), second = freshProcess();
+  assert.equal((await first({...read, method: 'POST'})).statusCode, 405);
+  assert.equal((await first({...read, path: '/public/unknown/inventory.json'})).statusCode, 404);
+  assert.equal((await first({...read, path: '/public/A/unknown'})).statusCode, 404);
+  assert.equal(attempts, 0);
+  for (const handle of [first, second]) {
+    for (let i = 0; i < 60; i++) assert.equal((await handle(read)).statusCode, 200);
+  }
+  for (const format of ['inventory.json', 'inventory.html', 'llms.txt', 'facebook.csv', 'google.csv', 'carsforsale.csv', 'photos/test']) {
+    const blocked = await freshProcess()({...read, path: `/public/A/${format}`});
+    assert.equal(blocked.statusCode, 429, format);
+    assert.equal(JSON.parse(blocked.body).error.code, 'RATE_LIMITED');
+  }
+  assert.equal(listings, 120);
+  assert.equal((await first({...read, path: '/public/B/inventory.json'})).statusCode, 200);
+  assert.equal((await first({...read, sourceIp: '203.0.113.21'})).statusCode, 200);
+  assert.equal((await freshProcess(new Date(start.getTime() + 60000))(read)).statusCode, 200);
+});

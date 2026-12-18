@@ -49,6 +49,7 @@ export interface TenantRepository {
   deleteMcpRegistration(clientId: string): Promise<void>;
   consumeMcpRegistrationAttempt(source: string, bucket: number, limit: number): Promise<boolean>;
   consumeSiteChatAttempt(bucket: number, limit: number): Promise<boolean>;
+  consumePublicReadAttempt(sourceIp: string, bucket: number, limit: number): Promise<boolean>;
   consumeSiteLeadAttempt(bucket: number, limit: number): Promise<boolean>;
   mcpGrants(): Promise<McpGrant[]>;
   mcpGrant(id: string): Promise<McpGrant | undefined>;

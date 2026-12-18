@@ -20,6 +20,7 @@ import { assertBillingLink, type AssistantBillingLink, assertAssistantCommit, as
 import { ApiError, conflict, requireId, requireCycleStart } from './errors.js';
 const forecastKinds = new Set<CrmEntity['kind']>(['deal', 'service-appointment', 'part', 'parts-sale', 'repair-order']);
 interface State {
+  publicReads?: {bucket: number; counts: Map<string, number>};
   reconCompletions: Map<string, string>;
   equitySold: Map<string, SoldCandidate>;
   equityPointers: Map<EquityPointerKind, Map<string, Set<string>>>;
@@ -269,6 +270,13 @@ export class MemoryRepositories implements RepositoryFactory {
         const count = old?.bucket === bucket ? old.count : 0;
         if (count >= limit) return false;
         s.siteChatAttempts = {bucket, count: count + 1}; return true;
+      },
+      consumePublicReadAttempt: async (sourceIp, bucket, limit) => {
+        if (s.publicReads?.bucket !== bucket) s.publicReads = {bucket, counts: new Map()};
+        const count = s.publicReads.counts.get(sourceIp) ?? 0;
+        if (count >= limit) return false;
+        s.publicReads.counts.set(sourceIp, count + 1);
+        return true;
       },
       consumeSiteLeadAttempt: async (bucket, limit) => {
         const old = s.siteLeadAttempts;
