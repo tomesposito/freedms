@@ -22,7 +22,7 @@ export function destinationFeedHtml(destination: DestinationFeedStatus, tenantId
   return `<section class="card"><h2>${e(destination.name)}</h2><p>${destination.enabled ? 'Enabled' : 'Disabled'}</p><label>Feed URL for tenant ${e(tenantId)}<input readonly value="${e(destination.feedUrl)}" aria-label="${e(destination.name)} feed URL"></label><p>${destination.lastGeneratedAt === null ? 'Not generated yet — enable it and click Generate feed.' : destination.vehicleCount === null ? `Last generated: ${e(destination.lastGeneratedAt)} · settings changed since then — generate again to republish.` : `Last generated: ${e(destination.lastGeneratedAt)} · ${e(destination.vehicleCount)} vehicles`}</p><p>${e(destinationSteps[destination.id] ?? '')}</p><p>${e(destinationLimits[destination.id] ?? '')}</p></section>`;
 }
 export function agreementGatedHtml(gated: AgreementGatedDestination[]): string {
-  return `<section class="card"><h2>Agreement-gated destinations</h2><p>These marketplaces do not accept a feed a dealer can pull or hand over directly, so freeDMS does not offer a feed URL for them. They are tracked with direct posting in the parent roadmap item.</p><ul>${gated.map(g => `<li><b>${e(g.name)}</b> — ${e(g.note)}</li>`).join('')}</ul></section>`;
+  return `<section class="card"><h2>Agreement-gated destinations</h2><p>These marketplaces do not accept a feed a dealer can pull or hand over directly, so freeDMS does not offer a feed URL for them.</p><ul>${gated.map(g => `<li><b>${e(g.name)}</b> — ${e(g.note)}</li>`).join('')}</ul></section>`;
 }
 export async function feedRoute(ui: UI & {download: (path: string, filename: string) => Promise<void>}): Promise<void> {
   ui.shell('<p>Loading feeds…</p>');
