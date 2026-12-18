@@ -786,14 +786,18 @@ Resources:
         SigningProtocol: sigv4
   Certificate:
     Type: AWS::CertificateManager::Certificate
+    # Keep the prior certificate available while the distribution rolls out.
+    UpdateReplacePolicy: Retain
     Properties:
       DomainName: !Ref RootDomain
-      SubjectAlternativeNames: [!Sub 'app.${RootDomain}']
+      SubjectAlternativeNames: [!Sub 'app.${RootDomain}', !Sub 'www.${RootDomain}']
       ValidationMethod: DNS
       DomainValidationOptions:
         - DomainName: !Ref RootDomain
           HostedZoneId: !Ref HostedZoneId
         - DomainName: !Sub 'app.${RootDomain}'
+          HostedZoneId: !Ref HostedZoneId
+        - DomainName: !Sub 'www.${RootDomain}'
           HostedZoneId: !Ref HostedZoneId
   ViewerFunction:
     Type: AWS::CloudFront::Function
@@ -804,6 +808,22 @@ Resources:
       FunctionCode: !Sub |
         function handler(event) {
           var request = event.request;
+          if (request.headers.host.value === 'www.${RootDomain}') {
+            if (request.method !== 'GET' && request.method !== 'HEAD') {
+              return {statusCode: 405, headers: {allow: {value: 'GET, HEAD'}}};
+            }
+            // CloudFront supplies URL-encoded fields. multiValue includes the first value.
+            var query = request.querystring;
+            var pairs = [];
+            Object.keys(query).forEach(function (key) {
+              var field = query[key];
+              (field.multiValue || [field]).forEach(function (item) {
+                pairs.push(key + '=' + item.value);
+              });
+            });
+            var target = 'https://${RootDomain}' + request.uri + (pairs.length ? '?' + pairs.join('&') : '');
+            return {statusCode: 301, headers: {location: {value: target}, 'cache-control': {value: 'max-age=300'}}};
+          }
           var marketingFile = /^\/(robots\.txt|sitemap\.xml|llms\.txt|dms-cost\.html|free-dealer-management-software\.html|bhph\.html|compare\.html|paperwork\.html|recon\.html|states\.html|switching\.html|404\.html)$/.test(request.uri);
           var rootIcon = /^\/(favicon\.ico|favicon\.svg|apple-touch-icon\.png)$/.test(request.uri);
           if (request.headers.host.value === '${RootDomain}') {
@@ -847,7 +867,7 @@ Resources:
       DistributionConfig:
         Enabled: true
         IPV6Enabled: true
-        Aliases: [!Ref RootDomain, !Sub 'app.${RootDomain}']
+        Aliases: [!Ref RootDomain, !Sub 'app.${RootDomain}', !Sub 'www.${RootDomain}']
         DefaultRootObject: index.html
         CustomErrorResponses:
           - ErrorCode: 500
@@ -998,6 +1018,10 @@ Resources:
         - Name: !Sub 'app.${RootDomain}'
           Type: AAAA
           AliasTarget: {DNSName: !GetAtt Distribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2}
+        - Name: !Sub 'www.${RootDomain}'
+          Type: CNAME
+          TTL: '300'
+          ResourceRecords: [!GetAtt Distribution.DomainName]
   Alerts:
     Type: AWS::SNS::Topic
   AlertSubscription:
