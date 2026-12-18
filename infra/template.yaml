@@ -948,6 +948,37 @@ Resources:
       TTL: 300
       ResourceRecords:
         - !Sub '"v=DMARC1; p=none; adkim=r; aspf=r; rua=mailto:support@${RootDomain}"'
+  SesDomainIdentity:
+    Type: AWS::SES::EmailIdentity
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      EmailIdentity: !Ref RootDomain
+      DkimAttributes:
+        SigningEnabled: true
+      FeedbackAttributes:
+        EmailForwardingEnabled: true
+      MailFromAttributes:
+        MailFromDomain: !Sub 'mail.${RootDomain}'
+        BehaviorOnMxFailure: USE_DEFAULT_VALUE
+  MailFromMxRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub 'mail.${RootDomain}'
+      Type: MX
+      TTL: 300
+      ResourceRecords:
+        - !Sub '10 feedback-smtp.${AWS::Region}.amazonses.com'
+  MailFromSpfRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub 'mail.${RootDomain}'
+      Type: TXT
+      TTL: 300
+      ResourceRecords:
+        - '"v=spf1 include:amazonses.com -all"'
   SiteDns:
     Type: AWS::Route53::RecordSetGroup
     Condition: Publish

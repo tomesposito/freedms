@@ -35,9 +35,8 @@ Hosted account screens do not expose the independent local-development MFA syste
 
 ## Access-request email
 
-Verify your sender address or domain in SES in the deployment region and publish
-its DKIM DNS records. Set the template parameters `MailFrom` (your verified sender
-address) and `AccessRequestNotifyTo` (your operator inbox); these supply `MAIL_FROM`
+Set `MailFrom` to a verified SES sender address in the deployment region and
+`AccessRequestNotifyTo` to your operator inbox. These parameters supply `MAIL_FROM`
 and `ACCESS_REQUEST_NOTIFY_TO` to the API. Both default to empty. With either value
 unset, submissions are still stored and no email is attempted.
 
@@ -51,6 +50,20 @@ The root domain's DMARC record starts at `p=none`, with aggregate reports sent t
 `support@<RootDomain>`. This collects evidence without requesting quarantine or
 rejection. Confirm the support mailbox receives reports and review sender
 alignment before a separately approved enforcement change.
+
+The template manages the root SES identity and the MX and SPF records for its
+custom MAIL FROM domain, `mail.<RootDomain>`. This gives SPF relaxed DMARC
+alignment with the root domain. If MX validation fails, SES falls back to
+`amazonses.com` and alignment depends on DKIM.
+
+For the live pilot, Tom first imports the existing verified identity into the
+stack as `SesDomainIdentity` in a separate CloudFormation import using its
+current settings, without the new MAIL FROM configuration or DNS records.
+Then deploy the updated template and confirm SES shows `mail.freedms.co` as
+active. DKIM DNS remains operator-managed. Keep existing CNAMEs, publish any
+missing ones shown by SES and verify signing. Bounce and complaint forwarding
+stays enabled. Watch for changes in delivery feedback and check the first
+DMARC reports for SPF alignment (#226).
 
 ## Pilot request inbox
 
