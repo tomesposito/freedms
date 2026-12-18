@@ -18,7 +18,7 @@ const {privateKey, publicKey} = generateKeyPairSync('rsa', {modulusLength: 2048}
 const jwk = {...publicKey.export({format: 'jwk'}), kid: 'offline', alg: 'RS256'};
 const config = {issuer: 'https://issuer.example.test/pool', clientId: 'mcp-client', resource: 'https://app.example.test/api/mcp', now: () => now.getTime(), jwks: async () => ({keys: [jwk]})};
 function token(overrides: Record<string, unknown> = {}, header = {alg: 'RS256', kid: 'offline'}) {
-  const data = [header, {sub: 'admin-A', iss: config.issuer, client_id: config.clientId, token_use: 'access', scope: 'freedms/mcp.write', exp: now.getTime() / 1000 + 3600, ...overrides}].map(v => Buffer.from(JSON.stringify(v)).toString('base64url')).join('.');
+  const data = [header, {sub: 'admin-A', iss: config.issuer, aud: config.resource, client_id: config.clientId, token_use: 'access', scope: 'freedms/mcp.write', exp: now.getTime() / 1000 + 3600, ...overrides}].map(v => Buffer.from(JSON.stringify(v)).toString('base64url')).join('.');
   return `${data}.${sign('RSA-SHA256', Buffer.from(data), privateKey).toString('base64url')}`;
 }
 async function setup(provider?: QuickEntryProvider, clock: () => Date = () => now, store?: DocumentStore) {
@@ -99,13 +99,14 @@ test('MCP tools/call accepts standard _meta request metadata and ignores it (#20
 });
 test('MCP rejects invalid access tokens with a resource challenge and caches offline JWKS', async () => {
   const s = await setup();
-  for (const jwt of ['', 'broken', token({client_id: 'web-client'}), token({scope: 'openid'}), token({exp: 1}), token({iss: 'wrong'}), token({token_use: 'id'}), token({}, {alg: 'HS256', kid: 'offline'}), token({}, {alg: 'RS256', kid: 'unknown'}), token().slice(0, -10) + 'invalid']) {
+  for (const jwt of ['', 'broken', token({client_id: 'web-client'}), token({scope: 'openid'}), token({exp: 1}), token({iss: 'wrong'}), token({token_use: 'id'}), token({aud: 'https://other-resource.example'}), token({aud: undefined}), token({aud: ['https://other-resource.example']}), token({aud: []}), token({aud: 42}), token({aud: [config.resource, 42]}), token({}, {alg: 'HS256', kid: 'offline'}), token({}, {alg: 'RS256', kid: 'unknown'}), token().slice(0, -10) + 'invalid']) {
     const r = (await s.request('tools/list', {}, jwt)).response;
     assert.equal(r.statusCode, 401); assert.equal(r.headers['www-authenticate'], 'Bearer resource_metadata="https://app.example.test/api/.well-known/oauth-protected-resource"');
   }
   let fetches = 0;
   const verify = accessVerifier({...config, jwks: async () => {fetches++; return {keys: [jwk]};}});
   await Promise.all([verify(`Bearer ${token()}`), verify(`Bearer ${token()}`)]); await verify(`Bearer ${token()}`); assert.equal(fetches, 1);
+  assert.equal((await verify(`Bearer ${token({aud: ['https://other.example', config.resource]})}`)).aud?.includes(config.resource), true);
   const failing = createHandler(s.repositories, {decode: async () => {throw Error();}}, () => now, undefined, undefined, undefined, undefined, {mcp: {...config, jwks: async () => {throw Error('private network detail');}}});
   assert.equal((await failing({method: 'POST', path: '/mcp', authorization: `Bearer ${token()}`})).statusCode, 401);
 });

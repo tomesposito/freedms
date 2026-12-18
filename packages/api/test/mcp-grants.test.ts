@@ -25,7 +25,7 @@ async function setup() {
   const handler = (repos: RepositoryFactory = repositories, clientId = config.clientId) => createHandler(repos, {decode: async () => {throw Error('Offline');}}, () => new Date(time), undefined, undefined, undefined, undefined, {mcp: {...config, clientId}});
   const handle = handler();
   const use = async (sub = 'staff-A', scope = 'freedms/mcp.read', clientId = config.clientId, run = handle, method = 'tools/list') => {
-    const payload = [{alg: 'RS256', kid: 'offline'}, {sub, iss: config.issuer, client_id: clientId, token_use: 'access', scope, exp: time / 1000 + 3600}].map(x => Buffer.from(JSON.stringify(x)).toString('base64url')).join('.');
+    const payload = [{alg: 'RS256', kid: 'offline'}, {sub, iss: config.issuer, aud: config.resource, client_id: clientId, token_use: 'access', scope, exp: time / 1000 + 3600}].map(x => Buffer.from(JSON.stringify(x)).toString('base64url')).join('.');
     return run({method: 'POST', path: '/mcp', authorization: `Bearer ${payload}.${sign('RSA-SHA256', Buffer.from(payload), privateKey).toString('base64url')}`, body: JSON.stringify({jsonrpc: '2.0', id: 1, method})});
   };
   const rest = (path = '/ai-connections', method = 'GET', userId = 'staff-A', tenantId = 'A') => handle({path, method, claims: {sub: userId, 'custom:tenant_id': tenantId} as AuthClaims});

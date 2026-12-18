@@ -1,6 +1,6 @@
 import { createPublicKey, verify, type JsonWebKey } from 'node:crypto';
 import { requireId } from '../errors.js';
-export interface AccessClaims { sub: string; iss: string; exp: number; client_id: string; token_use: string; scope: string; grant_id?: string }
+export interface AccessClaims { sub: string; iss: string; exp: number; client_id: string; token_use: string; scope: string; aud?: string | string[]; grant_id?: string }
 export interface McpConfig {
   issuer: string; clientId: string; resource: string;
   customOAuth?: boolean;
@@ -38,7 +38,8 @@ export function accessVerifier(config: McpConfig) {
     if (h.alg !== 'RS256' || typeof h.kid !== 'string' || claims.iss !== config.issuer ||
       typeof claims.client_id !== 'string' || !claims.client_id || !config.clientId || claims.token_use !== 'access' ||
       typeof claims.exp !== 'number' || !Number.isFinite(claims.exp) || claims.exp <= now() / 1000 ||
-      typeof claims.scope !== 'string' || !claims.scope.split(' ').some(s => ['freedms/mcp.read', 'freedms/mcp.write'].includes(s))) throw Error('Unauthorized');
+      typeof claims.scope !== 'string' || !claims.scope.split(' ').some(s => ['freedms/mcp.read', 'freedms/mcp.write'].includes(s)) ||
+      !(claims.aud === config.resource || (Array.isArray(claims.aud) && claims.aud.every(a => typeof a === 'string') && claims.aud.includes(config.resource)))) throw Error('Unauthorized');
     requireId(claims.sub);
     if (!cache || now() - fetched > 300_000) {
       pending ??= fetchKeys();
