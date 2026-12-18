@@ -22,7 +22,7 @@ jobs:
     outputs:
       artifact-id: ${{ steps.bundle.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
@@ -36,7 +36,7 @@ jobs:
       - name: Package the tested application and marketing site
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
         run: node ops/releases/package.mjs
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         id: bundle
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
         with:
@@ -63,7 +63,7 @@ jobs:
           printf '%s  %s\n' bb766f710eef8ede859c18578c72c327597cd4c8a85b06001b1f3843c6019386 /tmp/gh.tar.gz | sha256sum --check
           tar -xzf /tmp/gh.tar.gz -C /tmp
           echo /tmp/gh_2.102.0_linux_amd64/bin >> "$GITHUB_PATH"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ needs.build.outputs.artifact-id }}
           path: release
