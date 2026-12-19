@@ -19,7 +19,7 @@ export interface AssistantWaitlistEntry {
 }
 export interface AssistantCycle {
   id: string; tenantId: string; cycleStart: string; cycleEnd: string; billedUserCount: number;
-  allotmentCredits: number; topUpCredits: number; version: number;
+  allotmentCredits: number; topUpCredits: number; adjustmentCredits?: number; version: number;
   paidCapacity?: number;
 }
 export interface AssistantTokenUsage { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }
@@ -31,6 +31,10 @@ export interface PhotoBackgroundUsage {
   costBasisMills: number;
 }
 export interface AssistantLedgerEntry extends AssistantTokenUsage {
+  /** Signed portions paid from persistent balances. The remainder uses the cycle pool. */
+  funding?: {topUp: number; adjustment: number};
+  reservationId?: string;
+  originalCycleStart?: string;
   photoBackgroundUsage?: PhotoBackgroundUsage;
   id: string; tenantId: string; actorId: string; action: string;
   actionClass: 'read' | 'write' | 'photo' | 'answer' | 'usage' | 'refund'; credits: number; cycleStart: string; createdAt: string;

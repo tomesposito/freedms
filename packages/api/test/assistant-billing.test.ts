@@ -166,6 +166,40 @@ test('#284: a refund released after a paid renewal supersedes its cycle lands in
   assert.equal((await s.billing.pool(s.actor)).usedCredits, -1, 'the current pool is credited exactly once');
 });
 
+test('#323: a stale pending read after a same-cycle refund cannot credit a later cycle', async () => {
+  const s = await setup();
+  await s.plan();
+  const meter = await s.billing.siteChatMeter(s.actor);
+  assert.equal(await meter!.reserve!('website-chat-answer', ANSWER_PRICE), undefined);
+  await meter!.noteRefundOwed!();
+  const pending = await s.repo.pendingAssistantRefunds();
+  assert.equal(pending.length, 1);
+  await meter!.releaseReservation!();
+  assert.deepEqual(await s.repo.pendingAssistantRefunds(), []);
+  assert.equal((await s.billing.pool(s.actor)).balanceCredits, 75);
+  s.date('2026-02-01');
+  s.repo.pendingAssistantRefunds = async () => pending;
+  let commits = 0;
+  s.repo.commitAssistantLedger = async () => { commits++; };
+  await s.billing.siteChatMeter(s.actor);
+  assert.equal(commits, 0);
+  assert.equal((await s.billing.pool(s.actor)).balanceCredits, 75);
+});
+
+test('#323: local adjustment survives a gap between active cycles', async () => {
+  const s = await setup();
+  await s.plan();
+  const meter = await s.billing.siteChatMeter(s.actor);
+  assert.equal(await meter!.reserve!('website-chat-answer', ANSWER_PRICE), undefined);
+  await meter!.noteRefundOwed!();
+  s.date('2026-02-01');
+  await s.billing.siteChatMeter(s.actor);
+  s.date('2026-04-01');
+  const pool = await s.billing.pool(s.actor);
+  assert.equal(pool.adjustmentCredits, 1);
+  assert.equal(pool.balanceCredits, 76);
+});
+
 test('#284: concurrent releases share one attempt and a second reservation gets its own refund', async () => {
   const s = await setup(); await s.plan(); await s.balance(2);
   const shopper = {tenantId: s.actor.tenantId, userId: 'website-chat', role: 'staff' as const};
@@ -595,6 +629,11 @@ async function settlementSetup(kind: 'memory' | 'dynamo', credits: number, overa
       return {Items: [...rows].filter(([key]) => key.startsWith(prefix)).map(([, data]) => ({data: structuredClone(data)}))};
     }
     for (const item of command.input.TransactItems!) {
+      if (item.Delete) {
+        assert.equal(item.Delete.ConditionExpression, 'attribute_exists(PK)');
+        if (!rows.has(item.Delete.Key!.SK)) throw new Error('Missing refund marker');
+        continue;
+      }
       const operation = item.ConditionCheck ?? item.Put!;
       const key = item.ConditionCheck?.Key?.SK ?? item.Put?.Item?.SK;
       const old = rows.get(key) as {version: number} | undefined;
@@ -602,17 +641,78 @@ async function settlementSetup(kind: 'memory' | 'dynamo', credits: number, overa
       if (expected !== undefined ? old?.version !== expected : rows.has(key))
         throw Object.assign(new Error('conflict'), {name: 'TransactionCanceledException', CancellationReasons: [{Code: 'ConditionalCheckFailed'}]});
     }
+    for (const item of command.input.TransactItems!) if (item.Delete) rows.delete(item.Delete.Key!.SK);
     for (const item of command.input.TransactItems!) if (item.Put) rows.set(item.Put.Item!.SK, structuredClone(item.Put.Item!.data));
     return {};
   }} as unknown as import('@aws-sdk/lib-dynamodb').DynamoDBDocumentClient;
   const dynamo = new DynamoRepositories('offline', client).forTenant('A');
   const repo = {...s.repo, assistantPlan: dynamo.assistantPlan, assistantCycle: dynamo.assistantCycle,
+    pendingAssistantRefunds: dynamo.pendingAssistantRefunds, appendAssistantLedger: dynamo.appendAssistantLedger,
     assistantLedger: dynamo.assistantLedger, commitAssistantLedger: dynamo.commitAssistantLedger,
     saveAssistantPlan: dynamo.saveAssistantPlan, saveAssistantCycle: dynamo.saveAssistantCycle};
   return {...s, repo, billing: new AssistantBilling(repo, () => new Date('2026-01-01T12:00:00Z'))};
 }
 
 for (const kind of ['memory', 'dynamo'] as const) {
+  for (const source of ['allotment', 'topUp'] as const) test(`${kind}: #323 stranded ${source} refund survives renewal and concurrent reconciliation`, async () => {
+    const s = await settlementSetup(kind, source === 'allotment' ? 1 : 0);
+    const {repo, actor} = s;
+    const january = '2026-01-01', february = '2026-02-01';
+    async function renew(start: string, end: string) {
+      const old = (await repo.assistantPlan())!;
+      const plan = {...old, stripeSubscriptionId: 'sub_A', paidPeriodStart: start, paidPeriodEnd: end, version: old.version + 1};
+      await repo.saveAssistantPlan(plan, old.version, {id: randomUUID(), tenantId: 'A', actorId: 'stripe', type: 'assistant-plan.updated',
+        aggregateId: plan.id, aggregateVersion: plan.version, occurredAt: start + 'T00:00:00Z', deliveryStatus: 'pending'});
+    }
+    await renew(january, february);
+    const cycle = (await repo.assistantCycle(january))!;
+    if (source === 'topUp') await repo.saveAssistantCycle({...cycle, topUpCredits: 1, version: cycle.version + 1}, cycle.version);
+    const commit = repo.commitAssistantLedger;
+    {
+      const meter = await s.billing.siteChatMeter(actor);
+      assert.equal(await meter!.reserve!('website-chat-answer', ANSWER_PRICE), undefined);
+      await meter!.noteRefundOwed!();
+      repo.commitAssistantLedger = async () => { throw Error('offline'); };
+      await meter!.releaseReservation!();
+    }
+    repo.commitAssistantLedger = commit;
+    assert.equal((await repo.pendingAssistantRefunds()).length, 1);
+    assert.deepEqual(await s.repositories.forTenant('B').pendingAssistantRefunds(), []);
+    await repo.saveAssistantCycle({...cycle, id: february, cycleStart: february, cycleEnd: '2026-03-01', allotmentCredits: 0, version: 1}, 0);
+    await renew(february, '2026-03-01');
+    const billing = new AssistantBilling(repo, () => new Date('2026-02-02'));
+    const read = repo.assistantLedger;
+    repo.assistantLedger = async start => { if (start === january) throw Error('unreadable'); return read(start); };
+    assert.equal(await billing.siteChatMeter(actor), undefined);
+    assert.deepEqual(await read(february), []);
+    assert.equal((await repo.pendingAssistantRefunds()).length, 1);
+    repo.assistantLedger = read;
+    repo.commitAssistantLedger = async (...args) => { await commit(...args); throw Error('lost acknowledgement'); };
+    await Promise.all([billing.siteChatMeter(actor), billing.siteChatMeter(actor)]);
+    repo.commitAssistantLedger = commit;
+    const next = await billing.siteChatMeter(actor);
+    assert.ok(next);
+    assert.deepEqual(await repo.pendingAssistantRefunds(), []);
+    const original = await read(january);
+    assert.equal(original.filter(row => row.actionClass === 'refund').length, 0);
+    const reservation = original.find(row => row.actionClass === 'answer')!;
+    const refunds = await read(february);
+    assert.equal(refunds.length, 1);
+    assert.equal(refunds[0].id, reservation.id + '-refund');
+    assert.equal(refunds[0].reservationId, reservation.id);
+    assert.equal(refunds[0].originalCycleStart, january);
+    assert.equal(refunds[0].credits, -1);
+    const pool = await billing.pool(actor);
+    assert.equal(pool.allotmentCredits, 0);
+    assert.equal(pool.topUpCredits, source === 'topUp' ? 1 : 0);
+    assert.equal(pool.adjustmentCredits, source === 'allotment' ? 1 : 0);
+    assert.equal(pool.balanceCredits, 1);
+    assert.equal(await next.reserve!('website-chat-answer', ANSWER_PRICE), undefined);
+    assert.equal((await billing.pool(actor)).balanceCredits, 0);
+    await next.releaseReservation!();
+    assert.equal((await billing.pool(actor)).balanceCredits, 1);
+  });
+
   for (const overage of [0, 1]) test(`${kind}: concurrent settlement refuses the debit beyond the prepaid/overage ceiling (${overage})`, async () => {
     const s = await settlementSetup(kind, overage ? 0 : 1, overage);
     const meters = await Promise.all([s.billing.meter(s.actor), s.billing.meter(s.actor)]);

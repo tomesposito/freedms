@@ -4,7 +4,7 @@ import { assembleFeedRun, splitFeedRun, type FeedDestinationSnapshot } from './f
 import type { MigrationImport, MigrationHistory } from '@freedms/shared';
 import { compareStock, publicSearch, assertMigrationCommit, migrationItemCount, migrationHistoryEntry } from './repository.js';
 import { WEBHOOK_DRAIN_PAGE_SIZE, webhookCandidates, type WebhookDrainScope } from './repository.js';
-import { assertAssistantBalance } from './assistant-settlement.js';
+import { settleAssistantEntries } from './assistant-settlement.js';
 import type { AssistantPlan, AssistantCycle, AssistantLedgerEntry, AssistantWaitlistEntry } from '@freedms/shared';
 import type { McpRegistration } from './mcp/registration.js';
 import type { McpGrant, Idea } from '@freedms/shared';
@@ -647,6 +647,12 @@ export class DynamoRepositories implements RepositoryFactory {
           {Delete: {TableName: this.table, Key: {PK: 'OPERATOR#ASSISTANTWAITLIST', SK: `WAITLIST#${tenantId}`}}}
         ]);
       },
+      latestAssistantCycle: async () => {
+        const result = await this.client.send(new QueryCommand({TableName: this.table,
+          KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
+          ExpressionAttributeValues: {':pk': PK, ':prefix': 'ASSISTANTCYCLE#'}, ConsistentRead: true, ScanIndexForward: false, Limit: 1}));
+        return result.Items?.[0]?.data as AssistantCycle | undefined;
+      },
       assistantCycle: start => get<AssistantCycle>(`ASSISTANTCYCLE#${requireCycleStart(start)}`),
       saveAssistantCycle: async (record, expected) => {
         assertAssistantCycle(tenantId, record, expected);
@@ -663,20 +669,27 @@ export class DynamoRepositories implements RepositoryFactory {
           .flatMap(row => 'entries' in row ? row.entries : [row]);
         // Strong reads follow the caller's cycle read; a competing debit moves
         // that cycle version and makes the transaction below conflict.
-        assertAssistantBalance(entries, cycle, plan, ledger);
+        const {updated, rows} = settleAssistantEntries(entries, cycle, plan, ledger);
         // A bounded turn can contain 201 debits, exceeding Dynamo's 100-item transaction limit.
         // Store its independent debit records in one immutable batch and flatten on reads.
         await transact([
           {ConditionCheck: {TableName: this.table, Key: key('ASSISTANTPLAN'), ConditionExpression: '#d.#v = :v',
             ExpressionAttributeNames: {'#d': 'data', '#v': 'version'}, ExpressionAttributeValues: {':v': planVersion}}},
-          put(`ASSISTANTCYCLE#${requireCycleStart(cycle.id)}`, {...cycle, version: cycle.version + 1}, '#d.#v = :v', cycle.version),
-          put(`ASSISTANTLEDGER#${requireCycleStart(cycle.cycleStart)}#${entries[0].id}`, {entries}),
+          put(`ASSISTANTCYCLE#${requireCycleStart(cycle.id)}`, updated, '#d.#v = :v', cycle.version),
+          put(`ASSISTANTLEDGER#${requireCycleStart(cycle.cycleStart)}#${entries[0].id}`, {entries: rows}),
+          // Only one cycle can consume this tenant-wide marker, even across renewals.
+          ...rows.filter(row => row.reservationId).map(row => ({Delete: {TableName: this.table,
+            Key: key(`ASSISTANTREFUND#${row.id}-pending`), ConditionExpression: 'attribute_exists(PK)'}})),
         ]);
       },
       appendAssistantLedger: async record => {
         assertAssistantLedger(tenantId, record);
-        await transact([put(`ASSISTANTLEDGER#${requireCycleStart(record.cycleStart)}#${requireId(record.id)}`, record)]);
+        await transact([
+          put(`ASSISTANTLEDGER#${requireCycleStart(record.cycleStart)}#${requireId(record.id)}`, record),
+          ...(record.action === 'website-chat-answer-refund-pending' ? [put(`ASSISTANTREFUND#${record.id}`, record)] : []),
+        ]);
       },
+      pendingAssistantRefunds: () => listRows<AssistantLedgerEntry>('ASSISTANTREFUND#'),
       assistantLedger: async start => (await listRows<AssistantLedgerEntry | {entries: AssistantLedgerEntry[]}>(`ASSISTANTLEDGER#${requireCycleStart(start)}#`)).flatMap(row => 'entries' in row ? row.entries : [row]),
       ideas: () => listRows<Idea>('IDEA#'),
       idea: id => get<Idea>(`IDEA#${requireId(id)}`),

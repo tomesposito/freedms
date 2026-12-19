@@ -37,11 +37,13 @@ export interface TenantRepository {
   assistantWaitlist(): Promise<AssistantWaitlistEntry | undefined>;
   saveAssistantWaitlist(record: AssistantWaitlistEntry, expectedVersion: number, event: OutboxEvent): Promise<void>;
   deleteAssistantWaitlist(expectedVersion: number, event: OutboxEvent): Promise<void>;
+  latestAssistantCycle(): Promise<AssistantCycle | undefined>;
   assistantCycle(cycleStart: string): Promise<AssistantCycle | undefined>;
   saveAssistantCycle(record: AssistantCycle, expectedVersion: number): Promise<void>;
   /** Atomically publish a completed turn and advance the cycle version; stale snapshots fail closed. */
   commitAssistantLedger(entries: AssistantLedgerEntry[], cycle: AssistantCycle, planVersion: number): Promise<void>;
   appendAssistantLedger(entry: AssistantLedgerEntry): Promise<void>;
+  pendingAssistantRefunds(): Promise<AssistantLedgerEntry[]>;
   assistantLedger(cycleStart: string): Promise<AssistantLedgerEntry[]>;
   mcpRegistration(clientId: string): Promise<McpRegistration | undefined>;
   mcpRegistrations(): Promise<McpRegistration[]>;
@@ -543,7 +545,7 @@ export function assertAssistantPlan(tenantId: string, record: AssistantPlan, exp
 export function assertAssistantCycle(tenantId: string, record: AssistantCycle, expected: number) {
   assertScope(tenantId, record); assertAssistantVersion(record, expected);
   if ((record.paidCapacity !== undefined && (!Number.isSafeInteger(record.paidCapacity) || record.paidCapacity < 0)) || record.id !== record.cycleStart || !Number.isFinite(Date.parse(record.cycleStart)) || !(record.cycleEnd > record.cycleStart) ||
-      [record.billedUserCount, record.allotmentCredits, record.topUpCredits].some(n => !Number.isSafeInteger(n) || n < 0)) throw new Error('Invalid assistant cycle');
+      [record.billedUserCount, record.allotmentCredits, record.topUpCredits, record.adjustmentCredits ?? 0].some(n => !Number.isSafeInteger(n) || n < 0)) throw new Error('Invalid assistant cycle');
 }
 export function assertAssistantLedger(tenantId: string, record: AssistantLedgerEntry) {
   assertScope(tenantId, record);
@@ -551,6 +553,15 @@ export function assertAssistantLedger(tenantId: string, record: AssistantLedgerE
   const validCredits = record.actionClass === 'refund'
     ? Number.isSafeInteger(record.credits) && record.credits < 0
     : prices[record.actionClass] === record.credits;
+  if (record.funding && record.actionClass !== 'refund' &&
+      (![record.funding.topUp, record.funding.adjustment].every(n => Number.isSafeInteger(n) && n >= 0) ||
+       record.funding.topUp + record.funding.adjustment > record.credits)) throw new Error('Invalid assistant debit');
+  if (record.reservationId !== undefined || record.originalCycleStart !== undefined || (record.actionClass === 'refund' && record.funding)) {
+    if (record.actionClass !== 'refund' || !record.reservationId || record.id !== record.reservationId + '-refund' ||
+        !record.originalCycleStart || !Number.isFinite(Date.parse(record.originalCycleStart)) || !record.funding ||
+        ![record.funding.topUp, record.funding.adjustment].every(n => Number.isSafeInteger(n) && n <= 0) ||
+        record.funding.topUp + record.funding.adjustment < record.credits) throw new Error('Invalid assistant refund');
+  }
   if (!validCredits || !record.action || !record.actorId ||
       !Number.isFinite(Date.parse(record.cycleStart)) || !Number.isFinite(Date.parse(record.createdAt)) ||
       [record.inputTokens, record.outputTokens, record.cacheReadTokens, record.cacheWriteTokens].some(n => !Number.isSafeInteger(n) || n < 0)) throw new Error('Invalid assistant ledger');

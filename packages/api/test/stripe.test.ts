@@ -5,7 +5,7 @@ import type { AuthClaims, OutboxEvent } from '@freedms/shared';
 import { createHandler } from '../src/handler.js';
 import { gatewayHandler } from '../src/gateway.js';
 import { MemoryRepositories } from '../src/memory.js';
-import { AssistantBilling } from '../src/assistant-billing.js';
+import { ANSWER_PRICE, AssistantBilling } from '../src/assistant-billing.js';
 import { billingReturnUrl } from '../src/assistant-stripe.js';
 import { HttpStripeBilling, UnconfiguredStripeBilling, stripeBillingFromEnv, verifyStripeSignature,
   type StripeBilling, type StripeBillingEvent, type StripeSubscription, type AssistantTier } from '../src/stripe.js';
@@ -233,6 +233,40 @@ test('concurrent checkout retries share one persisted purchase; another selectio
   const result = await Promise.all([s.call('/assistant/admin/billing/checkout', {tier: 'assistant'}), s.call('/assistant/admin/billing/checkout', {tier: 'assistant'})]);
   assert.ok(result.every(row => row.status === 200)); assert.equal(new Set(attempts).size, 1);
   assert.equal((await s.call('/assistant/admin/billing/checkout', {tier: 'assistant-heavy'})).status, 409);
+});
+
+test('#335: unspent late adjustments survive paid renewal and spent adjustments do not return', async () => {
+  const s = await setup();
+  await s.activate();
+  const repo = s.repos.forTenant('A');
+  const actor = {tenantId: 'A', userId: 'website-chat', role: 'staff' as const};
+  const billing = new AssistantBilling(repo, () => time);
+  const meter = await billing.siteChatMeter(actor);
+  assert.equal(await meter!.reserve!('website-chat-answer', ANSWER_PRICE), undefined);
+  await meter!.noteRefundOwed!();
+  async function renew(month: number) {
+    const periodStart = '2026-0' + month + '-01T00:00:00.000Z';
+    const periodEnd = '2026-0' + (month + 1) + '-01T00:00:00.000Z';
+    s.setDate(periodStart);
+    assert.equal((await s.deliver({id: 'evt_' + month, customerId: 'cus_A',
+      subscription: subscription({periodStart, periodEnd, invoiceId: 'in_' + month})})).statusCode, 200);
+    return new AssistantBilling(repo, () => new Date(periodStart));
+  }
+  const february = await renew(2);
+  await february.siteChatMeter(actor);
+  const march = await renew(3);
+  const pool = await march.pool(actor);
+  assert.equal(pool.adjustmentCredits, 1);
+  assert.equal(pool.topUpCredits, 0);
+  assert.equal(pool.balanceCredits, pool.allotmentCredits + 1);
+  const cycle = (await repo.assistantCycle(pool.cycleStart))!;
+  await repo.saveAssistantCycle({...cycle, allotmentCredits: 0, version: cycle.version + 1}, cycle.version);
+  const next = await march.siteChatMeter(actor);
+  assert.equal(await next!.reserve!('website-chat-answer', ANSWER_PRICE), undefined);
+  assert.equal((await march.pool(actor)).balanceCredits, 0);
+  const april = await renew(4);
+  assert.equal((await april.pool(actor)).adjustmentCredits, 0);
+  assert.deepEqual(await repo.pendingAssistantRefunds(), []);
 });
 
 test('credits wait for the exact paid renewal and purchased credits carry forward once', async () => {

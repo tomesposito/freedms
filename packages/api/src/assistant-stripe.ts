@@ -1,3 +1,4 @@
+import { assistantCarry } from './assistant-settlement.js';
 import { randomUUID } from 'node:crypto';
 import { assistantTiers, type AssistantPlan, type AssistantCycle, type OutboxEvent, type Principal } from '@freedms/shared';
 import { AssistantBilling, assistantCycleDates, DEFAULT_ASSISTANT_CREDIT_CAP, DEFAULT_ASSISTANT_OVERAGE_CAP } from './assistant-billing.js';
@@ -91,7 +92,8 @@ export async function billingAction(repository: TenantRepository, stripe: Stripe
   return stripe.checkoutSubscription(link.customerId, link.purchase.tier, userIds.length, returnUrl, link.purchase);
 }
 
-async function paidCycle(repo: TenantRepository, old: AssistantPlan | undefined, sub: StripeSubscription, tenantId: string, now: Date) {
+async function paidCycle(repo: TenantRepository, old: AssistantPlan | undefined, sub: StripeSubscription, tenantId: string, now: Date):
+  Promise<{cycle: AssistantCycle; previousCycle?: {id: string; version: number}}> {
   const start = sub.periodStart, end = sub.periodEnd, capacity = sub.quantity! * assistantTiers[sub.tier].creditsPerUser;
   const current = await repo.assistantCycle(start);
   if (current) {
@@ -101,10 +103,9 @@ async function paidCycle(repo: TenantRepository, old: AssistantPlan | undefined,
     return {cycle: {...current, billedUserCount: sub.quantity!, paidCapacity: Math.max(previousCapacity, capacity), allotmentCredits: current.allotmentCredits + added, version: current.version + 1}};
   }
   const previous = old?.paidPeriodStart ? await repo.assistantCycle(old.paidPeriodStart) : undefined;
-  const used = previous ? (await repo.assistantLedger(previous.cycleStart)).reduce((sum, row) => sum + row.credits, 0) : 0;
-  const carry = previous ? Math.max(0, previous.topUpCredits - Math.max(0, used - previous.allotmentCredits)) : 0;
+  const carry = previous ? assistantCarry(previous, await repo.assistantLedger(previous.cycleStart)) : {topUpCredits: 0};
   return {cycle: {id: start, tenantId, cycleStart: start, cycleEnd: end, billedUserCount: sub.quantity!, paidCapacity: capacity,
-    allotmentCredits: capacity, topUpCredits: carry, version: 1}, ...(previous ? {previousCycle: {id: previous.id, version: previous.version}} : {})};
+    allotmentCredits: capacity, ...carry, version: 1}, ...(previous ? {previousCycle: {id: previous.id, version: previous.version}} : {})};
 }
 export async function stripeWebhook(repositories: RepositoryFactory, stripe: StripeBilling, raw: string, signature: string | undefined, now: Date, sandboxOwner?: Pick<Principal, 'userId' | 'tenantId'> | null) {
   const event = await stripe.verifyEvent(raw, signature);
