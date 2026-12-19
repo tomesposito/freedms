@@ -255,15 +255,32 @@ export class AssistantBilling implements AssistantEntitlement {
     };
     // Append the immutable audit marker and tenant-wide pointer atomically,
     // independent of the cycle version, before attempting the refund.
+    // markerWritten is set only on confirmed persistence (#324): a resolved
+    // append, or a read-back that finds the marker after an append threw.
+    // A throw is ambiguous — the memory repository throws on a duplicate
+    // (already durable) while an infrastructure failure stores nothing —
+    // so an unconfirmed write is retried here and again on release, and
+    // is never recorded as success.
+    const markerId = (entry: AssistantLedgerEntry) => `${entry.id}-refund-pending`;
+    const markerDurable = async (entry: AssistantLedgerEntry): Promise<boolean> => {
+      const pending = await this.repository.pendingAssistantRefunds().catch(() => undefined);
+      if (pending?.some(row => row.id === markerId(entry))) return true;
+      const rows = await this.repository.assistantLedger(entry.cycleStart).catch(() => undefined);
+      return rows?.some(row => row.id === markerId(entry)) ?? false;
+    };
     const ensureMarker = async () => {
       const entry = reservation;
       if (!entry || markerWritten) return;
-      try {
-        await this.repository.appendAssistantLedger({id: `${entry.id}-refund-pending`, tenantId: entry.tenantId, actorId: entry.actorId,
-          action: 'website-chat-answer-refund-pending', actionClass: 'usage', credits: 0, ...zeroUsage,
-          cycleStart: entry.cycleStart, createdAt: this.now().toISOString()});
-        markerWritten = true;
-      } catch { /* Retry on release. A duplicate marker is already durable. */ }
+      for (let attempt = 0; attempt < 3 && !markerWritten; attempt++) {
+        try {
+          await this.repository.appendAssistantLedger({id: markerId(entry), tenantId: entry.tenantId, actorId: entry.actorId,
+            action: 'website-chat-answer-refund-pending', actionClass: 'usage', credits: 0, ...zeroUsage,
+            cycleStart: entry.cycleStart, createdAt: this.now().toISOString()});
+          markerWritten = true;
+        } catch {
+          markerWritten = await markerDurable(entry);
+        }
+      }
     };
     const withheld = 'The assistant could not settle the answer charge. The answer has been withheld.';
     const meter: AssistantMeter = {
@@ -304,17 +321,23 @@ export class AssistantBilling implements AssistantEntitlement {
         // is adjusted once even though the ledger dedupes by id anyway.
         if (releasing) return releasing;
         releasing = (async () => {
+          let settled = false;
           try {
             await ensureMarker();
             const current = await this.currentCycleStartFor(actor);
-            if (!current) return;
-            const rows = await this.repository.assistantLedger(entry.cycleStart);
-            if (await this.settleRefund(actor, entry.id, entry.cycleStart, current, new Map(rows.map(row => [row.id, row])))) {
-              total -= entry.credits;
-              pool.balanceCredits += entry.credits;
-              reservation = undefined;
+            if (current) {
+              const rows = await this.repository.assistantLedger(entry.cycleStart);
+              settled = await this.settleRefund(actor, entry.id, entry.cycleStart, current, new Map(rows.map(row => [row.id, row])));
+              if (settled) {
+                total -= entry.credits;
+                pool.balanceCredits += entry.credits;
+                reservation = undefined;
+              }
             }
           } catch { /* Keep the reservation and durable marker for another attempt. */ }
+          // An unsettled refund survives this process only through the
+          // durable marker, so pursue it once more before giving up (#324).
+          if (!settled) await ensureMarker();
         })().finally(() => { releasing = undefined; });
         return releasing;
       },

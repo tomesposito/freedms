@@ -244,6 +244,59 @@ test('#284: a refund lost with its meter is reconciled by the next meter, from t
   assert.equal((await s.billing.pool(s.actor)).usedCredits, 0);
 });
 
+test('#324: simultaneous marker and refund failures are not recorded as durable, and a later release lands the refund exactly once', async () => {
+  const s = await setup(); await s.plan(); await s.balance(1);
+  const shopper = {tenantId: s.actor.tenantId, userId: 'website-chat', role: 'staff' as const};
+  const append = s.repo.appendAssistantLedger;
+  const commit = s.repo.commitAssistantLedger;
+  let appendAttempts = 0;
+  s.repo.appendAssistantLedger = async () => { appendAttempts++; throw new Error('storage offline'); };
+  s.repo.commitAssistantLedger = async (entries, cycle, version) => {
+    if (entries.some(row => row.actionClass === 'refund')) throw new Error('storage offline');
+    return commit(entries, cycle, version);
+  };
+  const meter = await s.billing.siteChatMeter(shopper);
+  assert.ok(meter?.reserve && meter.releaseReservation && meter.noteRefundOwed);
+  assert.equal(await meter.reserve('website-chat-answer', ANSWER_PRICE), undefined);
+  await meter.noteRefundOwed();
+  await meter.releaseReservation();
+  // Nothing durable was written: no marker, no refund. The failed append
+  // was retried rather than believed, and the debit still stands.
+  let rows = await s.repo.assistantLedger('2026-01-01');
+  assert.equal(rows.filter(row => row.action === 'website-chat-answer-refund-pending').length, 0);
+  assert.equal(rows.filter(row => row.actionClass === 'refund').length, 0);
+  assert.ok(appendAttempts > 1, 'unconfirmed marker writes are retried, not recorded as success');
+  assert.equal(await meter.finish(), 1);
+  // Storage recovers; the same meter's next release lands the refund once.
+  s.repo.appendAssistantLedger = append;
+  s.repo.commitAssistantLedger = commit;
+  await meter.releaseReservation();
+  rows = await s.repo.assistantLedger('2026-01-01');
+  assert.equal(rows.filter(row => row.action === 'website-chat-answer-refund-pending').length, 1);
+  assert.equal(rows.filter(row => row.actionClass === 'refund').length, 1);
+  assert.equal(await meter.finish(), 0);
+  assert.equal((await s.billing.pool(s.actor)).usedCredits, 0);
+});
+
+test('#324: a marker append that lands but reports failure is confirmed by read-back and never rewritten', async () => {
+  const s = await setup(); await s.plan(); await s.balance(1);
+  const shopper = {tenantId: s.actor.tenantId, userId: 'website-chat', role: 'staff' as const};
+  const append = s.repo.appendAssistantLedger;
+  let appends = 0;
+  s.repo.appendAssistantLedger = async record => { appends++; await append(record); throw new Error('response lost'); };
+  const meter = await s.billing.siteChatMeter(shopper);
+  assert.ok(meter?.reserve && meter.releaseReservation && meter.noteRefundOwed);
+  assert.equal(await meter.reserve('website-chat-answer', ANSWER_PRICE), undefined);
+  await meter.noteRefundOwed();
+  await meter.noteRefundOwed();
+  assert.equal(appends, 1, 'the read-back confirms the durable marker, so later calls do not append again');
+  await meter.releaseReservation();
+  const rows = await s.repo.assistantLedger('2026-01-01');
+  assert.equal(rows.filter(row => row.action === 'website-chat-answer-refund-pending').length, 1);
+  assert.equal(rows.filter(row => row.actionClass === 'refund').length, 1);
+  assert.equal((await s.billing.pool(s.actor)).usedCredits, 0);
+});
+
 test('#284: an unreadable original cycle blocks the cross-cycle fallback instead of risking a double credit', async () => {
   const s = await setup();
   await s.plan({stripeSubscriptionId: 'sub_A', paidPeriodStart: '2026-01-01', paidPeriodEnd: '2026-02-01'});
