@@ -677,18 +677,35 @@ export class DynamoRepositories implements RepositoryFactory {
             ExpressionAttributeNames: {'#d': 'data', '#v': 'version'}, ExpressionAttributeValues: {':v': planVersion}}},
           put(`ASSISTANTCYCLE#${requireCycleStart(cycle.id)}`, updated, '#d.#v = :v', cycle.version),
           put(`ASSISTANTLEDGER#${requireCycleStart(cycle.cycleStart)}#${entries[0].id}`, {entries: rows}),
+          ...rows.filter(row => row.action === 'website-chat-answer' && row.actionClass === 'answer')
+            .map(row => put(`ASSISTANTRESERVATION#${row.id}`, row)),
           // Only one cycle can consume this tenant-wide marker, even across renewals.
-          ...rows.filter(row => row.reservationId).map(row => ({Delete: {TableName: this.table,
-            Key: key(`ASSISTANTREFUND#${row.id}-pending`), ConditionExpression: 'attribute_exists(PK)'}})),
+          ...rows.filter(row => row.reservationId).flatMap(row => [
+            {Delete: {TableName: this.table, Key: key(`ASSISTANTREFUND#${row.id}-pending`), ConditionExpression: 'attribute_exists(PK)'}},
+            {Delete: {TableName: this.table, Key: key(`ASSISTANTRESERVATION#${row.reservationId}`)}},
+          ]),
         ]);
       },
       appendAssistantLedger: async record => {
         assertAssistantLedger(tenantId, record);
+        const delivered = record.action === 'website-chat-answer-delivered';
+        const id = record.id.slice(0, delivered ? -'-delivered'.length : -'-refund-pending'.length);
         await transact([
           put(`ASSISTANTLEDGER#${requireCycleStart(record.cycleStart)}#${requireId(record.id)}`, record),
-          ...(record.action === 'website-chat-answer-refund-pending' ? [put(`ASSISTANTREFUND#${record.id}`, record)] : []),
+          // Delivery and refund compete for the same reservation. A stale scan
+          // cannot recreate a refund pointer after delivery or settlement.
+          ...(record.action === 'website-chat-answer-refund-pending' ? [
+            {ConditionCheck: {TableName: this.table, Key: key(`ASSISTANTRESERVATION#${id}`), ConditionExpression: 'attribute_exists(PK)'}},
+            put(`ASSISTANTREFUND#${record.id}`, record),
+          ] : []),
+          ...(delivered ? [
+            {Delete: {TableName: this.table, Key: key(`ASSISTANTRESERVATION#${id}`), ConditionExpression: 'attribute_exists(PK)'}},
+            {Delete: {TableName: this.table, Key: key(`ASSISTANTREFUND#${id}-refund-pending`)}},
+          ] : []),
         ]);
       },
+      pendingAssistantReservations: () => listRows<AssistantLedgerEntry>('ASSISTANTRESERVATION#'),
+      clearAssistantReservation: id => transact([{Delete: {TableName: this.table, Key: key(`ASSISTANTRESERVATION#${requireId(id)}`)}}]),
       pendingAssistantRefunds: () => listRows<AssistantLedgerEntry>('ASSISTANTREFUND#'),
       assistantLedger: async start => (await listRows<AssistantLedgerEntry | {entries: AssistantLedgerEntry[]}>(`ASSISTANTLEDGER#${requireCycleStart(start)}#`)).flatMap(row => 'entries' in row ? row.entries : [row]),
       ideas: () => listRows<Idea>('IDEA#'),

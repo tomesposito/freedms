@@ -43,6 +43,8 @@ export interface TenantRepository {
   /** Atomically publish a completed turn and advance the cycle version; stale snapshots fail closed. */
   commitAssistantLedger(entries: AssistantLedgerEntry[], cycle: AssistantCycle, planVersion: number): Promise<void>;
   appendAssistantLedger(entry: AssistantLedgerEntry): Promise<void>;
+  pendingAssistantReservations(): Promise<AssistantLedgerEntry[]>;
+  clearAssistantReservation(id: string): Promise<void>;
   pendingAssistantRefunds(): Promise<AssistantLedgerEntry[]>;
   assistantLedger(cycleStart: string): Promise<AssistantLedgerEntry[]>;
   mcpRegistration(clientId: string): Promise<McpRegistration | undefined>;
@@ -549,6 +551,8 @@ export function assertAssistantCycle(tenantId: string, record: AssistantCycle, e
 }
 export function assertAssistantLedger(tenantId: string, record: AssistantLedgerEntry) {
   assertScope(tenantId, record);
+  if (record.action === 'website-chat-answer-delivered' &&
+      (record.actionClass !== 'usage' || !record.id.endsWith('-delivered'))) throw new Error('Invalid assistant delivery');
   const prices = {read: 1, write: 2, photo: 3, answer: 1, usage: 0};
   const validCredits = record.actionClass === 'refund'
     ? Number.isSafeInteger(record.credits) && record.credits < 0

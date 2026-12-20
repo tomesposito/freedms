@@ -278,7 +278,7 @@ export async function runSiteChat(args: {
 }): Promise<SiteChatResult> {
   const {repo, provider, meter, info, photoBase} = args;
   const now = args.now ?? (() => performance.now());
-  const deadline = now() + SITE_CHAT_TURN_BUDGET_MS;
+  let deadline = now() + SITE_CHAT_TURN_BUDGET_MS;
   const totalRemaining = () => deadline - now();
   const remainingWork = () => totalRemaining() - ASSISTANT_SETTLEMENT_RESERVE_MS;
   const usage = {...zeroUsage};
@@ -417,6 +417,15 @@ export async function runSiteChat(args: {
     // it does not overlap the writes below; if this process dies while
     // the usage write is stalled, the next meter's reconciliation pass
     // settles the refund from the marker instead of losing it.
+    // Don't return an answer that recovery would later treat as undelivered.
+    // On unconfirmed delivery, use the same bounded cleanup as a failed turn.
+    let deliveryFailed = false;
+    if (delivered && meter.noteDelivered) {
+      deadline = Math.min(deadline, now() + ASSISTANT_SETTLEMENT_RESERVE_MS);
+      try { deliveryFailed = await withinAssistantBudget(() => meter.noteDelivered!(), totalRemaining()) === expired; }
+      catch { deliveryFailed = true; }
+      if (deliveryFailed) delivered = false;
+    }
     if (!delivered && meter.noteRefundOwed) {
       try { await withinAssistantBudget(() => meter.noteRefundOwed!(), totalRemaining()); } catch { /* The release below still attempts the refund. */ }
     }
@@ -442,6 +451,7 @@ export async function runSiteChat(args: {
       await withinAssistantBudget(() => pending, totalRemaining());
     }
     void meter.finish().catch(() => {});
+    if (deliveryFailed) throw assistantFailure();
   }
 }
 

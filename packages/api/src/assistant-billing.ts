@@ -10,6 +10,8 @@ import { assistantBalances, assistantCarry, DEFAULT_ASSISTANT_OVERAGE_CAP } from
 export { DEFAULT_ASSISTANT_OVERAGE_CAP } from './assistant-settlement.js';
 export const DEFAULT_ASSISTANT_CREDIT_CAP = 25;
 export const PHOTO_PRICE = {actionClass: 'photo', credits: 3} as const;
+// Well beyond the 45s turn budget including the 5s settlement reserve.
+export const SITE_CHAT_RESERVATION_EXPIRY_MS = 10 * 60_000;
 export const ANSWER_PRICE = {actionClass: 'answer', credits: 1} as const;
 export const zeroUsage: AssistantTokenUsage = {inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0};
 export function priceForTool(name: string) {
@@ -42,6 +44,7 @@ export interface AssistantMeter {
   beforeWrite(price: {credits: number}): Promise<string | undefined>;
   reserve?(action: string, price: {actionClass: 'answer'; credits: number}): Promise<string | undefined>;
   releaseReservation?(): Promise<void>;
+  noteDelivered?(): Promise<void>;
   noteRefundOwed?(): Promise<void>;
   charge(action: string, price: Pick<AssistantLedgerEntry, 'actionClass' | 'credits'>, usage?: AssistantTokenUsage, photoBackgroundUsage?: PhotoBackgroundUsage, entryId?: string): Promise<string | undefined>;
   recordUsage?(usage: AssistantTokenUsage, photoBackgroundUsage?: PhotoBackgroundUsage): Promise<void>;
@@ -140,7 +143,7 @@ export class AssistantBilling implements AssistantEntitlement {
     return pool.balanceCredits + (pool.overageEnabled ? pool.overageCapCredits : 0) >= ANSWER_PRICE.credits ? pool : undefined;
   }
   /** #284: commit one ledger entry with the lost-ack dedupe the ledger
-   * already carries: retry only CONFLICTs, with the same id, against the
+   * already carries: retry conflicts and unconfirmed reservations, with the same id, against the
    * entry's own cycle; an entry found durable by id counts as committed. */
   private async commitEntry(actor: Actor, entry: AssistantLedgerEntry): Promise<boolean> {
     try {
@@ -151,6 +154,14 @@ export class AssistantBilling implements AssistantEntitlement {
         try {
           await this.repository.commitAssistantLedger([entry], cycle, plan.version);
         } catch (error) {
+          // #325: the answer and its recovery pointer share one transaction.
+          // Retry the same id on ambiguity. If confirmation never arrives,
+          // withhold inference: even a late commit carries its own recovery record.
+          if (entry.action === 'website-chat-answer' && entry.actionClass === 'answer') {
+            const pending = await this.repository.pendingAssistantReservations().catch(() => []);
+            if (pending.some(row => row.id === entry.id && row.cycleStart === entry.cycleStart)) return true;
+            continue;
+          }
           // A lost acknowledgement may mean the entry is already durable.
           if (!(await this.repository.assistantLedger(entry.cycleStart)).some(row => row.id === entry.id)) {
             if (!(error instanceof ApiError) || error.code !== 'CONFLICT' || attempt === 4) throw error;
@@ -172,6 +183,7 @@ export class AssistantBilling implements AssistantEntitlement {
     original: Map<string, AssistantLedgerEntry>): Promise<boolean> {
     const id = reservationId + '-refund';
     if (original.has(id)) return true;
+    if (original.has(reservationId + '-delivered')) return false;
     const reservation = original.get(reservationId);
     if (!reservation?.funding || reservation.actionClass !== 'answer') return false;
     const {topUp, adjustment} = reservation.funding;
@@ -182,15 +194,52 @@ export class AssistantBilling implements AssistantEntitlement {
       action: 'website-chat-answer-refund', actionClass: 'refund', credits: -reservation.credits,
       funding, ...zeroUsage, createdAt: this.now().toISOString()});
   }
+  // #324: only a resolved atomic append or a positive read-back confirms the
+  // marker. A duplicate can mean an earlier attempt lost its acknowledgement.
+  private async appendReservationMarker(entry: AssistantLedgerEntry, outcome: 'refund-pending' | 'delivered'): Promise<boolean> {
+    const id = entry.id + '-' + outcome;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await this.repository.appendAssistantLedger({id, tenantId: entry.tenantId, actorId: entry.actorId,
+          action: 'website-chat-answer-' + outcome, actionClass: 'usage', credits: 0, ...zeroUsage,
+          cycleStart: entry.cycleStart, createdAt: this.now().toISOString()});
+        return true;
+      } catch {
+        if (outcome === 'refund-pending') {
+          const pending = await this.repository.pendingAssistantRefunds().catch(() => []);
+          if (pending.some(row => row.id === id)) return true;
+        }
+        const rows = await this.repository.assistantLedger(entry.cycleStart).catch(() => []);
+        if (rows.some(row => row.id === id)) return true;
+      }
+    }
+    return false;
+  }
   private async reconcilePendingRefunds(actor: Actor, current: string): Promise<void> {
     const originals = new Map<string, Map<string, AssistantLedgerEntry>>();
-    for (const marker of await this.repository.pendingAssistantRefunds()) {
-      const start = marker.cycleStart;
+    const ledger = async (start: string) => {
       if (!originals.has(start)) {
         const rows = await this.repository.assistantLedger(start).catch(() => []);
         originals.set(start, new Map(rows.map(row => [row.id, row])));
       }
-      await this.settleRefund(actor, marker.id.slice(0, -'-refund-pending'.length), start, current, originals.get(start)!);
+      return originals.get(start)!;
+    };
+    const refunds = await this.repository.pendingAssistantRefunds().catch(() => []);
+    const owed = new Set(refunds.map(marker => marker.id.slice(0, -'-refund-pending'.length)));
+    for (const marker of refunds) {
+      const id = marker.id.slice(0, -'-refund-pending'.length);
+      await this.settleRefund(actor, id, marker.cycleStart, current, await ledger(marker.cycleStart));
+    }
+    const cutoff = this.now().getTime() - SITE_CHAT_RESERVATION_EXPIRY_MS;
+    for (const entry of await this.repository.pendingAssistantReservations()) {
+      const {id, cycleStart} = entry;
+      if (Date.parse(entry.createdAt) >= cutoff || owed.has(id)) continue;
+      const original = await ledger(cycleStart);
+      if (original.has(id + '-refund') || original.has(id + '-delivered')) {
+        await this.repository.clearAssistantReservation(id);
+      } else if (original.has(id) && await this.appendReservationMarker(entry, 'refund-pending')) {
+        await this.settleRefund(actor, id, cycleStart, current, original);
+      }
     }
   }
   /** #286: did a ledger entry with this exact id land? Callers that charge
@@ -253,34 +302,8 @@ export class AssistantBilling implements AssistantEntitlement {
       total += entry.credits; pool.balanceCredits -= entry.credits;
       return true;
     };
-    // Append the immutable audit marker and tenant-wide pointer atomically,
-    // independent of the cycle version, before attempting the refund.
-    // markerWritten is set only on confirmed persistence (#324): a resolved
-    // append, or a read-back that finds the marker after an append threw.
-    // A throw is ambiguous — the memory repository throws on a duplicate
-    // (already durable) while an infrastructure failure stores nothing —
-    // so an unconfirmed write is retried here and again on release, and
-    // is never recorded as success.
-    const markerId = (entry: AssistantLedgerEntry) => `${entry.id}-refund-pending`;
-    const markerDurable = async (entry: AssistantLedgerEntry): Promise<boolean> => {
-      const pending = await this.repository.pendingAssistantRefunds().catch(() => undefined);
-      if (pending?.some(row => row.id === markerId(entry))) return true;
-      const rows = await this.repository.assistantLedger(entry.cycleStart).catch(() => undefined);
-      return rows?.some(row => row.id === markerId(entry)) ?? false;
-    };
     const ensureMarker = async () => {
-      const entry = reservation;
-      if (!entry || markerWritten) return;
-      for (let attempt = 0; attempt < 3 && !markerWritten; attempt++) {
-        try {
-          await this.repository.appendAssistantLedger({id: markerId(entry), tenantId: entry.tenantId, actorId: entry.actorId,
-            action: 'website-chat-answer-refund-pending', actionClass: 'usage', credits: 0, ...zeroUsage,
-            cycleStart: entry.cycleStart, createdAt: this.now().toISOString()});
-          markerWritten = true;
-        } catch {
-          markerWritten = await markerDurable(entry);
-        }
-      }
+      if (reservation && !markerWritten) markerWritten = await this.appendReservationMarker(reservation, 'refund-pending');
     };
     const withheld = 'The assistant could not settle the answer charge. The answer has been withheld.';
     const meter: AssistantMeter = {
@@ -313,6 +336,11 @@ export class AssistantBilling implements AssistantEntitlement {
           markerWritten = false;
         } finally { reserving = false; }
       },
+      noteDelivered: async () => {
+        if (!reservation) return;
+        if (!await this.appendReservationMarker(reservation, 'delivered')) throw new Error('Unconfirmed chat delivery');
+        reservation = undefined;
+      },
       noteRefundOwed: async () => { await ensureMarker(); },
       releaseReservation: async () => {
         const entry = reservation;
@@ -335,8 +363,7 @@ export class AssistantBilling implements AssistantEntitlement {
               }
             }
           } catch { /* Keep the reservation and durable marker for another attempt. */ }
-          // An unsettled refund survives this process only through the
-          // durable marker, so pursue it once more before giving up (#324).
+          // Confirm the marker for immediate recovery without waiting for expiry.
           if (!settled) await ensureMarker();
         })().finally(() => { releasing = undefined; });
         return releasing;

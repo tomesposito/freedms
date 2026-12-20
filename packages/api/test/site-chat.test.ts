@@ -97,6 +97,8 @@ test('grounded turn: answer traces to the retrieved record, one credit, source l
   const answers = rows.filter(row => row.action === 'website-chat-answer');
   assert.equal(answers.length, 1);
   assert.equal(answers[0].credits, 1);
+  assert.ok(rows.some(row => row.id === answers[0].id + '-delivered' && row.action === 'website-chat-answer-delivered'));
+  assert.deepEqual(await repositories.forTenant('A').pendingAssistantReservations(), []);
   const usageRows = rows.filter(row => row.action === 'provider-usage');
   assert.equal(usageRows.length, 1);
   for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const) {
@@ -331,6 +333,25 @@ test('unconfigured provider hides the chat even with the toggle on; chat turns a
   for (let i = 0; i < 20; i++) assert.equal((await chat({message: 'Hello'})).statusCode, 200);
   assert.equal((await chat({message: 'Hello'})).statusCode, 429);
   assert.equal((await chat({message: 'Hello'}, 'A', 'someone-else')).statusCode, 200);
+});
+
+test('#325: unconfirmed delivery withholds the reply and releases the charge', async () => {
+  const provider = new FakeProvider('direct');
+  const {repositories, pool} = await setup(provider);
+  const repo = repositories.forTenant('A');
+  const meter = await siteChatMeterFor(repo, start, {provider, seedLocalPlan: true}, 'A');
+  assert.ok(meter);
+  const append = repo.appendAssistantLedger;
+  repo.appendAssistantLedger = async row => {
+    if (row.action === 'website-chat-answer-delivered') throw Error('delivery unavailable');
+    await append(row);
+  };
+  await assert.rejects(runSiteChat({
+    repo, provider, meter, tenantId: 'A', info: {storeName: 'Dealer A', phone: '', address: '', hours: '', about: ''},
+    photoBase: '', history: [], message: 'Hello',
+  }), (error: unknown) => error instanceof ApiError && error.status === 502);
+  assert.equal((await pool()).usedCredits, 0);
+  assert.deepEqual(await repo.pendingAssistantReservations(), []);
 });
 
 test('site chat shrinks provider timeouts as the work deadline approaches and refunds on expiry', async () => {

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import type { AssistantPlan, AuthClaims, OutboxEvent } from '@freedms/shared';
-import { ANSWER_PRICE, AssistantBilling, assistantCycleDates, proratedAssistantCredits, priceForTool, PHOTO_PRICE, zeroUsage } from '../src/assistant-billing.js';
+import { ANSWER_PRICE, SITE_CHAT_RESERVATION_EXPIRY_MS, AssistantBilling, assistantCycleDates, proratedAssistantCredits, priceForTool, PHOTO_PRICE, zeroUsage } from '../src/assistant-billing.js';
 import { MemoryRepositories } from '../src/memory.js';
 import { createHandler } from '../src/handler.js';
 import { runAssistant } from '../src/assistant.js';
@@ -664,13 +664,18 @@ test('legacy plan normalizes missing overage cap and repository rejects invalid 
 // atomically. The same settlement scenarios run against both implementations.
 async function settlementSetup(kind: 'memory' | 'dynamo', credits: number, overage = 0) {
   const s = await setup(); await s.plan({overageEnabled: overage > 0, overageCapCredits: overage}); await s.balance(credits);
-  if (kind === 'memory') return s;
+  if (kind === 'memory') return {...s, other: s.repositories.forTenant('B')};
   const { DynamoRepositories } = await import('../src/dynamo.js');
   const { GetCommand, QueryCommand, TransactWriteCommand } = await import('@aws-sdk/lib-dynamodb');
-  const rows = new Map<string, unknown>([
+  const primary = new Map<string, unknown>([
     ['ASSISTANTPLAN', await s.repo.assistantPlan()], ['ASSISTANTCYCLE#2026-01-01', await s.repo.assistantCycle('2026-01-01')],
   ]);
+  const secondary = new Map<string, unknown>();
   const client = {send: async (command: InstanceType<typeof GetCommand> | InstanceType<typeof QueryCommand> | InstanceType<typeof TransactWriteCommand>) => {
+    const pk = command instanceof GetCommand ? command.input.Key!.PK
+      : command instanceof QueryCommand ? command.input.ExpressionAttributeValues![':pk']
+      : command.input.TransactItems![0].ConditionCheck?.Key?.PK ?? command.input.TransactItems![0].Put?.Item?.PK ?? command.input.TransactItems![0].Delete?.Key?.PK;
+    const rows = pk === 'TENANT#A' ? primary : secondary;
     if (command instanceof GetCommand) {
       assert.equal(command.input.ConsistentRead, true);
       const data = rows.get(command.input.Key!.SK);
@@ -683,12 +688,15 @@ async function settlementSetup(kind: 'memory' | 'dynamo', credits: number, overa
     }
     for (const item of command.input.TransactItems!) {
       if (item.Delete) {
-        assert.equal(item.Delete.ConditionExpression, 'attribute_exists(PK)');
-        if (!rows.has(item.Delete.Key!.SK)) throw new Error('Missing refund marker');
+        if (item.Delete.ConditionExpression && !rows.has(item.Delete.Key!.SK)) throw new Error('Missing pointer');
         continue;
       }
       const operation = item.ConditionCheck ?? item.Put!;
       const key = item.ConditionCheck?.Key?.SK ?? item.Put?.Item?.SK;
+      if (operation.ConditionExpression === 'attribute_exists(PK)') {
+        if (!rows.has(key)) throw new Error('Missing reservation');
+        continue;
+      }
       const old = rows.get(key) as {version: number} | undefined;
       const expected = operation.ExpressionAttributeValues?.[':v'];
       if (expected !== undefined ? old?.version !== expected : rows.has(key))
@@ -698,17 +706,108 @@ async function settlementSetup(kind: 'memory' | 'dynamo', credits: number, overa
     for (const item of command.input.TransactItems!) if (item.Put) rows.set(item.Put.Item!.SK, structuredClone(item.Put.Item!.data));
     return {};
   }} as unknown as import('@aws-sdk/lib-dynamodb').DynamoDBDocumentClient;
-  const dynamo = new DynamoRepositories('offline', client).forTenant('A');
+  const repositories = new DynamoRepositories('offline', client);
+  const dynamo = repositories.forTenant('A');
   const repo = {...s.repo, assistantPlan: dynamo.assistantPlan, assistantCycle: dynamo.assistantCycle,
+    pendingAssistantReservations: dynamo.pendingAssistantReservations, clearAssistantReservation: dynamo.clearAssistantReservation,
     pendingAssistantRefunds: dynamo.pendingAssistantRefunds, appendAssistantLedger: dynamo.appendAssistantLedger,
     assistantLedger: dynamo.assistantLedger, commitAssistantLedger: dynamo.commitAssistantLedger,
     saveAssistantPlan: dynamo.saveAssistantPlan, saveAssistantCycle: dynamo.saveAssistantCycle};
-  return {...s, repo, billing: new AssistantBilling(repo, () => new Date('2026-01-01T12:00:00Z'))};
+  const other = {...repositories.forTenant('B'), workspaceUsers: s.repositories.forTenant('B').workspaceUsers};
+  return {...s, repo, other, billing: new AssistantBilling(repo, () => new Date('2026-01-01T12:00:00Z'))};
 }
 
 for (const kind of ['memory', 'dynamo'] as const) {
-  for (const source of ['allotment', 'topUp'] as const) test(`${kind}: #323 stranded ${source} refund survives renewal and concurrent reconciliation`, async () => {
-    const s = await settlementSetup(kind, source === 'allotment' ? 1 : 0);
+  const januaryStart = '2026-01-01';
+  const afterExpiry = new Date(Date.parse('2026-01-01T12:00:00Z') + SITE_CHAT_RESERVATION_EXPIRY_MS + 1);
+  test(`${kind}: #325 a killed turn recovers the last credit exactly once, only after expiry and only for its tenant`, async () => {
+    const {billing, actor, repo, other} = await settlementSetup(kind, 1);
+    assert.equal(await (await billing.siteChatMeter(actor))!.reserve!('website-chat-answer', ANSWER_PRICE), undefined);
+    const [pending] = await repo.pendingAssistantReservations();
+    assert.deepEqual(await other.pendingAssistantReservations(), []);
+    await other.clearAssistantReservation(pending.id);
+    assert.ok(await new AssistantBilling(other, () => afterExpiry, true).siteChatMeter({...actor, tenantId: 'B'}));
+    const boundary = new AssistantBilling(repo, () => new Date(afterExpiry.getTime() - 1));
+    assert.equal(await boundary.siteChatMeter(actor), undefined);
+    assert.deepEqual(await repo.pendingAssistantReservations(), [pending]);
+    assert.deepEqual(await repo.assistantLedger(januaryStart), [pending]);
+    const later = new AssistantBilling(repo, () => afterExpiry);
+    await Promise.all([later.siteChatMeter(actor), later.siteChatMeter(actor)]);
+    assert.ok(await later.siteChatMeter(actor));
+    assert.equal((await later.pool(actor)).balanceCredits, 1);
+    assert.deepEqual((await repo.assistantLedger(januaryStart)).filter(row => row.actionClass === 'refund').map(row => row.id), [pending.id + '-refund']);
+    assert.deepEqual(await repo.pendingAssistantReservations(), []);
+    assert.deepEqual(await repo.pendingAssistantRefunds(), []);
+  });
+
+  for (const delivered of [true, false]) test(`${kind}: #325 ${delivered ? 'delivery' : 'release'} resolves the reservation before expiry`, async () => {
+    const {billing, actor, repo} = await settlementSetup(kind, 1);
+    const meter = (await billing.siteChatMeter(actor))!;
+    assert.equal(await meter.reserve!('website-chat-answer', ANSWER_PRICE), undefined);
+    const pending = await repo.pendingAssistantReservations();
+    assert.equal(pending.length, 1);
+    if (delivered) {
+      const append = repo.appendAssistantLedger;
+      let attempts = 0;
+      repo.appendAssistantLedger = async row => {
+        if (++attempts === 1) throw Error('offline');
+        await append(row);
+        throw Error('lost acknowledgement');
+      };
+      await meter.noteDelivered!();
+      assert.equal(attempts, 2);
+      repo.appendAssistantLedger = append;
+      assert.ok((await repo.assistantLedger(januaryStart)).some(row => row.id === pending[0].id + '-delivered'));
+    } else {
+      await meter.releaseReservation!();
+      await meter.releaseReservation!();
+    }
+    assert.deepEqual(await repo.pendingAssistantReservations(), []);
+    const later = new AssistantBilling(repo, () => afterExpiry);
+    await later.siteChatMeter(actor);
+    // A stale scan still has to honor the terminal ledger entry.
+    repo.pendingAssistantReservations = async () => pending;
+    await later.siteChatMeter(actor);
+    assert.equal((await later.pool(actor)).balanceCredits, delivered ? 0 : 1);
+    assert.equal((await repo.assistantLedger(januaryStart)).filter(row => row.actionClass === 'refund').length, delivered ? 0 : 1);
+  });
+
+  test(`${kind}: #325 failed reservation transaction withholds inference, lost acknowledgement confirms the atomic pointer`, async () => {
+    const {billing, actor, repo} = await settlementSetup(kind, 1);
+    const meter = (await billing.siteChatMeter(actor))!;
+    const commit = repo.commitAssistantLedger;
+    let attempts = 0;
+    repo.commitAssistantLedger = async () => { attempts++; throw Error('pending write failed'); };
+    assert.match((await meter.reserve!('website-chat-answer', ANSWER_PRICE))!, /withheld/);
+    assert.ok(attempts > 1);
+    assert.deepEqual(await repo.assistantLedger(januaryStart), []);
+    assert.deepEqual(await repo.pendingAssistantReservations(), []);
+    assert.equal((await billing.pool(actor)).balanceCredits, 1);
+    repo.commitAssistantLedger = async (...args) => { await commit(...args); throw Error('lost acknowledgement'); };
+    assert.equal(await meter.reserve!('website-chat-answer', ANSWER_PRICE), undefined);
+    assert.equal((await repo.pendingAssistantReservations()).length, 1);
+    assert.deepEqual(await repo.pendingAssistantReservations(), await repo.assistantLedger(januaryStart));
+  });
+
+  test(`${kind}: #325 a committed debit with failed acknowledgement and read-back is withheld and recoverable`, async () => {
+    const {billing, actor, repo} = await settlementSetup(kind, 1);
+    const meter = (await billing.siteChatMeter(actor))!;
+    const commit = repo.commitAssistantLedger, pending = repo.pendingAssistantReservations;
+    repo.commitAssistantLedger = async (...args) => { await commit(...args); throw Error('lost acknowledgement'); };
+    repo.pendingAssistantReservations = async () => { throw Error('read offline'); };
+    assert.match((await meter.reserve!('website-chat-answer', ANSWER_PRICE))!, /withheld/);
+    repo.commitAssistantLedger = commit;
+    repo.pendingAssistantReservations = pending;
+    assert.equal((await pending()).length, 1);
+    assert.deepEqual(await pending(), await repo.assistantLedger(januaryStart));
+    const later = new AssistantBilling(repo, () => afterExpiry);
+    assert.ok(await later.siteChatMeter(actor));
+    assert.equal((await later.pool(actor)).balanceCredits, 1);
+    assert.deepEqual(await pending(), []);
+  });
+
+  for (const source of ['allotment', 'topUp', 'killed'] as const) test(`${kind}: #323/#325 stranded ${source} refund survives renewal and concurrent reconciliation`, async () => {
+    const s = await settlementSetup(kind, source !== 'topUp' ? 1 : 0);
     const {repo, actor} = s;
     const january = '2026-01-01', february = '2026-02-01';
     async function renew(start: string, end: string) {
@@ -724,13 +823,16 @@ for (const kind of ['memory', 'dynamo'] as const) {
     {
       const meter = await s.billing.siteChatMeter(actor);
       assert.equal(await meter!.reserve!('website-chat-answer', ANSWER_PRICE), undefined);
-      await meter!.noteRefundOwed!();
-      repo.commitAssistantLedger = async () => { throw Error('offline'); };
-      await meter!.releaseReservation!();
+      if (source !== 'killed') {
+        await meter!.noteRefundOwed!();
+        repo.commitAssistantLedger = async () => { throw Error('offline'); };
+        await meter!.releaseReservation!();
+      }
     }
     repo.commitAssistantLedger = commit;
-    assert.equal((await repo.pendingAssistantRefunds()).length, 1);
-    assert.deepEqual(await s.repositories.forTenant('B').pendingAssistantRefunds(), []);
+    assert.equal((await repo.pendingAssistantRefunds()).length, source === 'killed' ? 0 : 1);
+    assert.equal((await repo.pendingAssistantReservations()).length, 1);
+    assert.deepEqual(await s.other.pendingAssistantRefunds(), []);
     await repo.saveAssistantCycle({...cycle, id: february, cycleStart: february, cycleEnd: '2026-03-01', allotmentCredits: 0, version: 1}, 0);
     await renew(february, '2026-03-01');
     const billing = new AssistantBilling(repo, () => new Date('2026-02-02'));
@@ -738,7 +840,8 @@ for (const kind of ['memory', 'dynamo'] as const) {
     repo.assistantLedger = async start => { if (start === january) throw Error('unreadable'); return read(start); };
     assert.equal(await billing.siteChatMeter(actor), undefined);
     assert.deepEqual(await read(february), []);
-    assert.equal((await repo.pendingAssistantRefunds()).length, 1);
+    assert.equal((await repo.pendingAssistantRefunds()).length, source === 'killed' ? 0 : 1);
+    assert.equal((await repo.pendingAssistantReservations()).length, 1);
     repo.assistantLedger = read;
     repo.commitAssistantLedger = async (...args) => { await commit(...args); throw Error('lost acknowledgement'); };
     await Promise.all([billing.siteChatMeter(actor), billing.siteChatMeter(actor)]);
@@ -746,6 +849,7 @@ for (const kind of ['memory', 'dynamo'] as const) {
     const next = await billing.siteChatMeter(actor);
     assert.ok(next);
     assert.deepEqual(await repo.pendingAssistantRefunds(), []);
+    assert.deepEqual(await repo.pendingAssistantReservations(), []);
     const original = await read(january);
     assert.equal(original.filter(row => row.actionClass === 'refund').length, 0);
     const reservation = original.find(row => row.actionClass === 'answer')!;
@@ -758,7 +862,7 @@ for (const kind of ['memory', 'dynamo'] as const) {
     const pool = await billing.pool(actor);
     assert.equal(pool.allotmentCredits, 0);
     assert.equal(pool.topUpCredits, source === 'topUp' ? 1 : 0);
-    assert.equal(pool.adjustmentCredits, source === 'allotment' ? 1 : 0);
+    assert.equal(pool.adjustmentCredits, source !== 'topUp' ? 1 : 0);
     assert.equal(pool.balanceCredits, 1);
     assert.equal(await next.reserve!('website-chat-answer', ANSWER_PRICE), undefined);
     assert.equal((await billing.pool(actor)).balanceCredits, 0);
