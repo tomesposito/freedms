@@ -253,9 +253,27 @@ test('#243: store facts the settings do not contain are replaced, with no source
   assert.equal(data.source, undefined);
 });
 
+const rec = (stockNumber: string, priceCents: number, mileage: number, description = ''): PublicVehicleRecord =>
+  ({id: stockNumber, stockNumber, name: 'Car', year: 2020, make: 'Ford', model: 'F-150', trim: '', price: `$${(priceCents / 100).toLocaleString('en-US')}`, priceCents, mileage, vin: '1HGCM82633A004352', photoCount: 0, description});
+
+test('#326 validator: each price and mileage belongs to the vehicle in its clause', () => {
+  const a = rec('A1', 2_000_000, 42000);
+  const b = {...rec('B2', 3_000_000, 10000), vin: '1HGCM82633A004353'};
+  const info = {storeName: 'Dealer A', phone: '', address: '', hours: '', about: ''};
+  const grounded = (reply: string) => siteChatClaimsGrounded(reply, [a, b], info, false);
+  assert.equal(grounded('Stock A1 is $30,000 and stock B2 is $20,000'), false);
+  assert.equal(grounded('Stock A1 is $20,000 and stock B2 is $30,000'), true);
+  assert.equal(grounded('Stock A1 is $20,000, stock B2 is $30,000.'), true);
+  assert.equal(grounded('Stock A1 and stock B2 are $30,000.'), false);
+  assert.equal(grounded('Stock A1 and stock B2 are available for $20,000 and $30,000.'), false);
+  assert.equal(grounded('Stock A1 has 10k miles and stock B2 has 42,000 miles.'), false);
+  assert.equal(grounded('Stock A1 has 42k miles and stock B2 has 10,000 miles.'), true);
+  assert.equal(grounded(`VIN ${a.vin} is $20,000 with 10k miles; VIN ${b.vin} is $30,000 with 42k miles.`), false);
+  assert.equal(grounded(`$20,000 for VIN ${a.vin}, $30,000 for VIN ${b.vin}.`), true);
+  assert.equal(grounded('Stock A1 and stock B2 are available.'), true);
+});
+
 test('#243 validator: claims bind to the named vehicle, substrings do not ground, closed days invert', () => {
-  const rec = (stockNumber: string, priceCents: number, mileage: number, description = ''): PublicVehicleRecord =>
-    ({id: stockNumber, stockNumber, name: 'Car', year: 2020, make: 'Ford', model: 'F-150', trim: '', price: `$${(priceCents / 100).toLocaleString('en-US')}`, priceCents, mileage, vin: '1HGCM82633A004352', photoCount: 0, description});
   const a = rec('A1', 2_000_000, 42000), b = rec('B2', 3_000_000, 10000, '15% window tint');
   const info = {storeName: 'Dealer A', phone: '555-123-4567', address: '', hours: 'Mon–Sat 9–6', about: ''};
   assert.equal(siteChatClaimsGrounded('Stock A1 costs $30,000.', [a, b], info, false), false, 'one car cannot ground another car\'s price');
@@ -271,8 +289,6 @@ test('#243 validator: claims bind to the named vehicle, substrings do not ground
 });
 
 test('#287 validator: structured fields win over free text, and day/time validate together', () => {
-  const rec = (stockNumber: string, priceCents: number, mileage: number, description = ''): PublicVehicleRecord =>
-    ({id: stockNumber, stockNumber, name: 'Car', year: 2020, make: 'Ford', model: 'F-150', trim: '', price: `$${(priceCents / 100).toLocaleString('en-US')}`, priceCents, mileage, vin: '1HGCM82633A004352', photoCount: 0, description});
   const info = {storeName: 'Dealer A', phone: '555-123-4567', address: '', hours: 'Mon–Sat 9–6, Sunday closed', about: ''};
   // A stale figure in the listing description cannot certify itself: the
   // structured price and mileage decide alone.

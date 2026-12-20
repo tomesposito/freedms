@@ -66,17 +66,22 @@ export const SITE_CHAT_FALLBACK = 'I don\'t have that in the store\'s live recor
  * the whole reply, which then takes the same fallback path as a reply with
  * no evidence at all. Replies that make no checkable claim (offering the
  * callback form, say) are untouched. */
-interface SiteChatClaim {
-  kind: 'vehicle' | 'store' | 'any';
+interface VehicleClaim {
+  kind: 'vehicle';
   raw: string;
-  vehicle?: (v: PublicVehicleRecord) => boolean;
-  store?: (info: SiteInfo) => boolean;
-  /** A stock or full-VIN claim names one vehicle: the sentence's other
-   * vehicle claims must match that same vehicle, not any retrieved one. */
+  index: number;
+  /** Stock numbers and full VINs identify the subject of a clause. */
   binds?: boolean;
-  sub?: 'phone' | 'time' | 'day';
+  vehicle: (v: PublicVehicleRecord) => boolean;
+}
+interface StoreClaim {
+  kind: 'store';
+  raw: string;
+  store?: (info: SiteInfo) => boolean;
+  sub: 'phone' | 'time' | 'day';
   day?: number;
 }
+type SiteChatClaim = VehicleClaim | StoreClaim | {kind: 'any'; raw: string};
 const escapeRe = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** Verbatim evidence match on claim boundaries only, so $32 does not ride
  * on $32,995 and 5% does not ride on 15%. */
@@ -181,25 +186,25 @@ function clockMinutes(raw: string): number | undefined {
 }
 export function extractSiteChatClaims(reply: string): SiteChatClaim[] {
   const claims: SiteChatClaim[] = [];
-  for (const match of reply.matchAll(/\$[\d,]+(?:\.\d{1,2})?|\b[\d,]+(?:\.\d{1,2})?\s*(?:dollars|usd)\b/gi)) {
+  for (const match of reply.matchAll(/\$[\d,]*\d(?:\.\d{1,2})?|\b[\d,]+(?:\.\d{1,2})?\s*(?:dollars|usd)\b/gi)) {
     const cents = Math.round(Number(match[0].replace(/[$,a-z]/gi, '')) * 100);
-    claims.push({kind: 'vehicle', raw: match[0], vehicle: v => v.priceCents === cents});
+    claims.push({kind: 'vehicle', index: match.index, raw: match[0], vehicle: v => v.priceCents === cents});
   }
   for (const match of reply.matchAll(/\b[\d,]+(?:\.\d+)?\s*(?:miles|mi)\b|\b[\d,]+-mile\b/gi)) {
     const miles = Math.round(Number(match[0].replace(/[^\d.]/g, '')));
-    claims.push({kind: 'vehicle', raw: match[0], vehicle: v => v.mileage === miles});
+    claims.push({kind: 'vehicle', index: match.index, raw: match[0], vehicle: v => v.mileage === miles});
   }
   for (const match of reply.matchAll(/\b(\d+(?:\.\d+)?)\s*k\s*(?:miles|mi)\b/gi)) {
     const miles = Math.round(Number(match[1]) * 1000);
-    claims.push({kind: 'vehicle', raw: match[0], vehicle: v => v.mileage === miles});
+    claims.push({kind: 'vehicle', index: match.index, raw: match[0], vehicle: v => v.mileage === miles});
   }
   for (const match of reply.matchAll(/\b[A-HJ-NPR-Z0-9]{17}\b/gi))
-    claims.push({kind: 'vehicle', raw: match[0], binds: true, vehicle: v => v.vin.toUpperCase() === match[0].toUpperCase()});
+    claims.push({kind: 'vehicle', index: match.index, raw: match[0], binds: true, vehicle: v => v.vin.toUpperCase() === match[0].toUpperCase()});
   for (const match of reply.matchAll(/\bvin\b[^.!?]{0,30}?\b(?:ends in|ending in|last digits are)\s*:?\s*([A-Za-z0-9]{4,})/gi))
-    claims.push({kind: 'vehicle', raw: match[0], vehicle: v => v.vin.toUpperCase().endsWith(match[1].toUpperCase())});
+    claims.push({kind: 'vehicle', index: match.index, raw: match[0], vehicle: v => v.vin.toUpperCase().endsWith(match[1].toUpperCase())});
   for (const match of reply.matchAll(/\bstock(?:\s*(?:number|no\.?|#))?\s*(?:is\s+)?[:#]?\s*([A-Za-z0-9][A-Za-z0-9-]*)/gi)) {
     if (!/\d/.test(match[1])) continue;
-    claims.push({kind: 'vehicle', raw: match[0], binds: true, vehicle: v => v.stockNumber.toLowerCase() === match[1].toLowerCase()});
+    claims.push({kind: 'vehicle', index: match.index, raw: match[0], binds: true, vehicle: v => v.stockNumber.toLowerCase() === match[1].toLowerCase()});
   }
   for (const match of reply.matchAll(/(?:\+?1[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}\b/g)) {
     const phone = digitsOf(match[0]).slice(-10);
@@ -223,6 +228,32 @@ export function extractSiteChatClaims(reply: string): SiteChatClaim[] {
     claims.push({kind: 'any', raw: match[0]});
   return claims;
 }
+function vehicleClaimsGrounded(sentence: string, claims: SiteChatClaim[], vehicles: PublicVehicleRecord[]): boolean {
+  const facts = claims.filter(claim => claim.kind === 'vehicle');
+  const bound = vehicles.filter(v => facts.some(claim => claim.binds && claim.vehicle(v)));
+  // #287: use only structured predicates, never stale listing text.
+  if (bound.length <= 1 || facts.every(claim => claim.binds)) {
+    const pool = bound.length ? bound : vehicles;
+    return facts.every(claim => pool.some(v => claim.vehicle(v)));
+  }
+
+  // #326: split only between claims so commas in prices and mileage stay intact.
+  // Require a complete pairing in each clause. Otherwise a shared subject
+  // ("stock A1 and stock B2 are $30,000") could look like a price for B2.
+  const clauses: VehicleClaim[][] = [];
+  let end = 0;
+  for (const fact of facts.sort((a, b) => a.index - b.index)) {
+    if (!clauses.length || /[,;\n]|\b(?:and|or|but|while|whereas)\b/i.test(sentence.slice(end, fact.index))) clauses.push([]);
+    clauses.at(-1)!.push(fact);
+    end = fact.index + fact.raw.length;
+  }
+  return clauses.every(clause => {
+    const names = clause.filter(claim => claim.binds);
+    if (!names.length || names.length === clause.length) return false;
+    const named = bound.filter(v => names.every(name => name.vehicle(v)));
+    return named.length === 1 && clause.every(claim => claim.vehicle(named[0]));
+  });
+}
 export function siteChatClaimsGrounded(reply: string, vehicles: PublicVehicleRecord[], info: SiteInfo, usedStoreInfo: boolean): boolean {
   // Sentence by sentence: a sentence that names one vehicle (stock or VIN)
   // binds its other vehicle claims to that vehicle, a "closed on X" day
@@ -233,18 +264,12 @@ export function siteChatClaimsGrounded(reply: string, vehicles: PublicVehicleRec
   const sentences = reply.split(/(?<=[.!?])\s+/).map(part => part.trim()).filter(Boolean);
   return (sentences.length ? sentences : [reply]).every(sentence => {
     const claims = extractSiteChatClaims(sentence);
-    const bound = vehicles.filter(v => claims.some(claim => claim.binds && claim.vehicle?.(v)));
-    const pool = bound.length ? bound : vehicles;
+    if (!vehicleClaimsGrounded(sentence, claims, vehicles)) return false;
     const preference = /\b(callback|call you|call back|reach you|works for you)\b/i.test(sentence);
     const closed = /\bclosed\b/i.test(sentence);
-    const claimedDays = claims.filter(claim => claim.sub === 'day' && claim.day !== undefined).map(claim => claim.day!);
+    const claimedDays = claims.flatMap(claim => claim.kind === 'store' && claim.sub === 'day' && claim.day !== undefined ? [claim.day] : []);
     return claims.every(claim => {
-      // #287: a claim with a structured predicate is decided by that
-      // predicate alone. The old text fallback searched the listing
-      // description too, so a stale $18,000 in free text certified that
-      // price after the live price moved to $20,000.
-      if (claim.kind === 'vehicle')
-        return pool.length > 0 && pool.some(v => claim.vehicle ? claim.vehicle(v) : textHasClaim(vehicleText(v), claim.raw));
+      if (claim.kind === 'vehicle') return true;
       if (claim.kind === 'store') {
         if (preference && claim.sub === 'time') return true;
         if (!usedStoreInfo) return false;
