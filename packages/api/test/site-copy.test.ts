@@ -4,7 +4,7 @@ import type { DescriptionProgress, VehicleInput } from '@freedms/shared';
 import { MemoryRepositories } from '../src/memory.js';
 import { createHandler } from '../src/handler.js';
 import type { AssistantProvider } from '../src/assistant-provider.js';
-import { groundingFlags, cityOf, stateOf, draftClaim } from '../src/site-copy.js';
+import { groundingFlags, cityOf, stateOf, draftClaim, vehicleCopyFacts, vehicleFactsHash } from '../src/site-copy.js';
 import type { CopyDraft } from '@freedms/shared';
 
 const batchPath = '/settings/website-copy/draft-batch';
@@ -211,6 +211,67 @@ test('vehicle descriptions (#240): batch charges only successes; reject sticks u
   const repriced = await admin(`/vehicles/${v1.id}`, 'PUT', {...input, listPrice: 2999500, version: v1.version});
   assert.equal(repriced.statusCode, 200, repriced.body);
   assert.equal((await admin('/settings/website-copy/draft', 'POST', {vehicleId: v1.id})).statusCode, 201);
+});
+
+test('#328: charged rejections leave the batch queue until facts change, within the dealer only', async () => {
+  const {add, admin, copy, step} = await setup(provider(descText));
+  const v = await add();
+  const [summary] = (await copy()).needsDescriptionList;
+  const draft = JSON.parse((await admin('/settings/website-copy/draft', 'POST', {vehicleId: v.id})).body).data;
+  assert.equal((await admin(`/settings/website-copy/drafts/${draft.id}/reject`, 'POST', {version: draft.version})).statusCode, 200);
+  const eligible = await add({stockNumber: 'A2', vin: '1HGCM82633A004353'});
+  const page = await copy();
+  assert.deepEqual(page.rejectedDescriptionList, [summary]);
+  assert.deepEqual(page.needsDescriptionList.map((x: {id: string}) => x.id), [eligible.id]);
+  assert.equal(page.tiles.needsDescription, 1);
+  const other = await add({}, 'B');
+  const otherPage = await copy('B');
+  assert.deepEqual(otherPage.rejectedDescriptionList, []);
+  assert.deepEqual(otherPage.needsDescriptionList.map((x: {id: string}) => x.id), [other.id]);
+
+  // A stale client can still submit both IDs. Only the eligible vehicle is charged.
+  await step('mixed', [v.id, eligible.id]);
+  const result = await step('mixed');
+  assert.deepEqual(result.outcomes.map(o => [o.vehicleId, o.result.status]), [[v.id, 'failed'], [eligible.id, 'drafted']]);
+  assert.equal(result.creditsCharged, 1);
+  const moved = await admin(`/vehicles/${v.id}`, 'PUT', {...input, listPrice: 2999500, version: v.version});
+  assert.equal(moved.statusCode, 200, moved.body);
+  const changed = await copy();
+  assert.deepEqual(changed.rejectedDescriptionList, []);
+  assert.deepEqual(changed.needsDescriptionList, [{...summary, listPriceCents: 2999500}]);
+  await step('repriced', [v.id]);
+  assert.equal((await step('repriced')).creditsCharged, 1);
+
+  // Returning to the rejected facts while the new draft waits must not offer another draft.
+  const restored = await admin(`/vehicles/${v.id}`, 'PUT', {...input, version: JSON.parse(moved.body).data.version});
+  assert.equal(restored.statusCode, 200, restored.body);
+  const pending = await copy();
+  assert.deepEqual(pending.rejectedDescriptionList, []);
+  assert.deepEqual(pending.needsDescriptionList, []);
+});
+
+test('#328: settling blocks drafting until an unpaid settlement is voided', async () => {
+  let now = start;
+  const {add, admin, copy, step, repositories} = await setup(provider(descText), true, () => now);
+  const v = await add();
+  const facts = vehicleCopyFacts(v);
+  const hash = vehicleFactsHash(facts);
+  const date = now.toISOString();
+  const draft: CopyDraft = {id: `vd-${v.id}-${hash}`, tenantId: 'A', kind: 'copy-draft', slot: 'vehicle', vehicleId: v.id,
+    vehicleFacts: facts, factsUsed: facts, factsHash: hash, text: descText, flags: [], basis: '', status: 'settling',
+    editedByDealer: false, creditsCharged: 0, version: 1, createdAt: date, updatedAt: date};
+  await repositories.forTenant('A').crmWrite([{record: draft, expectedVersion: 0,
+    event: {id: 'seed', tenantId: 'A', actorId: 'admin', aggregateId: draft.id, aggregateVersion: 1, type: 'copy-draft.created', occurredAt: date, deliveryStatus: 'pending'}}]);
+  const pending = await copy();
+  assert.deepEqual(pending.needsDescriptionList, []);
+  assert.deepEqual(pending.rejectedDescriptionList, []);
+  assert.equal((await admin('/settings/website-copy/draft', 'POST', {vehicleId: v.id})).statusCode, 409);
+  now = new Date(start.getTime() + 10 * 60 * 1000);
+  const voided = await copy();
+  assert.deepEqual(voided.rejectedDescriptionList, []);
+  assert.equal(voided.needsDescriptionList[0].id, v.id);
+  await step('retry', [v.id]);
+  assert.equal((await step('retry')).creditsCharged, 1);
 });
 
 test('vehicle descriptions (#240): staleness names the price change; unrelated edits do not stale', async () => {

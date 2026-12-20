@@ -184,6 +184,17 @@ export function vehicleFactsHash(facts: VehicleCopyFacts): string {
   return createHash('sha256').update(JSON.stringify(rest)).digest('hex').slice(0, 32);
 }
 
+// Pending work takes precedence over a past rejection, even if the facts changed.
+function vehicleDraftBlock(drafts: CopyDraft[], vehicleId: string, hash: string): 'pending' | 'rejected' | undefined {
+  let rejected = false;
+  for (const d of drafts) {
+    if (d.slot !== 'vehicle' || d.vehicleId !== vehicleId) continue;
+    if (d.status === 'waiting' || d.status === 'settling') return 'pending';
+    if (d.status === 'rejected' && d.creditsCharged > 0 && d.factsHash === hash) rejected = true;
+  }
+  return rejected ? 'rejected' : undefined;
+}
+
 export function vehicleBasisLine(facts: VehicleCopyFacts): string {
   const parts = [`${facts.year} ${facts.make} ${facts.model}${facts.trim ? ` ${facts.trim}` : ''}`, `stock ${facts.stockNumber}`];
   if (facts.mileage !== null) parts.push(`${facts.mileage.toLocaleString('en-US')} miles`);
@@ -366,13 +377,13 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
   const draftVehicle = async (vehicle: Vehicle, precaptured?: {claim0: DraftClaim; batchId: string}): Promise<CopyDraft> => {
     const facts = vehicleCopyFacts(vehicle);
     const hash = vehicleFactsHash(facts);
-    const blocked = (list: CopyDraft[]) => list.some(d => d.slot === 'vehicle' && d.vehicleId === vehicle.id && d.factsHash === hash && (d.status === 'waiting' || d.status === 'settling'))
-      || list.some(d => d.slot === 'vehicle' && d.vehicleId === vehicle.id && d.factsHash === hash && d.status === 'rejected' && d.creditsCharged > 0);
+    const conflictMessage = 'Wait for the current draft to settle or review it. If you rejected a draft, change the price or mileage before drafting again.';
+    const blocked = (list: CopyDraft[]) => vehicleDraftBlock(list, vehicle.id, hash);
     const matches = (d: CopyDraft) => d.slot === 'vehicle' && d.vehicleId === vehicle.id && d.factsHash === hash;
     const baseId = `vd-${vehicle.id}-${hash}`;
     const initialList = precaptured ? undefined : await repo.crmList('copy-draft');
     if (initialList && blocked(initialList))
-      throw new ApiError(409, 'COPY_DRAFT_EXISTS', 'A draft from these same facts is already waiting, or you rejected one. Change the vehicle\'s price or mileage, then draft again.');
+      throw new ApiError(409, 'COPY_DRAFT_EXISTS', conflictMessage);
     // The claim this request is entitled to, captured before generation
     // (#285 correction): if the predecessor set moves while the provider
     // runs — a twin request's draft is approved, a void is replaced — the
@@ -408,7 +419,7 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     }
     const listNow = await repo.crmList('copy-draft');
     if (blocked(listNow))
-      throw new ApiError(409, 'COPY_DRAFT_EXISTS', 'A draft from these same facts is already waiting, or you rejected one. Change the vehicle\'s price or mileage, then draft again.');
+      throw new ApiError(409, 'COPY_DRAFT_EXISTS', conflictMessage);
     const date = tick().toISOString();
     // Atomic claim keyed by vehicle + facts (#285): both concurrent
     // requests derive the same claim, and only one conditional write
@@ -418,14 +429,14 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     // the claim to the next generation id instead of a random one.
     const claim = draftClaim(listNow, matches, baseId);
     if (claim.id !== claim0.id || claim.startVersion !== claim0.startVersion)
-      throw new ApiError(409, 'COPY_DRAFT_EXISTS', 'A draft from these same facts is already waiting, or you rejected one. Change the vehicle\'s price or mileage, then draft again.');
+      throw new ApiError(409, 'COPY_DRAFT_EXISTS', conflictMessage);
     const draftId = claim.id;
     const startVersion = claim.startVersion;
     const overwrite = claim.overwrite;
     const draft: CopyDraft = {...(precaptured && {batchId: precaptured.batchId}), id: draftId, tenantId: principal.tenantId, kind: 'copy-draft', slot: 'vehicle', vehicleId: vehicle.id, vehicleFacts: facts, text: generated,
       factsUsed: facts, factsHash: hash, flags: vehicleGroundingFlags(generated, facts), basis: vehicleBasisLine(facts),
       status: 'settling', editedByDealer: false, creditsCharged: 0, chargeCycleStart, version: startVersion, createdAt: overwrite?.createdAt ?? date, updatedAt: date};
-    await writeClaim(draft, startVersion, overwrite, 'A draft from these same facts is already waiting, or you rejected one. Change the vehicle\'s price or mileage, then draft again.');
+    await writeClaim(draft, startVersion, overwrite, conflictMessage);
     return settleCharge(draft, startVersion, meter, `website copy draft (vehicle ${facts.stockNumber})`, usage);
   };
   const visibleVehicle = async (id: unknown): Promise<Vehicle> => {
@@ -471,11 +482,25 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
       : status.status === 'disabled' ? 'disabled' as const : status.status === 'ok' ? 'available' as const : status.status === 'exhausted' ? 'exhausted' as const : 'off' as const;
     const available = await repo.list({status: 'available'});
     const visible = publiclyVisibleVehicles(available);
-    // A vehicle with a draft already waiting is being handled — it leaves
-    // the actionable queue (and its tile count) until the draft is decided.
-    const waitingVehicleIds = new Set(drafts.filter(d => d.slot === 'vehicle' && (d.status === 'waiting' || d.status === 'settling')).map(d => d.vehicleId));
-    const needsList = visible.filter(v => !v.listingDescription?.trim() && !waitingVehicleIds.has(v.id));
-    const needsDescription = needsList.length;
+    const draftsByVehicle = new Map<string, CopyDraft[]>();
+    for (const draft of drafts) {
+      if (!draft.vehicleId) continue;
+      const group = draftsByVehicle.get(draft.vehicleId);
+      if (group) group.push(draft);
+      else draftsByVehicle.set(draft.vehicleId, [draft]);
+    }
+    type Summary = Omit<VehicleCopyFacts, 'vehicleId' | 'vehicleVersion'> & {id: string};
+    const needsDescriptionList: Summary[] = [];
+    const rejectedDescriptionList: Summary[] = [];
+    for (const vehicle of visible) {
+      if (vehicle.listingDescription?.trim()) continue;
+      const current = vehicleCopyFacts(vehicle);
+      const block = vehicleDraftBlock(draftsByVehicle.get(vehicle.id) ?? [], vehicle.id, vehicleFactsHash(current));
+      if (block === 'pending') continue;
+      const {vehicleId, vehicleVersion, ...summary} = current;
+      const queue = block === 'rejected' ? rejectedDescriptionList : needsDescriptionList;
+      queue.push({id: vehicleId, ...summary});
+    }
     const live = slots.filter(s => s.liveText).map(s => ({slot: s.slot, liveText: s.liveText, version: s.version, stale: s.liveFacts ? staleChanges(s.liveFacts, facts) : []}));
     const gaps = factGaps(facts);
     const settings = await repo.crmGet('website-settings', 'website');
@@ -512,10 +537,10 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
       : gaps.length || facts.vehicleCount < 3 ? 'thin' as const : 'populated' as const;
     return response(200, {data: {state, assistantState, facts, gaps, hasSettings: !!settings, currentAbout: settings?.about ?? '',
       draftsWaiting, batch: await latestBatch(repo),
-      needsDescriptionList: needsList.map(v => { const f = vehicleCopyFacts(v); return {id: v.id, stockNumber: f.stockNumber, year: f.year, make: f.make, model: f.model, trim: f.trim, mileage: f.mileage, listPriceCents: f.listPriceCents, photoCount: f.photoCount}; }),
+      needsDescriptionList, rejectedDescriptionList,
       staleDescriptions,
       live, stale: live.filter(s => s.stale.length),
-      tiles: {draftsWaiting: waiting.length, needsDescription, stale: live.filter(s => s.stale.length).length + staleDescriptions.length}}});
+      tiles: {draftsWaiting: waiting.length, needsDescription: needsDescriptionList.length, stale: live.filter(s => s.stale.length).length + staleDescriptions.length}}});
   }
 
   if (path === '/settings/website-copy/draft-batch' && (method === 'POST' || method === 'GET')) {
@@ -525,8 +550,7 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
         if (!isPubliclyVisibleVehicle(vehicle)) return;
         const factsHash = vehicleFactsHash(vehicleCopyFacts(vehicle));
         const matches = (d: CopyDraft) => d.slot === 'vehicle' && d.vehicleId === vehicle.id && d.factsHash === factsHash;
-        if (drafts.some(d => matches(d) && (d.status === 'waiting' || d.status === 'settling' ||
-          (d.status === 'rejected' && d.creditsCharged > 0)))) return;
+        if (vehicleDraftBlock(drafts, vehicle.id, factsHash)) return;
         const claim = draftClaim(drafts, matches, `vd-${vehicle.id}-${factsHash}`);
         return {vehicleId: vehicle.id, stockNumber: vehicle.stockNumber, factsHash, claimId: claim.id, startVersion: claim.startVersion};
       },

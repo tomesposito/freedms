@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {websiteCopyHtml, type WebsiteCopyData} from '../src/website';
 
 const facts = {storeName: 'Demo Motors', city: 'Rockford', state: 'Illinois', address: '412 W Main St, Rockford, IL', phone: '555-010-2390', hours: 'Mon–Sat 9–6', dealerType: 'independent', vehicleCount: 0, makes: [] as string[], yearMin: null, yearMax: null, priceMinCents: null, priceMaxCents: null, aboutNote: '', departments: [] as string[]};
-const base: WebsiteCopyData = {state: 'empty', assistantState: 'available', facts, gaps: [], draftsWaiting: [], needsDescriptionList: [], staleDescriptions: [], currentAbout: '', live: [], stale: [], tiles: {draftsWaiting: 0, needsDescription: 0, stale: 0}};
+const base: WebsiteCopyData = {state: 'empty', assistantState: 'available', facts, gaps: [], draftsWaiting: [], needsDescriptionList: [], rejectedDescriptionList: [], staleDescriptions: [], currentAbout: '', live: [], stale: [], tiles: {draftsWaiting: 0, needsDescription: 0, stale: 0}};
 
 test('website copy true-empty state: one panel, what the site shows now, and the two fix-it buttons', () => {
   const html = websiteCopyHtml(base);
@@ -84,4 +84,17 @@ test('saved batch survives an empty queue and reports failed charges safely', ()
   assert.match(saved, /Resume drafting/);
   assert.doesNotMatch(saved, /data-draft-all/);
   assert.doesNotMatch(websiteCopyHtml({...base, batch: {...batch, total: 1, complete: true}}), /data-resume/);
+});
+
+test('#328: rejected descriptions show guidance without buttons or batch credits', () => {
+  const vehicle = (id: string) => ({id, stockNumber: id, year: 2021, make: 'Honda', model: 'CR-V', trim: 'EX', mileage: 41208, listPriceCents: 2340000, photoCount: 3});
+  const page = {...base, state: 'populated' as const, needsDescriptionList: [vehicle('A1'), vehicle('A2')]};
+  assert.doesNotMatch(websiteCopyHtml(page), /Rejected descriptions/);
+  const rejectedDescriptionList = Array.from({length: 100}, (_, i) => vehicle('R' + i));
+  const html = websiteCopyHtml({...page, rejectedDescriptionList});
+  assert.match(html, /Rejected descriptions.*price or mileage.*Stock R99/);
+  assert.doesNotMatch(html, /data-draft-vehicle="R/);
+  assert.match(html, /Draft all 2 · 2 credits/);
+  const full = websiteCopyHtml({...page, rejectedDescriptionList, needsDescriptionList: Array.from({length: 101}, (_, i) => vehicle('A' + i))});
+  assert.match(full, /Draft first 100 · 100 credits/);
 });
