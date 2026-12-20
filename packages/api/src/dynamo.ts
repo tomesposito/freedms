@@ -515,7 +515,11 @@ export class DynamoRepositories implements RepositoryFactory {
         throw error;
       }
     };
+    // Only the current minute counts. Keep it an extra hour for late writes
+    // and clock skew before DynamoDB TTL can remove the row.
+    const counterRetentionSeconds = 60 * 60;
     const consumeSiteAttempt = async (SK: string, bucket: number, limit: number) => {
+      const expiresAt = (bucket + 1) * 60 + counterRetentionSeconds;
       // One persistent row per rate key and window. Conditional writes
       // enforce the limit across concurrent requests and Lambda instances.
       for (let attempt = 0; attempt <= limit; attempt++) {
@@ -523,7 +527,7 @@ export class DynamoRepositories implements RepositoryFactory {
         const count = old?.bucket === bucket ? old.count : 0;
         if (count >= limit) return false;
         try {
-          await transact([{Put: {TableName: this.table, Item: {...key(SK), data: {bucket, count: count + 1}},
+          await transact([{Put: {TableName: this.table, Item: {...key(SK), expiresAt, data: {bucket, count: count + 1}},
             ConditionExpression: old ? '#d.#b = :b AND #d.#c = :c' : 'attribute_not_exists(PK)',
             ...(old ? {ExpressionAttributeNames: {'#d': 'data', '#b': 'bucket', '#c': 'count'}, ExpressionAttributeValues: {':b': old.bucket, ':c': old.count}} : {})}}]);
           return true;

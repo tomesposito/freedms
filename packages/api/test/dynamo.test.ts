@@ -702,8 +702,9 @@ for (const [kind, consume, prefix] of [
     }
     assert.equal(command.input.TransactItems?.length, 1);
     const put = command.input.TransactItems![0].Put!;
-    const {PK, SK, data} = put.Item!;
+    const {PK, SK, expiresAt, data} = put.Item!;
     assert.equal(SK, `${prefix}#${data.bucket}`);
+    assert.equal(expiresAt, (data.bucket + 1) * 60 + 3600);
     const key = `${PK}/${SK}`;
     const old = stored.get(key);
     assert.equal(put.ConditionExpression, old ? '#d.#b = :b AND #d.#c = :c' : 'attribute_not_exists(PK)');
