@@ -315,6 +315,61 @@ test('#287 validator: structured fields win over free text, and day/time validat
   assert.equal(siteChatClaimsGrounded('Call 555-123-4567 for details.', [stale], aboutPhone, true), true);
 });
 
+const hoursGrounded = (reply: string, hours = 'Mon–Fri 9–6, Sat 9–4') =>
+  siteChatClaimsGrounded(reply, [], {storeName: 'Dealer A', phone: '', address: '', hours, about: ''}, true);
+
+test('#327: opening and closing claims require the correct endpoint and meridiem', () => {
+  assert.equal(hoursGrounded('We open at 4pm on Saturday.'), false);
+  assert.equal(hoursGrounded('We open at 9am on Saturday.'), true);
+  assert.equal(hoursGrounded('We close at 4pm on Saturday.'), true);
+  assert.equal(hoursGrounded('We close at 9am on Saturday.'), false);
+  assert.equal(hoursGrounded('The store opens at 9pm Saturday.'), false);
+  assert.equal(hoursGrounded('Opening at 4pm Saturday.'), false);
+  assert.equal(hoursGrounded('The store closes at 4am Saturday.'), false);
+  assert.equal(hoursGrounded('Closing at 9am Saturday.'), false);
+  assert.equal(hoursGrounded('We are open until 9am Saturday.'), false);
+  assert.equal(hoursGrounded('We are open til 4pm Saturday.'), true);
+  assert.equal(hoursGrounded('We are open til 9am Saturday.'), false);
+  assert.equal(hoursGrounded('We open at 4pm.'), false);
+  assert.equal(hoursGrounded('We close at 6pm.'), true);
+});
+
+test('#327: ranges match one complete interval in order', () => {
+  assert.equal(hoursGrounded('Saturday hours are 9am to 4pm.'), true);
+  assert.equal(hoursGrounded('Saturday hours are 4pm to 9am.'), false);
+  assert.equal(hoursGrounded('Saturday 9–4.'), true);
+  assert.equal(hoursGrounded('Saturday 4–9.'), false);
+  assert.equal(hoursGrounded('9–4'), true);
+  assert.equal(hoursGrounded('4–9'), false);
+  assert.equal(hoursGrounded('Saturday 9–6.'), false);
+  assert.equal(hoursGrounded('Hours are 9am to 4pm.', 'Mon 9–6, Sat 10–4'), false);
+  assert.equal(hoursGrounded('Saturday 1pm to 5:30pm.', 'Sat 1pm–5:30pm'), true);
+  assert.equal(hoursGrounded('We close at 4pm Saturday.', 'Daily 9–4'), true);
+});
+
+test('#327: times stay with their own days, including shared subjects and trailing days', () => {
+  assert.equal(hoursGrounded('We open at 9am and close at 6pm on Saturday.'), false);
+  assert.equal(hoursGrounded('We open at 9am and close at 4pm on Saturday.'), true);
+  assert.equal(hoursGrounded('Monday we close at 6pm and Saturday we close at 4pm.'), true);
+  assert.equal(hoursGrounded('Monday we open at 9am and close at 6pm, Saturday we open at 9am and close at 4pm.'), true);
+  assert.equal(hoursGrounded('Monday we close at 4pm and Saturday we close at 6pm.'), false);
+  assert.equal(hoursGrounded('We close at 4pm on Monday and at 6pm on Saturday.'), false);
+  assert.equal(hoursGrounded('Monday and Saturday we close at 6pm.'), false);
+  assert.equal(hoursGrounded('Saturday at 4pm.'), true);
+  assert.equal(hoursGrounded('Saturday at 6pm.'), false);
+  assert.equal(hoursGrounded('Monday at 4pm, Saturday at 6pm.'), false);
+});
+
+test('#327: ambiguous hours retain plain time evidence only', () => {
+  for (const hours of ['Sat 9–12, 1–5', 'Sat 9am, noon, 1pm, 5pm', 'Sat 9–12, Sat 1–5']) {
+    assert.equal(hoursGrounded('We open at 9am Saturday.', hours), false);
+    assert.equal(hoursGrounded('We close at 5pm Saturday.', hours), false);
+    assert.equal(hoursGrounded('Saturday hours are 9–5.', hours), false);
+    assert.equal(hoursGrounded('Saturday at 1pm.', hours), true);
+  }
+  assert.equal(hoursGrounded('We open at 9am.', 'Call for hours'), false);
+});
+
 test('gateway routes both chat endpoints publicly, and the tenant-wide chat cap holds across visitors and environments', async () => {
   const {repositories, handler, newHandler, add, chat, enableChat} = await setup(new FakeProvider('direct'));
   await add(); await enableChat();

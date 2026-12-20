@@ -78,10 +78,18 @@ interface StoreClaim {
   kind: 'store';
   raw: string;
   store?: (info: SiteInfo) => boolean;
-  sub: 'phone' | 'time' | 'day';
+  sub: 'phone' | 'day';
   day?: number;
 }
-type SiteChatClaim = VehicleClaim | StoreClaim | {kind: 'any'; raw: string};
+interface TimeClaim {
+  kind: 'store';
+  sub: 'time';
+  raw: string;
+  minutes?: number;
+  role?: 'open' | 'close';
+  days: number[];
+}
+type SiteChatClaim = VehicleClaim | StoreClaim | TimeClaim | {kind: 'any'; raw: string};
 const escapeRe = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** Verbatim evidence match on claim boundaries only, so $32 does not ride
  * on $32,995 and 5% does not ride on 15%. */
@@ -108,7 +116,7 @@ interface StoreSchedule {
   parsed: boolean;
   open: Set<number>;
   closed: Set<number>;
-  times: Map<number, Set<number>>;
+  hours: Map<number, DayHours>;
   allTimes: Set<number>;
 }
 const DAY_GROUP_RE = /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tues?|wed|thurs?|fri|sat|sun)\b(?:\s*[-–—]\s*(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tues?|wed|thurs?|fri|sat|sun)\b)?/gi;
@@ -125,18 +133,31 @@ function timeTokenMinutes(raw: string): number[] {
   const base = (hour % 12) * 60 + minute;
   return [base, base + 12 * 60];
 }
-function timesIn(text: string): Set<number> {
-  const times = new Set<number>();
-  for (const match of text.matchAll(TIME_TOKEN_RE)) for (const minutes of timeTokenMinutes(match[0])) times.add(minutes);
-  return times;
+interface DayHours {
+  times: Set<number>;
+  interval?: {open: number; close: number};
+}
+const RANGE_SEPARATOR = /^\s*(?:[-–—]|to|until|til)\s*$/i;
+function dayHours(text: string): DayHours {
+  const tokens = [...text.matchAll(TIME_TOKEN_RE)];
+  const readings = tokens.map(token => timeTokenMinutes(token[0]));
+  const times = new Set(readings.flat());
+  // #327: retain membership evidence even when a split shift or extra
+  // time makes the opening and closing relationship uncertain.
+  if (tokens.length === 2 && RANGE_SEPARATOR.test(text.slice(tokens[0].index + tokens[0][0].length, tokens[1].index))) {
+    const open = readings[0][0], close = readings[1].at(-1);
+    if (close !== undefined && open < close) return {times, interval: {open, close}};
+  }
+  return {times};
 }
 function parseStoreSchedule(info: SiteInfo): StoreSchedule {
-  const schedule: StoreSchedule = {parsed: false, open: new Set(), closed: new Set(), times: new Map(), allTimes: timesIn(info.hours)};
-  const groups: {days: number[]; closed: boolean; times: Set<number>; bare: boolean}[] = [];
+  const all = dayHours(info.hours.replace(/\b7 days a week\b/gi, ''));
+  const schedule: StoreSchedule = {parsed: false, open: new Set(), closed: new Set(), hours: new Map(), allTimes: all.times};
+  const groups: {days: number[]; closed: boolean; hours: DayHours; bare: boolean}[] = [];
   const matches = [...info.hours.matchAll(DAY_GROUP_RE)];
   if (/\b(daily|every day|7 days a week)\b/i.test(info.hours) && !matches.length) {
     schedule.parsed = true;
-    for (let day = 0; day < 7; day++) { schedule.open.add(day); schedule.times.set(day, schedule.allTimes); }
+    for (let day = 0; day < 7; day++) { schedule.open.add(day); schedule.hours.set(day, all); }
     return schedule;
   }
   for (const [index, match] of matches.entries()) {
@@ -148,25 +169,25 @@ function parseStoreSchedule(info: SiteInfo): StoreSchedule {
       // A range wraps the week end (Fri–Mon) as readily as it runs forward.
       for (let step = 0; step < 7; step++) { const day = (from + step) % 7; days.push(day); if (day === to) break; }
     } else days.push(from);
-    groups.push({days, closed: /\bclosed\b/i.test(rest), times: timesIn(rest), bare: !/[a-z0-9]/i.test(rest.replace(/\bclosed\b/gi, ''))});
+    groups.push({days, closed: /\bclosed\b/i.test(rest), hours: dayHours(rest), bare: !/[a-z0-9]/i.test(rest.replace(/\bclosed\b/gi, ''))});
   }
   // Times written before the first day group ("9–5, Mon–Fri") belong to it.
   if (matches.length) {
-    const preamble = timesIn(info.hours.slice(0, matches[0].index));
-    if (preamble.size && !groups[0].times.size && !groups[0].closed) groups[0].times = preamble;
+    const preamble = dayHours(info.hours.slice(0, matches[0].index));
+    if (preamble.times.size && !groups[0].hours.times.size && !groups[0].closed) groups[0].hours = preamble;
   }
   // A bare day in a list ("Mon, Wed, Fri 9–5") shares the next group's times.
   for (let index = groups.length - 2; index >= 0; index--)
-    if (groups[index].bare && !groups[index].closed && !groups[index].times.size) groups[index].times = groups[index + 1].times;
+    if (groups[index].bare && !groups[index].closed && !groups[index].hours.times.size) groups[index].hours = groups[index + 1].hours;
   for (const group of groups) {
     schedule.parsed = true;
     for (const day of group.days) {
       if (group.closed) schedule.closed.add(day);
       else {
         schedule.open.add(day);
-        const times = schedule.times.get(day) ?? new Set<number>();
-        for (const minutes of group.times) times.add(minutes);
-        schedule.times.set(day, times);
+        const prior = schedule.hours.get(day);
+        // Repeated groups can describe separate shifts. Never join their endpoints.
+        schedule.hours.set(day, prior ? {times: new Set([...prior.times, ...group.hours.times])} : group.hours);
       }
     }
   }
@@ -184,6 +205,60 @@ function clockMinutes(raw: string): number | undefined {
   if (match[3]?.startsWith('a') && hour === 12) hour = 0;
   return hour * 60 + minute;
 }
+function hoursClauses(sentence: string): string[] {
+  // Split complete day/time pairs first at punctuation, then conjunctions.
+  // Keep shared days ("Monday and Saturday") and trailing qualifiers
+  // ("open at 9am and close at 4pm on Saturday") together.
+  let clauses = [sentence];
+  for (const separator of [/[,;\n]/, /\b(?:and|or|but|while|whereas)\b/i]) {
+    clauses = clauses.flatMap(clause => {
+      const parts = clause.split(separator);
+      return parts.every(part => part.match(DAY_RE) && part.match(TIME_TOKEN_RE)) ? parts : [clause];
+    });
+  }
+  return clauses;
+}
+
+function timeClaims(sentence: string): TimeClaim[] {
+  const claims: TimeClaim[] = [];
+  for (const clause of hoursClauses(sentence)) {
+    const days = [...clause.matchAll(DAY_RE)].map(match => dayIndex(match[0]));
+    const tokens = [...clause.matchAll(TIME_TOKEN_RE)];
+    // Avoid treating unrelated numbers (e.g. vehicle stock numbers) as hours.
+    const rangeContext = days.length || /\b(?:hours|open|opens|opening)\b|\d:|[ap]\.?m\b/i.test(clause)
+      || /^\s*\d{1,2}\s*(?:[-–—]|to)\s*\d{1,2}[.!?]?\s*$/i.test(clause);
+    let end = 0;
+    for (const [i, token] of tokens.entries()) {
+      const raw = token[0].trim();
+      const before = clause.slice(end, token.index);
+      end = token.index + token[0].length;
+      const next = tokens[i + 1];
+      let role: TimeClaim['role'];
+      if (rangeContext && next && RANGE_SEPARATOR.test(clause.slice(end, next.index))) role = 'open';
+      else if (rangeContext && i > 0 && RANGE_SEPARATOR.test(before)) role = 'close';
+      else if (/\b(?:until|til|till|clos(?:e|es|ing)\s+at)\s*$/i.test(before)) role = 'close';
+      else if (/\bopen(?:s|ing)?\s+at\s*$/i.test(before)) role = 'open';
+      if (!role && /^\d+$/.test(raw)) continue;
+      const minutes = role === 'close' ? timeTokenMinutes(raw).at(-1) : clockMinutes(raw);
+      claims.push({kind: 'store', sub: 'time', raw, minutes, role, days});
+    }
+  }
+  if (/\b24\/7\b/.test(sentence)) claims.push({kind: 'store', sub: 'time', raw: '24/7', days: []});
+  return claims;
+}
+
+function timesGrounded(claims: TimeClaim[], schedule: StoreSchedule): boolean {
+  const matches = ({minutes, role}: TimeClaim, hours?: DayHours) => minutes !== undefined &&
+    (role ? hours?.interval?.[role] === minutes : hours?.times.has(minutes));
+  // Even without a named day, one day's interval must support the whole range.
+  if (claims.every(claim => !claim.days.length)) {
+    if (claims.some(claim => claim.role))
+      return [...schedule.hours.values()].some(hours => claims.every(claim => matches(claim, hours)));
+    return claims.every(claim => claim.minutes !== undefined && schedule.allTimes.has(claim.minutes));
+  }
+  return claims.every(claim => claim.days.length && claim.days.every(day => matches(claim, schedule.hours.get(day))));
+}
+
 export function extractSiteChatClaims(reply: string): SiteChatClaim[] {
   const claims: SiteChatClaim[] = [];
   for (const match of reply.matchAll(/\$[\d,]*\d(?:\.\d{1,2})?|\b[\d,]+(?:\.\d{1,2})?\s*(?:dollars|usd)\b/gi)) {
@@ -214,14 +289,8 @@ export function extractSiteChatClaims(reply: string): SiteChatClaim[] {
     const phone = match[1].slice(-10);
     claims.push({kind: 'store', sub: 'phone', raw: match[0], store: info => digitsOf(info.phone).slice(-10) === phone});
   }
-  for (const match of reply.matchAll(/\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\b|\b\d{1,2}:\d{2}\b/gi)) {
-    const minutes = clockMinutes(match[0]);
-    claims.push({kind: 'store', sub: 'time', raw: match[0], store: info => minutes !== undefined
-      && [...storeText(info).matchAll(/\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\b|\b\d{1,2}:\d{2}\b/gi)].some(found => clockMinutes(found[0]) === minutes)});
-  }
-  for (const match of reply.matchAll(/\b24\/7\b/g))
-    claims.push({kind: 'store', sub: 'time', raw: match[0], store: () => false});
-  if (/\b(open|opens|opening|hours|closed|closing)\b/i.test(reply))
+  claims.push(...timeClaims(reply));
+  if (/\b(open|opens|opening|hours|close|closes|closed|closing)\b/i.test(reply))
     for (const match of reply.matchAll(DAY_RE))
       claims.push({kind: 'store', sub: 'day', raw: match[0], day: dayIndex(match[0])});
   for (const match of reply.matchAll(/\b\d+(?:\.\d+)?\s*(?:%|percent\b)/gi))
@@ -267,26 +336,16 @@ export function siteChatClaimsGrounded(reply: string, vehicles: PublicVehicleRec
     if (!vehicleClaimsGrounded(sentence, claims, vehicles)) return false;
     const preference = /\b(callback|call you|call back|reach you|works for you)\b/i.test(sentence);
     const closed = /\bclosed\b/i.test(sentence);
-    const claimedDays = claims.flatMap(claim => claim.kind === 'store' && claim.sub === 'day' && claim.day !== undefined ? [claim.day] : []);
+    const times = claims.filter((claim): claim is TimeClaim => claim.kind === 'store' && claim.sub === 'time');
+    if (!preference && times.length && (!usedStoreInfo || !timesGrounded(times, schedule))) return false;
     return claims.every(claim => {
       if (claim.kind === 'vehicle') return true;
       if (claim.kind === 'store') {
-        if (preference && claim.sub === 'time') return true;
+        if (claim.sub === 'time') return true;
         if (!usedStoreInfo) return false;
         if (claim.sub === 'day' && claim.day !== undefined) {
           if (!schedule.parsed) return false;
           return closed ? !schedule.open.has(claim.day) : schedule.open.has(claim.day);
-        }
-        if (claim.sub === 'time') {
-          // #287: day and time validate together. A time claimed for a
-          // specific day must be one of that day's own hours; a time with
-          // no day in its sentence matches the hours text's times. An
-          // unparsed schedule grounds neither.
-          if (claim.raw === '24/7') return false;
-          const minutes = clockMinutes(claim.raw);
-          if (minutes === undefined) return false;
-          if (claimedDays.length) return claimedDays.some(day => schedule.times.get(day)?.has(minutes));
-          return schedule.allTimes.has(minutes);
         }
         return claim.store ? claim.store(info) : textHasClaim(storeText(info), claim.raw);
       }
