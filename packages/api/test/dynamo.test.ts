@@ -426,30 +426,41 @@ test('Dynamo invite scrub is a same-version conditional put that requires a stor
   assert.equal(await new DynamoRepositories('table', busy).forTenant('A').scrubInvite(invite), false);
 });
 
-test('live status indexes bound hosted reads as sold history grows and stays in sync with vehicle writes', async () => {
-  const {MemoryRepositories} = await import('../src/memory.js');
-  const {createHandler} = await import('../src/handler.js');
-  const {searchPublicInventory} = await import('../src/site-chat.js');
+function statusDynamo(pageSize = 2) {
   type Item = NonNullable<PutCommand['input']['Item']>;
   const table = new Map<string, Item>();
   const store = (item: Item) => table.set(item.PK + '/' + item.SK, item);
   const queries: QueryCommand[] = [];
-  let vehicleGets = 0;
+  const stats = {vehicleGets: 0, loseCursor: false};
   const transactions: TransactWriteCommand[] = [];
   const client = {send: async (command: GetCommand | QueryCommand | TransactWriteCommand | PutCommand) => {
     if (command instanceof GetCommand) {
       const key = command.input.Key!;
       assert.equal(command.input.ConsistentRead, true);
-      if (key.SK.startsWith('VEHICLE#')) vehicleGets++;
+      if (key.SK.startsWith('VEHICLE#')) stats.vehicleGets++;
       return {Item: table.get(key.PK + '/' + key.SK)};
     }
-    if (command instanceof PutCommand) { store(command.input.Item!); return {}; }
+    if (command instanceof PutCommand) {
+      const item = command.input.Item!;
+      if (item.cursor) {
+        const previous = table.get(item.PK + '/' + item.SK);
+        assert.equal(command.input.ConditionExpression, previous ? '#cursor = :expected' : 'attribute_not_exists(PK)');
+        assert.equal(command.input.ExpressionAttributeValues?.[':expected'], previous?.cursor);
+        if (stats.loseCursor) {
+          stats.loseCursor = false;
+          store(item); // A competitor saved the same position, then stopped before publishing readiness.
+          throw Object.assign(new Error('lost cursor'), {name: 'ConditionalCheckFailedException'});
+        }
+      }
+      store(item);
+      return {};
+    }
     if (command instanceof QueryCommand) {
       queries.push(command);
       const values = command.input.ExpressionAttributeValues!;
       const rows = [...table.values()].filter(row => row.PK === values[':pk'] && row.SK.startsWith(values[':prefix'])
         && row.SK > (command.input.ExclusiveStartKey?.SK ?? '')).sort((a, b) => a.SK < b.SK ? -1 : 1);
-      const items = rows.slice(0, Math.min(2, command.input.Limit ?? Infinity));
+      const items = rows.slice(0, Math.min(pageSize, command.input.Limit ?? Infinity));
       const last = items.at(-1);
       return {Items: items, LastEvaluatedKey: items.length < rows.length && last ? {PK: last.PK, SK: last.SK} : undefined};
     }
@@ -471,6 +482,79 @@ test('live status indexes bound hosted reads as sold history grows and stays in 
     assert.ok(keys.size <= 100);
     return {};
   }} as unknown as DynamoDBDocumentClient;
+  return {client, stats, table, store, queries, transactions};
+}
+
+test('status reads resume a page at a time and match the completed index, including limited searches', async () => {
+  const {client, table, store, queries, transactions} = statusDynamo(100);
+  const fresh = () => new DynamoRepositories('table', client);
+  const repo = () => fresh().forTenant('A');
+  const PK = 'TENANT#A';
+  const source = Array.from({length: 501}, (_, i) => ({...vehicle, id: String(i).padStart(3, '0'),
+    stockNumber: String(999 - i), createdAt: new Date(Date.UTC(2026, 0, 1 + i)).toISOString(),
+    status: (['available', 'reserved', 'in recon', 'available', 'sold'] as const)[i % 5]}));
+  for (const data of source) store({PK, SK: 'VEHICLE#' + data.id, data});
+  const statuses = () => repo().listStatuses(['reserved', 'sold', 'in recon', 'available', 'reserved']);
+  const listed = await statuses();
+  assert.equal(transactions.length, 80);
+  assert.equal(listed.length, 501);
+  const featured = await repo().featuredAvailable();
+  const token = await repo().searchAvailable('test', 4);
+  const empty = await repo().searchAvailable(' ', 4);
+  assert.ok(!table.has(PK + '/STATUS-INDEX#ready'));
+  await fresh().backfillAvailable('A');
+  assert.equal(table.get(PK + '/STATUS-INDEX#ready')?.data, true);
+  const pages = queries.filter(q => q.input.ExpressionAttributeValues?.[':prefix'] === 'VEHICLE#' && q.input.Limit);
+  assert.deepEqual(pages.map(q => q.input.ExclusiveStartKey?.SK), [undefined, ...[99,199,299,399,499].map(i => 'VEHICLE#' + source[i].id)]);
+  assert.ok(pages.every(q => q.input.Limit === 100));
+  assert.deepEqual(await statuses(), listed);
+  assert.deepEqual(await repo().featuredAvailable(), featured);
+  assert.deepEqual(await repo().searchAvailable('test', 4), token);
+  assert.deepEqual(await repo().searchAvailable(' ', 4), empty);
+});
+
+test('status fallback preserves import group order for searches and global order for featured vehicles', async () => {
+  const {client, store} = statusDynamo(1);
+  const repo = new DynamoRepositories('table', client).forTenant('A');
+  const imported = ['a', 'z'].map(id => ({...vehicle, id, stockNumber: id}));
+  await repo.commitMigration({report: {tenantId: 'A', actorId: 'owner', id: 'batch', entity: 'inventory', columns: [], rows: [],
+    expected: {count: 2}, actual: {count: 2}, createdAt: vehicle.createdAt}, expectedVersion: 0, guards: [],
+    event: {...event, id: 'imported', aggregateId: 'batch', type: 'migration.imported'},
+    writes: imported.map(record => ({record, event: {...event, id: 'create-' + record.id, aggregateId: record.id}}))});
+  for (const id of ['b', 'c', 'd']) store({PK: 'TENANT#A', SK: 'VEHICLE#' + id, data: {...vehicle, id, stockNumber: id}});
+  const search = () => repo.searchAvailable('test', 2);
+  const featured = await repo.featuredAvailable();
+  const listed = await repo.listStatuses(['available']);
+  assert.deepEqual(featured.map(v => v.id), ['a', 'b', 'c']);
+  assert.deepEqual(listed.map(v => v.id), ['a', 'z', 'b', 'c', 'd']);
+  assert.deepEqual(await search(), imported);
+  await new DynamoRepositories('table', client).backfillAvailable('A');
+  assert.deepEqual(await search(), imported);
+  assert.deepEqual(await repo.featuredAvailable(), featured);
+  assert.deepEqual(await repo.listStatuses(['available']), listed);
+});
+
+test('losing the final cursor race leaves readiness to the winner and preserves a mid-migration edit', async () => {
+  const {client, table, store, queries, stats} = statusDynamo(1);
+  const repo = () => new DynamoRepositories('table', client).forTenant('A');
+  for (const id of ['v', 'z']) store({PK: 'TENANT#A', SK: 'VEHICLE#' + id, data: {...vehicle, id}});
+  assert.equal((await repo().featuredAvailable()).length, 2);
+  await repo().update({...vehicle, version: 2, status: 'reserved'}, 1, {...event, type: 'vehicle.updated', aggregateVersion: 2});
+  stats.loseCursor = true;
+  assert.deepEqual((await repo().featuredAvailable()).map(v => v.id), ['z']);
+  assert.ok(!table.has('TENANT#A/STATUS-INDEX#ready'));
+  queries.length = 0;
+  assert.deepEqual((await repo().listStatuses(['available', 'reserved'])).map(v => v.id), ['z', 'v']);
+  assert.ok(table.has('TENANT#A/STATUS-INDEX#ready'));
+  assert.ok(queries.every(q => q.input.ExpressionAttributeValues?.[':prefix'] !== 'VEHICLE#'));
+  assert.deepEqual([...table.values()].filter(row => row.SK.startsWith('AVAILABLE#')).flatMap(row => row.data.map((v: Vehicle) => v.id)), ['z']);
+});
+
+test('live status indexes bound hosted reads as sold history grows and stays in sync with vehicle writes', async () => {
+  const {MemoryRepositories} = await import('../src/memory.js');
+  const {createHandler} = await import('../src/handler.js');
+  const {searchPublicInventory} = await import('../src/site-chat.js');
+  const {client, stats, table, store, queries, transactions} = statusDynamo();
   const dynamo = new DynamoRepositories('table', client);
   const memory = new MemoryRepositories();
   const repo = dynamo.forTenant('A');
@@ -502,6 +586,7 @@ test('live status indexes bound hosted reads as sold history grows and stays in 
 
   // Simulate an existing #247 tenant. Its old marker does not cover the new statuses.
   table.delete('TENANT#A/STATUS-INDEX#ready');
+  table.delete('TENANT#A/!BACKFILL#STATUS-INDEX#ready');
   store({PK: 'TENANT#A', SK: 'AVAILABLE-INDEX#ready', data: true});
   for (const status of ['reserved', 'in recon'] as const) {
     const v = {...make(status === 'reserved' ? 'hold' : 'shop', 22), status};
@@ -516,7 +601,9 @@ test('live status indexes bound hosted reads as sold history grows and stays in 
     assert.equal(actual.statusCode, 200);
     assert.equal(actual.body, (await local(request)).body);
   }));
-  assert.equal(queries.filter(q => q.input.ExpressionAttributeValues?.[':prefix'] === 'VEHICLE#').length, 4);
+  assert.ok(!table.has('TENANT#A/STATUS-INDEX#ready'));
+  await dynamo.backfillAvailable('A');
+  assert.equal(queries.filter(q => q.input.ExpressionAttributeValues?.[':prefix'] === 'VEHICLE#' && q.input.Limit === 100).length, 4);
   assert.ok(table.has('TENANT#A/STATUS-INDEX#ready'));
   for (const soldCount of [0, 200]) {
     for (let i = 0; i < soldCount; i++) await repo.create({...make('sold' + i, 22), status: 'sold'},
@@ -547,10 +634,10 @@ test('live status indexes bound hosted reads as sold history grows and stays in 
     expected: {count: 47}, actual: {count: 47}, createdAt: vehicle.createdAt}, expectedVersion: 0, guards: [],
     event: {...event, id: 'imported', aggregateId: 'import', type: 'migration.imported'},
     writes: imported.map(record => ({record, event: {...event, id: 'create-' + record.id, aggregateId: record.id}}))});
-  vehicleGets = 0;
+  stats.vehicleGets = 0;
   queries.length = 0;
   assert.deepEqual((await searchPublicInventory(repo, 'tEST  imp')).map(v => v.id), imported.slice(0, 10).map(v => v.id));
-  assert.equal(vehicleGets, 32);
+  assert.equal(stats.vehicleGets, 32);
   assert.equal(queries.length, 1);
   assert.equal(queries[0].input.ExpressionAttributeValues?.[':prefix'], 'AVAILABLE#');
   assert.equal(queries[0].input.Limit, 32);

@@ -289,7 +289,7 @@ test('indexed joins return the exact payload for repeat customers with several d
 });
 
 function equityDynamo(partitions: Map<string, Map<string, unknown>>, pageSize = 1) {
-  const reads = {pk: 'TENANT#A', failWrite: '', gets: [] as string[], queries: [] as string[]};
+  const reads = {pk: 'TENANT#A', failWrite: '', migrating: false, steps: [] as [string, string | undefined][], gets: [] as string[], queries: [] as string[]};
   const dynamo = new DynamoRepositories('table', {send: async (command: GetCommand | QueryCommand | PutCommand | TransactWriteCommand) => {
     const rows = partitions.get(reads.pk)!;
     if (command instanceof TransactWriteCommand) {
@@ -310,6 +310,11 @@ function equityDynamo(partitions: Map<string, Map<string, unknown>>, pageSize = 
     if (command instanceof PutCommand) {
       const {PK, SK, data} = command.input.Item!;
       assert.equal(PK, reads.pk);
+      if (SK.startsWith('!BACKFILL#')) {
+        assert.equal(command.input.ExpressionAttributeValues?.[':expected'], rows.get(SK));
+        rows.set(SK, command.input.Item!.cursor);
+        return {};
+      }
       assert.equal(SK, 'EQUITY-INDEX#ready');
       assert.equal(data, true);
       rows.set(SK, data);
@@ -319,6 +324,7 @@ function equityDynamo(partitions: Map<string, Map<string, unknown>>, pageSize = 
     if (command instanceof GetCommand) {
       const {PK, SK} = command.input.Key!;
       assert.equal(PK, reads.pk);
+      if (SK.startsWith('!BACKFILL#')) { reads.migrating = true; return {Item: {cursor: rows.get(SK)}}; }
       assert.match(SK, /^(EQUITY-INDEX|VEHICLE|DEAL|LEAD|REPAIR-ORDER|SERVICE-APPOINTMENT|LEADLIST|SERVICEBOARD)#/);
       reads.gets.push(SK);
       return rows.has(SK) ? {Item: {data: rows.get(SK)}} : {};
@@ -334,7 +340,11 @@ function equityDynamo(partitions: Map<string, Map<string, unknown>>, pageSize = 
     if (!prefix.startsWith('EQUITY-') && prefix !== 'CUSTOMER#') {
       assert.equal(rows.has('EQUITY-INDEX#ready'), false);
       assert.match(prefix, /^(DEAL|LEAD|REPAIR-ORDER|SERVICE-APPOINTMENT)#$/);
-      assert.ok(input.ProjectionExpression);
+      if (reads.migrating) {
+        assert.ok(input.ProjectionExpression);
+        reads.migrating = false;
+        reads.steps.push([prefix, input.ExclusiveStartKey?.SK]);
+      }
     }
     const keys = [...rows.keys()].filter(key => key.startsWith(prefix)).sort();
     const offset = input.ExclusiveStartKey ? keys.indexOf(input.ExclusiveStartKey.SK) + 1 : 0;
@@ -400,6 +410,11 @@ test('equity payload matches the stage-1 golden byte for byte', async () => {
       assert.equal(result.body, body, `${factory.constructor.name}: ${label}`);
     }
   }
+  for (const [pk, rows] of partitions) {
+    reads.pk = pk;
+    const repo = dynamo.forTenant(pk.slice('TENANT#'.length));
+    for (let i = 0; i < 100 && !rows.has('EQUITY-INDEX#ready'); i++) await repo.equityMining({now, search: ''});
+  }
   assert.ok(reads.queries.includes('EQUITY-SOLD#'));
   assert.ok(reads.queries.includes('EQUITY-BY-CUSTOMER#customer#LEAD#'));
   assert.ok(reads.gets.includes('DEAL#old'));
@@ -426,9 +441,22 @@ test('ready equity index reads details only for the match across 201 sold custom
   const {reads, dynamo} = equityDynamo(new Map([['TENANT#A', rows]]), 100);
   const repo = dynamo.forTenant('A');
   const warm = await repo.equityMining({search: 'jam', now});
-  for (const prefix of ['DEAL#', 'LEAD#', 'REPAIR-ORDER#', 'SERVICE-APPOINTMENT#']) {
-    assert.equal(reads.queries.filter(q => q === prefix).length, 3);
+  const count = () => [...rows.keys()].filter(k => k.startsWith('EQUITY-SOLD#') || k.startsWith('EQUITY-BY-CUSTOMER#')).length;
+  assert.equal(count(), 100);
+  assert.ok(!rows.has('EQUITY-INDEX#ready'));
+  const steps = [...reads.steps];
+  for (let i = 1; i < 12; i++) {
+    const fresh = equityDynamo(new Map([['TENANT#A', rows]]), 100);
+    assert.deepEqual(await fresh.dynamo.forTenant('A').equityMining({search: 'jam', now}), warm);
+    assert.equal(rows.has('EQUITY-INDEX#ready'), i === 11);
+    assert.equal(count(), Math.floor(i / 3) * 201 + [100, 200, 201][i % 3]);
+    steps.push(...fresh.reads.steps);
   }
+  for (const prefix of ['DEAL#', 'LEAD#', 'REPAIR-ORDER#', 'SERVICE-APPOINTMENT#']) {
+    const keys = [...rows.keys()].filter(k => k.startsWith(prefix)).sort();
+    assert.deepEqual(steps.splice(0, 3), [[prefix, undefined], [prefix, keys[99]], [prefix, keys[199]]]);
+  }
+  assert.equal(steps.length, 0);
   reads.queries.length = reads.gets.length = 0;
   const result = await repo.equityMining({search: 'jam', now});
   assert.deepEqual(result, warm);
@@ -493,20 +521,43 @@ test('equity indexes follow sold transitions, customer moves and migration creat
   }
 });
 
-test('a failed backfill leaves equity unready and the next call rebuilds it', async () => {
+test('a sale reversed between equity pages stays out of both fallback and indexed results', async () => {
+  const {deal, lead, repositories} = await setup();
+  const sale = await deal('first');
+  const customer = await repositories.forTenant('A').crmGet('customer', lead.customerId);
+  const rows = new Map<string, unknown>([['DEAL#first', sale], ['DEAL#second', {...sale, id: 'second'}],
+    ['CUSTOMER#' + lead.customerId, customer]]);
+  const fresh = () => equityDynamo(new Map([['TENANT#A', rows]])).dynamo.forTenant('A');
+  const mine = () => fresh().equityMining({now, search: ''});
+  assert.equal((await mine()).summary.soldDeals, 2);
+  assert.ok(rows.has('EQUITY-SOLD#first'));
+  await fresh().crmWrite([{record: {...sale, version: 2, status: 'working'}, expectedVersion: 1,
+    event: {id: 'reverse', tenantId: 'A', actorId: 'userA', aggregateId: sale.id, aggregateVersion: 2,
+      type: 'deal.updated', occurredAt: now.toISOString(), deliveryStatus: 'pending'}}]);
+  const fallback = await mine();
+  assert.equal(fallback.summary.soldDeals, 1);
+  for (let i = 0; i < 3; i++) assert.deepEqual(await mine(), fallback);
+  assert.equal(rows.get('EQUITY-INDEX#ready'), true);
+  assert.ok(!rows.has('EQUITY-SOLD#first'));
+  assert.ok(rows.has('EQUITY-SOLD#second'));
+});
+
+test('a failed equity page leaves the marker unset and retries only that phase', async () => {
   const {deal, lead} = await setup();
   const rows = new Map<string, unknown>([['DEAL#sale', await deal('sale')], ['LEAD#' + lead.id, lead]]);
   const {reads, dynamo} = equityDynamo(new Map([['TENANT#A', rows]]));
   const repo = dynamo.forTenant('A');
+  await repo.equityMining({now, search: ''});
+  reads.queries.length = 0;
   reads.failWrite = `EQUITY-BY-CUSTOMER#${lead.customerId}#LEAD#${lead.id}`;
   await assert.rejects(repo.equityMining({now, search: ''}), /index write failed/);
   assert.ok(rows.has('EQUITY-SOLD#sale'));
   assert.ok(!rows.has('EQUITY-INDEX#ready'));
   assert.ok(!reads.queries.includes('CUSTOMER#'));
   reads.failWrite = '';
-  await repo.equityMining({now, search: ''});
+  for (let i = 0; i < 3; i++) await repo.equityMining({now, search: ''});
   assert.equal(rows.get('EQUITY-INDEX#ready'), true);
-  assert.equal(reads.queries.filter(prefix => prefix === 'DEAL#').length, 2);
+  assert.deepEqual(reads.steps.map(([prefix]) => prefix), ['DEAL#', 'LEAD#', 'LEAD#', 'REPAIR-ORDER#', 'SERVICE-APPOINTMENT#']);
 });
 
 test('lead imports fit 32 records and their pointers in a single 100-item transaction', async () => {

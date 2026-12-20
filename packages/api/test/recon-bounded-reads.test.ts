@@ -16,7 +16,7 @@ const event = (v: Vehicle, type: OutboxEvent['type'] = 'vehicle.created'): Outbo
 
 /** Generic table fake with read counters, modelled on equity.test.ts. */
 function fakeDynamo(table: Map<string, Map<string, unknown>>, hooks: {onVersionCheck?: () => void; afterRangePage?: () => void} = {}) {
-  const reads = {gets: [] as string[], queries: [] as string[]};
+  const reads = {starts: [] as (string | undefined)[], gets: [] as string[], queries: [] as string[]};
   const client = {send: async (command: GetCommand | PutCommand | QueryCommand | TransactWriteCommand) => {
     if (command instanceof TransactWriteCommand) {
       const items = command.input.TransactItems!;
@@ -42,13 +42,17 @@ function fakeDynamo(table: Map<string, Map<string, unknown>>, hooks: {onVersionC
     if (command instanceof PutCommand) {
       const {PK, SK, data} = command.input.Item!;
       if (!table.has(PK)) table.set(PK, new Map());
-      table.get(PK)!.set(SK, data);
+      if (SK.startsWith('!BACKFILL#')) {
+        assert.equal(command.input.ExpressionAttributeValues?.[':expected'], table.get(PK)!.get(SK));
+        table.get(PK)!.set(SK, command.input.Item!.cursor);
+      } else table.get(PK)!.set(SK, data);
       return {};
     }
     if (command instanceof GetCommand) {
       const {PK, SK} = command.input.Key!;
       reads.gets.push(SK);
       const data = table.get(PK)?.get(SK);
+      if (SK.startsWith('!BACKFILL#')) return {Item: {cursor: data}};
       return data === undefined ? {} : {Item: {data: structuredClone(data)}};
     }
     assert.ok(command instanceof QueryCommand);
@@ -58,6 +62,10 @@ function fakeDynamo(table: Map<string, Map<string, unknown>>, hooks: {onVersionC
     if (input.KeyConditionExpression === 'PK = :pk AND begins_with(SK, :prefix)') {
       const prefix = input.ExpressionAttributeValues?.[':prefix'] as string;
       reads.queries.push(prefix);
+      if (input.Limit !== undefined) {
+        assert.equal(input.Limit, 100);
+        reads.starts.push(input.ExclusiveStartKey?.SK);
+      }
       keys = keys.filter(sk => sk.startsWith(prefix));
     } else {
       assert.equal(input.KeyConditionExpression, 'PK = :pk AND SK BETWEEN :from AND :to');
@@ -98,6 +106,17 @@ test('recon completion reads are bounded by the window after a one-time backfill
   const warm = await repo.reconCompletionRows(since);
   assert.deepEqual(warm.map(v => v.id), inWindow.map(v => v.id));
   assert.deepEqual(warm, await memory.forTenant('A').reconCompletionRows(since));
+  const keys = [...rows.keys()].filter(k => k.startsWith('VEHICLE#')).sort();
+  assert.deepEqual(reads.starts, [undefined]);
+  assert.equal([...rows.keys()].filter(k => k.startsWith('RECON-COMPLETION#')).length, 100);
+  for (const start of [keys[99], keys[199]]) {
+    assert.ok(!rows.has('RECON-COMPLETION-INDEX#ready'));
+    const fresh = fakeDynamo(table);
+    assert.deepEqual(await fresh.dynamo.forTenant('A').reconCompletionRows(since), warm);
+    assert.deepEqual(fresh.reads.starts, [start]);
+  }
+  assert.deepEqual([...rows.keys()].filter(k => k.startsWith('RECON-COMPLETION#')).sort(),
+    keys.map(k => { const v = rows.get(k) as Vehicle; return `RECON-COMPLETION#${v.readyAt}#${v.id}`; }).sort());
   assert.equal(rows.get('RECON-COMPLETION-INDEX#ready'), true);
   reads.gets.length = 0; reads.queries.length = 0;
   const again = await repo.reconCompletionRows(since);

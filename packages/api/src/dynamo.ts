@@ -23,7 +23,11 @@ import { ApiError, conflict, requireId, requireCycleStart } from './errors.js';
 type Status = Vehicle['status'];
 const equityMarker = 'EQUITY-INDEX#ready';
 const soldPrefix = 'EQUITY-SOLD#';
-const pointerKinds = ['lead', 'repair-order', 'service-appointment'] as const;
+const indexPageSize = 100;
+type IndexMarker = typeof equityMarker | typeof statusMarker | typeof reconMarker;
+type IndexCursor = {phase: number; key?: Record<string, unknown>};
+const dealFields: (keyof EquityDeal)[] = ['id', 'tenantId', 'version', 'status', 'customerId', 'leadId', 'vehicleId', 'updatedAt', 'history'];
+const equityPhases = ['deal', 'lead', 'repair-order', 'service-appointment'] as const;
 const pointerPrefix = (kind: EquityPointerKind, customerId: string) =>
   `EQUITY-BY-CUSTOMER#${requireId(customerId)}#${kind.toUpperCase()}#`;
 type PointerRecord = Pick<Lead, 'id' | 'tenantId' | 'version' | 'customerId'> & {kind: EquityPointerKind};
@@ -59,139 +63,131 @@ export class DynamoRepositories implements RepositoryFactory {
   private leadPageCache = new Map<string, LeadPage>();
   // Opt in at hosted entrypoints; legacy repository consumers retain their row layout.
   constructor(private table: string, private client = DynamoDBDocumentClient.from(new DynamoDBClient({})), private subjectBindings = false) {}
-  private equityBackfills = new Map<string, Promise<void>>();
-  private async *equityRows<T>(PK: string, prefix: string, fields: (keyof T & string)[] = []) {
+  private backfills = new Map<string, Promise<boolean>>();
+  private sourcePage(PK: string, prefix: string, cursor?: Record<string, unknown>, fields: string[] = []) {
     const names: Record<string, string> = {'#data': 'data'};
     const projection = fields.map((field, i) => {
       names[`#field${i}`] = field;
       return `#data.#field${i}`;
     }).join(', ');
+    return this.client.send(new QueryCommand({TableName: this.table,
+      KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
+      ExpressionAttributeValues: {':pk': PK, ':prefix': prefix},
+      ...(projection ? {ProjectionExpression: projection, ExpressionAttributeNames: names} : {}),
+      Limit: indexPageSize, ConsistentRead: true, ExclusiveStartKey: cursor}));
+  }
+  private async *equityRows<T>(PK: string, prefix: string, fields: (keyof T & string)[] = []) {
     let cursor: Record<string, unknown> | undefined;
     do {
-      const page = await this.client.send(new QueryCommand({TableName: this.table,
-        KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
-        ExpressionAttributeValues: {':pk': PK, ':prefix': prefix},
-        ...(projection ? {ProjectionExpression: projection, ExpressionAttributeNames: names} : {}),
-        Limit: 100, ConsistentRead: true, ExclusiveStartKey: cursor}));
+      const page = await this.sourcePage(PK, prefix, cursor, fields);
       for (const item of page.Items ?? []) yield {SK: item.SK as string, data: item.data as T};
       cursor = page.LastEvaluatedKey;
     } while (cursor);
   }
-  private async ensureEquityIndex(tenantId: string, PK: string) {
-    const TableName = this.table;
-    const marker = await this.client.send(new GetCommand({TableName, Key: {PK, SK: equityMarker}, ConsistentRead: true}));
-    if (marker.Item?.data) return;
-    const write = async (record: IndexedRecord) => {
-      assertScope(tenantId, record);
-      const row = equityRow(record);
-      if (!row) return;
-      // A concurrent CRM edit maintains its own row. Never resurrect an old pointer or sale.
-      try {
-        await this.client.send(new TransactWriteCommand({TransactItems: [
-          {ConditionCheck: {TableName, Key: {PK, SK: `${record.kind.toUpperCase()}#${record.id}`},
-            ConditionExpression: '#d.#v = :v', ExpressionAttributeNames: {'#d': 'data', '#v': 'version'},
-            ExpressionAttributeValues: {':v': record.version}}},
-          {Put: {TableName, Item: {PK, ...row}}}
-        ]}));
-      } catch (error) {
-        if (!(error instanceof Error && error.name === 'TransactionCanceledException' &&
-          (error as {CancellationReasons?: {Code?: string}[]}).CancellationReasons?.[0]?.Code === 'ConditionalCheckFailed')) throw error;
-      }
-    };
-    for await (const {data} of this.equityRows<EquityDeal>(PK, 'DEAL#',
-      ['id', 'tenantId', 'version', 'status', 'customerId', 'leadId', 'vehicleId', 'updatedAt', 'history'])) {
-      await write({...data, kind: 'deal'});
-    }
-    for (const kind of pointerKinds) {
-      for await (const {data} of this.equityRows<PointerRecord>(PK, kind.toUpperCase() + '#', ['id', 'tenantId', 'version', 'customerId'])) {
-        await write({...data, kind});
-      }
-    }
-    await this.client.send(new PutCommand({TableName, Item: {PK, SK: equityMarker, data: true}}));
-  }
-  private reconBackfills = new Map<string, Promise<void>>();
-  private async ensureReconIndex(tenantId: string, PK: string): Promise<void> {
-    const marker = await this.client.send(new GetCommand({TableName: this.table, Key: {PK, SK: reconMarker}, ConsistentRead: true}));
-    if (marker.Item?.data) return;
-    let cursor: Record<string, unknown> | undefined;
-    do {
-      const page = await this.client.send(new QueryCommand({TableName: this.table,
-        KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
-        ExpressionAttributeValues: {':pk': PK, ':prefix': 'VEHICLE#'},
-        ConsistentRead: true, ExclusiveStartKey: cursor}));
-      for (const item of page.Items ?? []) {
-        let data = item.data as Vehicle;
-        assertScope(tenantId, data);
-        // A concurrent edit maintains its own row. Never resurrect a moved
-        // completion — but a version bump that keeps readyAt (a sale, say)
-        // must not lose the row either: re-read and retry against the
-        // current record before giving up on this vehicle.
-        for (let attempt = 0; attempt < 3 && data.readyAt; attempt++) {
-          try {
-            await this.client.send(new TransactWriteCommand({TransactItems: [
-              {ConditionCheck: {TableName: this.table, Key: {PK, SK: `VEHICLE#${requireId(data.id)}`},
-                ConditionExpression: '#d.#v = :v', ExpressionAttributeNames: {'#d': 'data', '#v': 'version'},
-                ExpressionAttributeValues: {':v': data.version}}},
-              {Put: {TableName: this.table, Item: {PK, SK: reconKey(data.readyAt, data.id), data: {id: data.id}}}}
-            ]}));
-            break;
-          } catch (error) {
-            if (!(error instanceof Error && error.name === 'TransactionCanceledException' &&
-              (error as {CancellationReasons?: {Code?: string}[]}).CancellationReasons?.[0]?.Code === 'ConditionalCheckFailed')) throw error;
-            if (attempt === 2) break;
-            const fresh = await this.client.send(new GetCommand({TableName: this.table,
-              Key: {PK, SK: `VEHICLE#${requireId(data.id)}`}, ConsistentRead: true}));
-            if (!fresh.Item?.data) break;
-            data = fresh.Item.data as Vehicle;
-            assertScope(tenantId, data);
-          }
-        }
-      }
-      cursor = page.LastEvaluatedKey;
-    } while (cursor);
-    await this.client.send(new PutCommand({TableName: this.table, Item: {PK, SK: reconMarker, data: true}}));
-  }
-  private backfills = new Map<string, Promise<void>>();
-  // Keep the operator entrypoint. Concurrent requests on this instance share
-  // the same build. Across instances conditional writes make retries safe.
-  async backfillAvailable(tenantId: string): Promise<void> {
-    const PK = `TENANT#${requireId(tenantId)}`;
-    let pending = this.backfills.get(PK);
+  // Share only the current step, even when the operator is draining all pages.
+  private indexReady(tenantId: string, PK: string, marker: IndexMarker) {
+    const id = PK + '/' + marker;
+    let pending = this.backfills.get(id);
     if (!pending) {
-      pending = this.ensureStatusIndex(tenantId, PK).finally(() => this.backfills.delete(PK));
-      this.backfills.set(PK, pending);
+      pending = this.advanceIndex(tenantId, PK, marker).finally(() => this.backfills.delete(id));
+      this.backfills.set(id, pending);
     }
     return pending;
   }
-  private async ensureStatusIndex(tenantId: string, PK: string): Promise<void> {
-    const marker = await this.client.send(new GetCommand({TableName: this.table, Key: {PK, SK: statusMarker}, ConsistentRead: true}));
-    if (marker.Item?.data) return;
-    let cursor: Record<string, unknown> | undefined;
-    do {
-      const page = await this.client.send(new QueryCommand({TableName: this.table,
-        KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
-        ExpressionAttributeValues: {':pk': PK, ':prefix': 'VEHICLE#'},
-        ConsistentRead: true, ExclusiveStartKey: cursor}));
+  private async advanceIndex(tenantId: string, PK: string, marker: IndexMarker) {
+    const TableName = this.table;
+    const ready = await this.client.send(new GetCommand({TableName, Key: {PK, SK: marker}, ConsistentRead: true}));
+    if (ready.Item?.data) return true;
+    // Leading ! sorts before the recon BETWEEN range and cannot match any
+    // vehicle, CRM kind, equity, available or status query prefix.
+    const Key = {PK, SK: '!BACKFILL#' + marker};
+    const progress = await this.client.send(new GetCommand({TableName, Key, ConsistentRead: true}));
+    const expected = progress.Item?.cursor as string | undefined;
+    // A terminal cursor lets another runtime finish publishing the marker
+    // after a crash, without replaying a page or allowing a stale writer to win.
+    if (expected !== 'done') {
+      const {phase, key}: IndexCursor = expected === undefined ? {phase: 0} : JSON.parse(expected);
+      const kind = marker === equityMarker ? equityPhases[phase] : undefined;
+      const prefix = kind ? kind.toUpperCase() + '#' : 'VEHICLE#';
+      const fields = kind === 'deal' ? dealFields : kind ? ['id', 'tenantId', 'version', 'customerId'] : [];
+      const page = await this.sourcePage(PK, prefix, key, fields);
       for (const {SK, data, availableGroup} of page.Items ?? []) {
-        if (data.status === 'sold' || availableGroup) continue;
         assertScope(tenantId, data);
-        const ref = statusRef(data);
-        try {
-          await this.client.send(new TransactWriteCommand({TransactItems: [
-            {ConditionCheck: {TableName: this.table, Key: {PK, SK},
-              ConditionExpression: '#data = :vehicle AND attribute_not_exists(availableGroup)',
-              ExpressionAttributeNames: {'#data': 'data'}, ExpressionAttributeValues: {':vehicle': data}}},
-            {Put: {TableName: this.table, Item: {PK, SK: statusKey(data.status, ref), data: [ref]}}}
-          ]}));
-        } catch (error) {
-          // A concurrent mutation already maintained the index for the new state.
-          if (!(error instanceof Error && error.name === 'TransactionCanceledException' &&
-            (error as {CancellationReasons?: {Code?: string}[]}).CancellationReasons?.[0]?.Code === 'ConditionalCheckFailed')) throw error;
-        }
+        if (kind) await this.backfillEquityRow(PK, {...data, kind});
+        else if (marker === reconMarker) await this.backfillReconRow(tenantId, PK, data);
+        else if (data.status !== 'sold' && !availableGroup) await this.backfillStatusRow(PK, SK, data);
       }
-      cursor = page.LastEvaluatedKey;
-    } while (cursor);
-    await this.client.send(new PutCommand({TableName: this.table, Item: {PK, SK: statusMarker, data: true}}));
+      const next = page.LastEvaluatedKey ? JSON.stringify({phase, key: page.LastEvaluatedKey})
+        : kind && equityPhases[phase + 1] ? JSON.stringify({phase: phase + 1}) : 'done';
+      const saved = await this.writeCursor(Key, expected, next);
+      if (!saved || next !== 'done') return false;
+    }
+    await this.client.send(new PutCommand({TableName, Item: {PK, SK: marker, data: true}}));
+    return true;
+  }
+  async backfillAvailable(tenantId: string): Promise<void> {
+    const PK = `TENANT#${requireId(tenantId)}`;
+    while (!await this.indexReady(tenantId, PK, statusMarker)) {
+      // Operator CLI only. Reload durable progress after each page or lost race.
+    }
+  }
+  private async backfillEquityRow(PK: string, record: IndexedRecord) {
+    const TableName = this.table;
+    const row = equityRow(record);
+    if (!row) return;
+    // A concurrent CRM edit maintains its own row. Never resurrect an old pointer or sale.
+    try {
+      await this.client.send(new TransactWriteCommand({TransactItems: [
+        {ConditionCheck: {TableName, Key: {PK, SK: `${record.kind.toUpperCase()}#${record.id}`},
+          ConditionExpression: '#d.#v = :v', ExpressionAttributeNames: {'#d': 'data', '#v': 'version'},
+          ExpressionAttributeValues: {':v': record.version}}},
+        {Put: {TableName, Item: {PK, ...row}}}
+      ]}));
+    } catch (error) {
+      if (!(error instanceof Error && error.name === 'TransactionCanceledException' &&
+        (error as {CancellationReasons?: {Code?: string}[]}).CancellationReasons?.[0]?.Code === 'ConditionalCheckFailed')) throw error;
+    }
+  }
+  private async backfillReconRow(tenantId: string, PK: string, data: Vehicle) {
+    // A concurrent edit maintains its own row. Never resurrect a moved
+    // completion — but a version bump that keeps readyAt (a sale, say)
+    // must not lose the row either: re-read and retry against the
+    // current record before giving up on this vehicle.
+    for (let attempt = 0; attempt < 3 && data.readyAt; attempt++) {
+      try {
+        await this.client.send(new TransactWriteCommand({TransactItems: [
+          {ConditionCheck: {TableName: this.table, Key: {PK, SK: `VEHICLE#${requireId(data.id)}`},
+            ConditionExpression: '#d.#v = :v', ExpressionAttributeNames: {'#d': 'data', '#v': 'version'},
+            ExpressionAttributeValues: {':v': data.version}}},
+          {Put: {TableName: this.table, Item: {PK, SK: reconKey(data.readyAt, data.id), data: {id: data.id}}}}
+        ]}));
+        break;
+      } catch (error) {
+        if (!(error instanceof Error && error.name === 'TransactionCanceledException' &&
+          (error as {CancellationReasons?: {Code?: string}[]}).CancellationReasons?.[0]?.Code === 'ConditionalCheckFailed')) throw error;
+        if (attempt === 2) break;
+        const fresh = await this.client.send(new GetCommand({TableName: this.table,
+          Key: {PK, SK: `VEHICLE#${requireId(data.id)}`}, ConsistentRead: true}));
+        if (!fresh.Item?.data) break;
+        data = fresh.Item.data as Vehicle;
+        assertScope(tenantId, data);
+      }
+    }
+  }
+  private async backfillStatusRow(PK: string, SK: string, data: Vehicle) {
+    const ref = statusRef(data);
+    try {
+      await this.client.send(new TransactWriteCommand({TransactItems: [
+        {ConditionCheck: {TableName: this.table, Key: {PK, SK},
+          ConditionExpression: '#data = :vehicle AND attribute_not_exists(availableGroup)',
+          ExpressionAttributeNames: {'#data': 'data'}, ExpressionAttributeValues: {':vehicle': data}}},
+        {Put: {TableName: this.table, Item: {PK, SK: statusKey(data.status, ref), data: [ref]}}}
+      ]}));
+    } catch (error) {
+      // A concurrent mutation already maintained the index for the new state.
+      if (!(error instanceof Error && error.name === 'TransactionCanceledException' &&
+        (error as {CancellationReasons?: {Code?: string}[]}).CancellationReasons?.[0]?.Code === 'ConditionalCheckFailed')) throw error;
+    }
   }
   /** Operator-only migration for pre-MCP memberships; no scan and no role changes. */
   async bindSubject(tenantId: string, subject: string): Promise<void> {
@@ -286,7 +282,7 @@ export class DynamoRepositories implements RepositoryFactory {
       const progress = await this.client.send(new GetCommand({TableName: this.table, Key: key, ConsistentRead: true}));
       const cursor = progress.Item?.cursor as string | undefined;
       const page = await this.migrateWebhookRegistryPage(cursor ? JSON.parse(cursor) : undefined, WEBHOOK_DRAIN_PAGE_SIZE);
-      if (page.next) await this.writeWebhookDrainCursor(key, cursor, JSON.stringify(page.next));
+      if (page.next) await this.writeCursor(key, cursor, JSON.stringify(page.next));
     }
     const tenants: string[] = [];
     let lowerBound = after ? requireId(after) + '#~' : '#';
@@ -322,17 +318,19 @@ export class DynamoRepositories implements RepositoryFactory {
     return result.Item?.cursor;
   }
   async saveWebhookDrainCursor(scope: WebhookDrainScope, expected: string | undefined, cursor: string) {
-    await this.writeWebhookDrainCursor(this.webhookDrainKey(scope), expected, cursor);
+    await this.writeCursor(this.webhookDrainKey(scope), expected, cursor);
   }
-  private async writeWebhookDrainCursor(key: {PK: string; SK: string}, expected: string | undefined, cursor: string) {
+  private async writeCursor(key: {PK: string; SK: string}, expected: string | undefined, cursor: string) {
     try {
       await this.client.send(new PutCommand({TableName: this.table, Item: {...key, cursor},
         ...(expected === undefined ? {ConditionExpression: 'attribute_not_exists(PK)'} : {
           ConditionExpression: '#cursor = :expected', ExpressionAttributeNames: {'#cursor': 'cursor'},
           ExpressionAttributeValues: {':expected': expected}
         })}));
+      return true;
     } catch (error) {
       if (!(error instanceof Error) || error.name !== 'ConditionalCheckFailedException') throw error;
+      return false;
     }
   }
   async tenantForSubject(subject: string): Promise<string | undefined> {
@@ -355,17 +353,42 @@ export class DynamoRepositories implements RepositoryFactory {
   forTenant(tenantId: string): TenantRepository {
     requireId(tenantId);
     const PK = `TENANT#${tenantId}`;
-    const history = async (query: VehicleQuery): Promise<Vehicle[]> => {
-      const vehicles: Vehicle[] = [];
+    const vehicleRows = async function* (this: DynamoRepositories) {
       let cursor: Record<string, unknown> | undefined;
       do {
         const result = await this.client.send(new QueryCommand({TableName: this.table,
           KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
           ExpressionAttributeValues: {':pk': PK, ':prefix': 'VEHICLE#'}, ConsistentRead: true, ExclusiveStartKey: cursor}));
-        vehicles.push(...(result.Items ?? []).map(item => item.data as Vehicle).filter(v => matches(v, query)));
+        for (const item of result.Items ?? []) {
+          const data = item.data as Vehicle;
+          assertScope(tenantId, data);
+          yield {data, group: item.availableGroup as string | undefined};
+        }
         cursor = result.LastEvaluatedKey;
       } while (cursor);
+    }.bind(this);
+    const history = async (query: VehicleQuery, groups?: Map<string, string>): Promise<Vehicle[]> => {
+      const vehicles: Vehicle[] = [];
+      for await (const {data, group} of vehicleRows()) {
+        if (!matches(data, query)) continue;
+        if (group && groups) groups.set(data.id, group);
+        vehicles.push(data);
+      }
       return vehicles;
+    };
+    // Recreate import batches because token searches stop after the first N
+    // matches in group order, before sorting those matches by stock number.
+    const groupOrder = (vehicles: Vehicle[], groups: Map<string, string>) => {
+      const batches = new Map<string, Vehicle[]>();
+      for (const v of vehicles) {
+        const group = groups.get(v.id);
+        const key = group ? 'group#' + group : 'vehicle#' + v.id;
+        const batch = batches.get(key) ?? [];
+        batch.push(v);
+        batches.set(key, batch);
+      }
+      return [...batches.values()].map(batch => batch.sort(compareRefs))
+        .sort((a, b) => compareRefs(a[0], b[0])).flat();
     };
     const key = (SK: string) => ({PK, SK});
     const get = async <T>(SK: string): Promise<T | undefined> => {
@@ -421,10 +444,16 @@ export class DynamoRepositories implements RepositoryFactory {
     };
     const listStatuses = async (statuses: Status[]) => {
       const unique = [...new Set(statuses)];
-      if (unique.some(status => status !== 'sold')) await this.backfillAvailable(tenantId);
+      const migrating = unique.some(status => status !== 'sold') && !await this.indexReady(tenantId, PK, statusMarker);
+      const groups = new Map<string, string>();
+      const source = migrating ? await history({status: unique.length === 1 ? unique[0] : undefined}, groups) : undefined;
       const rows = new Map<string, Vehicle>();
       for (const status of unique) {
-        const batch = status === 'sold' ? await history({status}) : await indexed(status);
+        let batch: Vehicle[];
+        if (source) {
+          batch = source.filter(v => v.status === status);
+          if (status !== 'sold') batch = groupOrder(batch, groups);
+        } else batch = status === 'sold' ? await history({status}) : await indexed(status);
         for (const v of batch) rows.set(v.id, v);
       }
       return [...rows.values()];
@@ -1001,28 +1030,18 @@ export class DynamoRepositories implements RepositoryFactory {
       },
       inventoryReportRows: async () => {
         const rows: Vehicle[] = [];
-        let cursor: Record<string, unknown> | undefined;
-        // Still reads every vehicle page; retain only unsold rows before fetching the next.
-        do {
-          const result = await this.client.send(new QueryCommand({TableName: this.table,
-            KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
-            ExpressionAttributeValues: {':pk': PK, ':prefix': 'VEHICLE#'}, ConsistentRead: true, ExclusiveStartKey: cursor}));
-          for (const item of result.Items ?? []) {
-            const row = item.data as Vehicle;
-            assertScope(tenantId, row);
-            if (row.status !== 'sold') rows.push(row);
-          }
-          cursor = result.LastEvaluatedKey;
-        } while (cursor);
+        for await (const {data} of vehicleRows()) if (data.status !== 'sold') rows.push(data);
         return rows;
       },
       reconCompletionRows: async (since: string) => {
-        let pending = this.reconBackfills.get(PK);
-        if (!pending) {
-          pending = this.ensureReconIndex(tenantId, PK).finally(() => this.reconBackfills.delete(PK));
-          this.reconBackfills.set(PK, pending);
+        if (!await this.indexReady(tenantId, PK, reconMarker)) {
+          const rows = new Map<string, Vehicle>();
+          for await (const {data} of vehicleRows()) {
+            if (data.readyAt && data.readyAt >= since) rows.set(data.id, data);
+          }
+          return [...rows.values()].sort((a, b) =>
+            reconKey(a.readyAt!, a.id) < reconKey(b.readyAt!, b.id) ? -1 : 1);
         }
-        await pending;
         // Bounded by the window: the index SK encodes readyAt, so the read
         // starts at `since` and point-reads only in-window vehicles.
         // A completion moved to a later date mid-scan can appear on two
@@ -1153,12 +1172,7 @@ export class DynamoRepositories implements RepositoryFactory {
         return structuredClone(page);
       },
       equityMining: async query => {
-        let pending = this.equityBackfills.get(PK);
-        if (!pending) {
-          pending = this.ensureEquityIndex(tenantId, PK).finally(() => this.equityBackfills.delete(PK));
-          this.equityBackfills.set(PK, pending);
-        }
-        await pending;
+        const ready = await this.indexReady(tenantId, PK, equityMarker);
         const rows = this.equityRows.bind(this);
         async function* customers() {
           for await (const {data} of rows<EquityCustomer>(PK, 'CUSTOMER#', ['id', 'tenantId', 'name', 'consent'])) {
@@ -1167,6 +1181,13 @@ export class DynamoRepositories implements RepositoryFactory {
           }
         }
         async function* sold(): AsyncGenerator<[string, SoldCandidate]> {
+          if (!ready) {
+            for await (const {data} of rows<EquityDeal>(PK, 'DEAL#', dealFields)) {
+              assertScope(tenantId, data);
+              if (data.status === 'sold') yield [data.id, soldCandidate(data)];
+            }
+            return;
+          }
           for await (const {SK, data} of rows<SoldCandidate>(PK, soldPrefix)) yield [SK.slice(soldPrefix.length), data];
         }
         const scopedGet = async <T extends {tenantId: string}>(prefix: string, id: string) => {
@@ -1175,9 +1196,19 @@ export class DynamoRepositories implements RepositoryFactory {
           return row;
         };
         async function* details<K extends EquityPointerKind>(kind: K, ids: Iterable<string>) {
+          type Detail = Extract<CrmEntity, {kind: EquityPointerKind}> & {kind: K};
+          if (!ready) {
+            const requested = new Set(ids);
+            if (!requested.size) return;
+            for await (const {data} of rows<Detail>(PK, kind.toUpperCase() + '#')) {
+              assertScope(tenantId, data);
+              if (requested.has(data.customerId)) yield data;
+            }
+            return;
+          }
           for (const customerId of ids) {
             for await (const {data} of rows<{id: string}>(PK, pointerPrefix(kind, customerId))) {
-              const record = await scopedGet<Extract<CrmEntity, {kind: EquityPointerKind}> & {kind: K}>(kind.toUpperCase(), data.id);
+              const record = await scopedGet<Detail>(kind.toUpperCase(), data.id);
               if (record?.customerId === customerId) yield record;
             }
           }
@@ -1276,12 +1307,15 @@ export class DynamoRepositories implements RepositoryFactory {
       listStatuses,
       searchAvailable: async (text, limit) => {
         if (limit <= 0) return [];
-        await this.backfillAvailable(tenantId);
-        return indexed('available', undefined, {text, limit});
+        if (await this.indexReady(tenantId, PK, statusMarker)) return indexed('available', undefined, {text, limit});
+        const groups = new Map<string, string>();
+        const available = await history({status: 'available'}, groups);
+        const matches = groupOrder(available, groups).filter(publicSearch(text));
+        return text.trim() ? matches.slice(0, limit).sort(compareStock) : matches.sort(compareStock).slice(0, limit);
       },
       featuredAvailable: async () => {
-        await this.backfillAvailable(tenantId);
-        return indexed('available', 3);
+        if (await this.indexReady(tenantId, PK, statusMarker)) return indexed('available', 3);
+        return (await history({status: 'available'})).sort(compareRefs).slice(0, 3);
       },
       listPage: async query => vehiclePage(await list(query), query),
       create: async (v, event) => {
