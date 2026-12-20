@@ -8,6 +8,7 @@ import { LocalTokens } from '../src/auth.js';
 import { parseAdf } from '../src/adf.js';
 const now = new Date('2026-10-19T12:00:00Z');
 const fixture = (name: string) => readFileSync(new URL(`./fixtures/${name}.adf.xml`, import.meta.url), 'utf8');
+const withoutSubmissionId = fixture('website').replace('    <id sequence="1" source="Dealer Website">web-123</id>\n', '');
 const customer: CustomerInput = {name: 'Jamie Rivera', phone: '5551234567', email: 'jamie@example.test', address: 'Test address', consent: {status: 'unknown', timestamp: null, source: ''}, notes: ''};
 async function setup(role: 'admin' | 'staff' = 'admin', active = true) {
   const repositories = new MemoryRepositories(); const tokens = new LocalTokens('crm-test-secret-at-least-32-characters', () => now.getTime());
@@ -88,6 +89,9 @@ test('invalid fields and foreign references write no customer, lead or outbox ev
 });
 test('ADF fixture parsing preserves contact, address, notes, vehicle and provider without inferring consent', () => {
   const parsed = parseAdf(fixture('website')); const c = parsed.input.customer;
+  assert.equal(parsed.submissionId, 'web-123');
+  assert.equal(parseAdf(withoutSubmissionId).submissionId, undefined);
+  assert.equal(parseAdf(fixture('website').replace('web-123', '  ')).submissionId, undefined);
   assert.equal(c.name, 'Jamie Rivera'); assert.equal(c.email, 'jamie@example.test'); assert.equal(c.phone, '(555) 123-4567');
   assert.equal(c.address, '12 Test Lane, Testville, CA, 90001, US'); assert.match(c.notes, /visit & trade/);
   assert.equal(c.consent.status, 'unknown'); assert.equal(parsed.vin, '1HGCM82633A004352'); assert.equal(parsed.stockNumber, 'H123');
@@ -110,7 +114,7 @@ test('intake authenticates independently, resolves only token tenant, links inve
   assert.equal(rotated.expiresAt, '2027-01-17T12:00:00.000Z');
   assert.equal((await repositories.forTenant('A').crmGet('intake', 'token'))?.expiresAt, rotated.expiresAt);
   assert.equal((await intake(tokenA, fixture('website'))).status, 401);
-  const stockOnly = await intake(rotated.token, fixture('website').replace('<vin>1HGCM82633A004352</vin>', ''));
+  const stockOnly = await intake(rotated.token, withoutSubmissionId.replace('<vin>1HGCM82633A004352</vin>', ''));
   assert.equal(stockOnly.status, 201);
   assert.equal(stockOnly.data.lead.vehicleId, v.id);
   assert.equal((await call('A', 'GET', '/intake-token')).status, 404);
@@ -144,10 +148,10 @@ test('ADF expiry and legacy updatedAt cutoffs give the same 401 as a wrong secre
 test('15 identical ADF submissions return one lead with one customer and no replay events', async () => {
   const {call, intake, repositories} = await setup();
   const {token} = (await call('A', 'POST', '/intake-token', {})).data;
-  const body = fixture('website');
+  const body = withoutSubmissionId;
   const first = await intake(token, body);
   assert.equal(first.status, 201);
-  assert.equal(first.data.captureId, '24293e9f-e120-857d-aa52-1313e798875d');
+  assert.equal(first.data.captureId, 'c15fd4fb-3666-8056-bea7-eaa10064a93c');
   const events = repositories.eventsForTest('A').length;
   for (let i = 1; i < 15; i++) {
     const replay = await intake(token, body);
@@ -161,6 +165,41 @@ test('15 identical ADF submissions return one lead with one customer and no repl
   const changed = await intake(token, body + ' ');
   assert.equal(changed.status, 201);
   assert.notEqual(changed.data.lead.id, first.data.lead.id);
+});
+
+test('ADF body replays dedupe through day 30 and restart the window on a new lead', async () => {
+  const {call, intake, repositories} = await setup();
+  const {token} = (await call('A', 'POST', '/intake-token', {})).data;
+  const submit = (day: number) => intake(token, withoutSubmissionId, undefined, new Date(now.getTime() + day * 86400000));
+  const first = (await submit(0)).data;
+  assert.equal((await submit(29)).data.lead.id, first.lead.id);
+  assert.equal((await submit(30)).data.lead.id, first.lead.id);
+  const repo = repositories.forTenant('A');
+  assert.equal((await repo.crmList('lead')).length, 1);
+
+  const [repeat, concurrent] = await Promise.all([submit(31), submit(31)]);
+  const lead = repeat.data.lead;
+  assert.notEqual(lead.id, first.lead.id);
+  assert.equal(concurrent.data.lead.id, lead.id);
+  assert.equal(repeat.data.captureId, first.captureId);
+  assert.notEqual(lead.customerId, first.lead.customerId);
+  assert.deepEqual(repeat.data.duplicateCustomerIds, [first.lead.customerId]);
+  const view: Lead = (await call('A', 'GET', `/leads/${lead.id}`)).data;
+  assert.equal(view.activities.find(a => a.type === 'note')?.summary, 'Repeat of an identical ADF submission from 2026-10-19.');
+  assert.equal((await submit(35)).data.lead.id, lead.id);
+  assert.equal((await repo.crmList('lead')).length, 2);
+  assert.equal((await repo.crmList('customer')).length, 2);
+  assert.equal(repositories.eventsForTest('A').filter(e => e.type === 'lead.created' && e.aggregateId === lead.id).length, 1);
+});
+
+test('ADF provider submission ID dedupes changed bodies even after 60 days', async () => {
+  const {call, intake, repositories} = await setup();
+  const {token} = (await call('A', 'POST', '/intake-token', {})).data;
+  const body = fixture('website');
+  const first = await intake(token, body);
+  const replay = await intake(token, body.replace('Jamie', 'James'), undefined, new Date(now.getTime() + 60 * 86400000));
+  assert.equal(replay.data.lead.id, first.data.lead.id);
+  assert.equal((await repositories.forTenant('A').crmList('lead')).length, 1);
 });
 
 test('fresh ADF handlers share 100 attempts per tenant per minute', async () => {

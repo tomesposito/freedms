@@ -38,6 +38,7 @@ export function parseAdf(xml: string) {
   const sourceDetail = [value(provider, 'name'), value(provider, 'service'), value(vendor, 'vendorname')].filter(Boolean).join(' / ');
   const input: CustomerInput = {name, phone: preferred('phone'), email: preferred('email'), address: [...children(address, 'street').map(n => n.text.trim()), ...['city', 'regioncode', 'postalcode', 'country'].map(k => value(address, k))].filter(Boolean).join(', '),
     notes: value(customer, 'comments'), consent: {status: 'unknown', timestamp: null, source: 'ADF intake'}};
-  return {vin: value(vehicle, 'vin').toUpperCase(), stockNumber: value(vehicle, 'stock'), input: {customer: input, source: 'website', sourceDetail,
+  return {submissionId: value(prospect, 'id') || undefined,
+    vin: value(vehicle, 'vin').toUpperCase(), stockNumber: value(vehicle, 'stock'), input: {customer: input, source: 'website', sourceDetail,
     vehicleDescription: ['year', 'make', 'model', 'trim', 'vin', 'stock'].map(k => value(vehicle, k)).filter(Boolean).join(' ')}};
 }

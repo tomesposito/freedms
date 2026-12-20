@@ -9,6 +9,7 @@ import { pageNumber, invalid, onlyKeys, text, version } from './validation.js';
 import { choice, communicationType, customerInput, normalizedPhone, source, stage, timestamp } from './crm-validation.js';
 import { parseAdf } from './adf.js';
 const INTAKE_TOKEN_LIFETIME_MS = 90 * 24 * 60 * 60 * 1000;
+const ADF_REPLAY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 const ADF_ATTEMPTS_PER_MINUTE = 100;
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 function context(principal: Principal, now: Date, agent = false) {
@@ -42,16 +43,26 @@ async function references(repo: TenantRepository, vehicle: unknown, assignee: un
   if (assigneeId && !(await repo.membership(assigneeId))?.active) throw invalid('Assignee must be an active workspace user.');
   return {vehicleId, assigneeId};
 }
-export async function createLead(repo: TenantRepository, principal: Principal, b: Record<string, unknown>, now: Date, agent = false) {
+export async function createLead(repo: TenantRepository, principal: Principal, b: Record<string, unknown>, now: Date,
+  {agent = false, adfBodyCapture = false}: {agent?: boolean; adfBodyCapture?: boolean} = {}) {
   onlyKeys(b, ['customerId', 'customer', 'vehicleId', 'vehicleDescription', 'source', 'sourceDetail', 'assigneeId', 'captureId', 'captureOwner', 'capturedAt']);
   captureOwner(b, principal);
   const captureId = b.captureId === undefined ? undefined : captureUuid(b.captureId);
-  const id = captureId ? captureKey(principal, captureId) : randomUUID();
+  let repeatOf: string | undefined;
+  let id = captureId ? captureKey(principal, captureId) : randomUUID();
   const result = async (lead: Lead, duplicateCustomerIds: string[]) =>
     ({lead: await leadView(repo, lead, now), duplicateCustomerIds, ...(captureId ? {captureId} : {})});
   if (captureId) {
-    const existing = await repo.crmGet('lead', id);
-    if (existing?.captureId === captureId) return result(existing, existing.captureDuplicateCustomerIds ?? []);
+    let existing = await repo.crmGet('lead', id);
+    while (existing?.captureId === captureId) {
+      if (!adfBodyCapture || now.getTime() - Date.parse(existing.createdAt) <= ADF_REPLAY_WINDOW_MS) {
+        return result(existing, existing.captureDuplicateCustomerIds ?? []);
+      }
+      // Each expired lead has one deterministic successor, including on concurrent retries.
+      repeatOf = existing.createdAt;
+      id = hash(`adf-repeat:${existing.id}`);
+      existing = await repo.crmGet('lead', id);
+    }
   }
   if (!!b.customerId === !!b.customer) throw invalid('Choose an existing customer or supply a new customer.');
   const ctx = context(principal, now, agent); const writes: CrmWrite[] = []; let customer: Customer; let duplicateIds: string[] = [];
@@ -62,6 +73,9 @@ export async function createLead(repo: TenantRepository, principal: Principal, b
   const lead: Lead = {...ctx.base(), id, createdAt, ...(captureId ? {captureId, captureDuplicateCustomerIds: duplicateIds} : {}), kind: 'lead', customerId: customer.id, ...refs,
     vehicleDescription: text(b.vehicleDescription ?? '', 'Vehicle description', 1000, true), source: source(b.source), sourceDetail: text(b.sourceDetail ?? '', 'Source detail', 500, true),
     stage: 'new', activities: [{...ctx.activity('stage', 'Lead created: new'), timestamp: createdAt}], followUps: []};
+  if (repeatOf) {
+    lead.activities.push({...ctx.activity('communication', `Repeat of an identical ADF submission from ${repeatOf.slice(0, 10)}.`), type: 'note'});
+  }
   writes.push(ctx.write(lead));
   try { await repo.crmWrite(writes); }
   catch (error) {
@@ -73,9 +87,9 @@ export async function createLead(repo: TenantRepository, principal: Principal, b
   }
   return result(lead, duplicateIds);
 }
-function adfCaptureId(body: string): string {
+function adfCaptureId(body: string, submissionId?: string): string {
   // UUIDv8 with the standard variant and the remaining bits from SHA-256.
-  const digest = hash(body);
+  const digest = hash(submissionId ? `adf-submission:${submissionId}` : body);
   const variant = ((parseInt(digest[16], 16) & 3) | 8).toString(16);
   return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-8${digest.slice(13, 16)}-${variant}${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
 }
@@ -95,10 +109,11 @@ export async function intake(request: ApiRequest, repositories: RepositoryFactor
   onlyKeys(request.query ?? {}, []);
   const body = request.body ?? '';
   const parsed = parseAdf(body);
-  const captureId = adfCaptureId(body);
+  const captureId = adfCaptureId(body, parsed.submissionId);
   const vehicles = await repo.list({});
   const matches = vehicles.filter(v => (parsed.vin && v.vin === parsed.vin) || (!parsed.vin && parsed.stockNumber && v.stockNumber === parsed.stockNumber));
-  const data = await createLead(repo, {tenantId, userId: 'intake', role: 'staff'}, {...parsed.input, captureId, vehicleId: matches.length === 1 ? matches[0].id : null}, now);
+  const data = await createLead(repo, {tenantId, userId: 'intake', role: 'staff'},
+    {...parsed.input, captureId, vehicleId: matches.length === 1 ? matches[0].id : null}, now, {adfBodyCapture: !parsed.submissionId});
   return response(201, {data});
 }
 export async function crm(request: ApiRequest, principal: Principal, repo: TenantRepository, now: Date): Promise<ApiResponse> {
@@ -176,7 +191,7 @@ export async function crm(request: ApiRequest, principal: Principal, repo: Tenan
   if (!['POST', 'PUT'].includes(method)) throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed.');
   const b = parseBody(request.body);
   if (method === 'POST' && !id) {
-    if (collection === 'leads') return response(201, {data: await createLead(repo, principal, b, now, request.agent)});
+    if (collection === 'leads') return response(201, {data: await createLead(repo, principal, b, now, {agent: request.agent})});
     const input = customerInput(b); const duplicateCustomerIds = await duplicates(repo, input);
     const customer: Customer = {...ctx.base(), kind: 'customer', ...input}; await repo.crmWrite([ctx.write(customer)]);
     return response(201, {data: {customer, duplicateCustomerIds}});
