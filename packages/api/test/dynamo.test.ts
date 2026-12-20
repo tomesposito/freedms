@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
 import type { Invite, OutboxEvent, Vehicle } from '@freedms/shared';
-import { DynamoRepositories } from '../src/dynamo.js';
+import { DynamoRepositories, PUBLIC_SEARCH_READ_BUDGET } from '../src/dynamo.js';
 const vehicle: Vehicle = {id: 'v', tenantId: 'A', version: 1, mileage: null, stockNumber: 'test', vin: '1HGCM82633A004352', year: 2003, make: 'Test', model: 'Test', trim: '', status: 'available', listPrice: 0, cost: 0, reconCosts: [], dateStocked: '2026-10-19', location: '', notes: '', createdAt: '2026-10-19T00:00:00Z', updatedAt: '2026-10-19T00:00:00Z'};
 const event: OutboxEvent = {id: 'e', tenantId: 'A', actorId: 'user', aggregateId: 'v', aggregateVersion: 1, type: 'vehicle.created', occurredAt: vehicle.createdAt, deliveryStatus: 'pending'};
 test('Dynamo uses tenant partition keys for every read and follows all list pages', async () => {
@@ -21,14 +21,16 @@ test('Dynamo uses tenant partition keys for every read and follows all list page
 test('Dynamo mutations send the business row and event together, with optimistic conditions', async () => {
   const commands: TransactWriteCommand[] = [];
   const client = {send: async (command: TransactWriteCommand | GetCommand) => {
-    if (command instanceof GetCommand) return {Item: {data: {...vehicle, version: commands.length}}};
+    if (command instanceof GetCommand) return command.input.Key?.SK === 'VEHICLE#v'
+      ? {Item: {data: {...vehicle, version: commands.length}}} : {};
     commands.push(command); return {}; }} as unknown as DynamoDBDocumentClient;
   const repo = new DynamoRepositories('table', client).forTenant('A');
   await repo.create(vehicle, event);
   await repo.update({...vehicle, version: 2}, 1, {...event, id: 'e2', aggregateVersion: 2, type: 'vehicle.updated'});
   await repo.delete('v', 2, {...event, id: 'e3', aggregateVersion: 3, type: 'vehicle.deleted'});
   for (const command of commands) {
-    assert.ok(command instanceof TransactWriteCommand); const items = command.input.TransactItems!; assert.equal(items.length, 3);
+    assert.ok(command instanceof TransactWriteCommand); const items = command.input.TransactItems!; assert.equal(items.length, 4);
+    assert.ok(items.some(i => i.Put?.Item?.SK.startsWith('PUBLIC-SEARCH#')));
     assert.equal(items[1].Put?.Item?.PK, 'TENANT#A'); assert.match(items[1].Put?.Item?.SK, /^EVENT#/);
     assert.equal((items[0].Put?.Item ?? items[0].Delete?.Key)?.PK, 'TENANT#A');
   }
@@ -41,7 +43,7 @@ test('Dynamo mutations send the business row and event together, with optimistic
 });
 test('transaction conditional failures become conflicts, infrastructure failures stay failures', async () => {
   const cancellation = Object.assign(new Error('cancelled'), {name: 'TransactionCanceledException', CancellationReasons: [{Code: 'ConditionalCheckFailed'}]});
-  const client = {send: async () => { throw cancellation; }} as unknown as DynamoDBDocumentClient;
+  const client = {send: async (command: unknown) => { if (command instanceof GetCommand) return {}; throw cancellation; }} as unknown as DynamoDBDocumentClient;
   await assert.rejects(new DynamoRepositories('table', client).forTenant('A').create(vehicle, event), {code: 'CONFLICT'});
 });
 
@@ -93,9 +95,9 @@ test('Dynamo desking/settings use scoped keys and mixed sold writes are one cond
   const vehicles = [{record: {...vehicle, version: 2, status: 'sold' as const}, expectedVersion: 1, event: {...event, id: 'ev', aggregateVersion: 2, type: 'vehicle.updated' as const}}];
   await repo.crmWrite(writes, vehicles);
   const items = (commands.at(-1) as TransactWriteCommand).input.TransactItems!;
-  assert.equal(items.length, 10); assert.ok(items.every(i => (i.Put?.Item ?? i.Delete?.Key)?.PK === 'TENANT#A'));
+  assert.equal(items.length, 11); assert.ok(items.every(i => (i.Put?.Item ?? i.Delete?.Key)?.PK === 'TENANT#A'));
   assert.ok(items.some(i => i.Delete?.Key?.SK.startsWith('AVAILABLE#')));
-  assert.deepEqual(items.filter(i => i.Put && !i.Put.Item?.SK.startsWith('EVENT#')).map(i => i.Put?.ExpressionAttributeValues?.[':v']), [undefined, undefined, undefined, 1, 2, 1]);
+  assert.deepEqual(items.filter(i => i.Put && !i.Put.Item?.SK.startsWith('EVENT#')).map(i => i.Put?.ExpressionAttributeValues?.[':v']), [undefined, undefined, undefined, undefined, 1, 2, 1]);
   const count = commands.length;
   await assert.rejects(repo.crmWrite([{...settingsWrite, record: {...settings, tenantId: 'B'}}]), /scope/);
   await assert.rejects(repo.crmWrite(writes, [{...vehicles[0], record: {...vehicles[0].record, tenantId: 'B'}}]), /scope/);
@@ -431,12 +433,13 @@ function statusDynamo(pageSize = 2) {
   const table = new Map<string, Item>();
   const store = (item: Item) => table.set(item.PK + '/' + item.SK, item);
   const queries: QueryCommand[] = [];
-  const stats = {vehicleGets: 0, loseCursor: false};
+  const stats = {gets: 0, vehicleGets: 0, sourceRows: 0, projectionRows: 0, loseCursor: false};
   const transactions: TransactWriteCommand[] = [];
   const client = {send: async (command: GetCommand | QueryCommand | TransactWriteCommand | PutCommand) => {
     if (command instanceof GetCommand) {
       const key = command.input.Key!;
       assert.equal(command.input.ConsistentRead, true);
+      stats.gets++;
       if (key.SK.startsWith('VEHICLE#')) stats.vehicleGets++;
       return {Item: table.get(key.PK + '/' + key.SK)};
     }
@@ -461,6 +464,8 @@ function statusDynamo(pageSize = 2) {
       const rows = [...table.values()].filter(row => row.PK === values[':pk'] && row.SK.startsWith(values[':prefix'])
         && row.SK > (command.input.ExclusiveStartKey?.SK ?? '')).sort((a, b) => a.SK < b.SK ? -1 : 1);
       const items = rows.slice(0, Math.min(pageSize, command.input.Limit ?? Infinity));
+      if (values[':prefix'] === 'VEHICLE#') stats.sourceRows += items.length;
+      if (values[':prefix'] === 'PUBLIC-SEARCH#') stats.projectionRows += items.length;
       const last = items.at(-1);
       return {Items: items, LastEvaluatedKey: items.length < rows.length && last ? {PK: last.PK, SK: last.SK} : undefined};
     }
@@ -499,21 +504,21 @@ test('status reads resume a page at a time and match the completed index, includ
   assert.equal(transactions.length, 80);
   assert.equal(listed.length, 501);
   const featured = await repo().featuredAvailable();
-  const token = await repo().searchAvailable('test', 4);
-  const empty = await repo().searchAvailable(' ', 4);
+  const token = source.filter(v => v.status === 'available').reverse().slice(0, 4);
   assert.ok(!table.has(PK + '/STATUS-INDEX#ready'));
   await fresh().backfillAvailable('A');
   assert.equal(table.get(PK + '/STATUS-INDEX#ready')?.data, true);
   const pages = queries.filter(q => q.input.ExpressionAttributeValues?.[':prefix'] === 'VEHICLE#' && q.input.Limit);
-  assert.deepEqual(pages.map(q => q.input.ExclusiveStartKey?.SK), [undefined, ...[99,199,299,399,499].map(i => 'VEHICLE#' + source[i].id)]);
+  const cursors = [undefined, ...[99,199,299,399,499].map(i => 'VEHICLE#' + source[i].id)];
+  assert.deepEqual(pages.map(q => q.input.ExclusiveStartKey?.SK), [...cursors, ...cursors]);
   assert.ok(pages.every(q => q.input.Limit === 100));
   assert.deepEqual(await statuses(), listed);
   assert.deepEqual(await repo().featuredAvailable(), featured);
   assert.deepEqual(await repo().searchAvailable('test', 4), token);
-  assert.deepEqual(await repo().searchAvailable(' ', 4), empty);
+  assert.deepEqual(await repo().searchAvailable(' ', 4), token);
 });
 
-test('status fallback preserves import group order for searches and global order for featured vehicles', async () => {
+test('search ranks across import groups while status lists preserve group order', async () => {
   const {client, store} = statusDynamo(1);
   const repo = new DynamoRepositories('table', client).forTenant('A');
   const imported = ['a', 'z'].map(id => ({...vehicle, id, stockNumber: id}));
@@ -527,11 +532,67 @@ test('status fallback preserves import group order for searches and global order
   const listed = await repo.listStatuses(['available']);
   assert.deepEqual(featured.map(v => v.id), ['a', 'b', 'c']);
   assert.deepEqual(listed.map(v => v.id), ['a', 'z', 'b', 'c', 'd']);
-  assert.deepEqual(await search(), imported);
+  assert.deepEqual((await search()).map(v => v.id), ['a', 'b']);
   await new DynamoRepositories('table', client).backfillAvailable('A');
-  assert.deepEqual(await search(), imported);
+  assert.deepEqual((await search()).map(v => v.id), ['a', 'b']);
   assert.deepEqual(await repo.featuredAvailable(), featured);
   assert.deepEqual(await repo.listStatuses(['available']), listed);
+});
+
+test('public search resumes across cold starts and hydrates only stock-ranked matches in its tenant', async () => {
+  const {MemoryRepositories} = await import('../src/memory.js');
+  const memory = new MemoryRepositories().forTenant('A');
+  const {client, store, table, stats, queries} = statusDynamo(17);
+  const repo = (tenant = 'A') => new DynamoRepositories('table', client).forTenant(tenant);
+  const PK = 'TENANT#A';
+  const lot = Array.from({length: 300}, (_, i) => ({...vehicle, id: String(i).padStart(3, '0'),
+    stockNumber: String(999 - Math.floor(i / 2)), model: i % 7 === 0 ? 'Accord' : 'Other',
+    createdAt: new Date(Date.UTC(2026, 0, 200 - i)).toISOString(),
+    status: (['available', 'reserved', 'available', 'sold', 'available'] as const)[i % 5]}));
+  for (const data of lot) {
+    store({PK, SK: 'VEHICLE#' + data.id, data});
+    await memory.create(data, {...event, id: 'create-' + data.id, aggregateId: data.id});
+  }
+  const parity = async (q: string) => assert.deepEqual(await repo().searchAvailable(q, 10), await memory.searchAvailable(q, 10));
+  await parity('ccor');
+  assert.ok(!table.has(PK + '/PUBLIC-SEARCH-INDEX#ready'));
+  assert.equal(stats.sourceRows, lot.length); // backfill page plus just the remaining tail
+  assert.ok(table.has(PK + '/!BACKFILL#PUBLIC-SEARCH-INDEX#ready'));
+  const edit = async (v: Vehicle) => {
+    for (const target of [memory, repo()]) await target.update(v, v.version - 1, {...event,
+      id: 'edit-' + v.id + '-' + v.version, type: 'vehicle.updated', aggregateId: v.id, aggregateVersion: v.version});
+  };
+  await edit({...lot[0], version: 2, stockNumber: '001'});
+  for (let i = 0; i < 17; i++) await parity('  ');
+  assert.equal(table.get(PK + '/PUBLIC-SEARCH-INDEX#ready')?.data, true);
+  const steps = queries.filter(q => q.input.Limit && q.input.ExpressionAttributeValues?.[':prefix'] === 'VEHICLE#');
+  assert.deepEqual(steps.map(q => q.input.ExclusiveStartKey?.SK),
+    [undefined, ...Array.from({length: 17}, (_, i) => 'VEHICLE#' + lot[(i + 1) * 17 - 1].id)]);
+  for (const tenantId of ['A', 'B']) {
+    const data = {...vehicle, tenantId, stockNumber: tenantId === 'A' ? 'zzz' : '000', model: 'Accord'};
+    await repo(tenantId).create(data, {...event, tenantId});
+    if (tenantId === 'A') await memory.create(data, event);
+  }
+  for (const q of [' ', 'CCoR 4352', 'no-match', 'zzz']) {
+    stats.gets = stats.sourceRows = stats.vehicleGets = stats.projectionRows = 0;
+    await parity(q);
+    assert.ok(stats.sourceRows + stats.gets + stats.projectionRows <= PUBLIC_SEARCH_READ_BUDGET);
+    assert.equal(stats.vehicleGets, (await memory.searchAvailable(q, 10)).length);
+    assert.ok(stats.projectionRows > 0 && stats.projectionRows <= 64);
+  }
+  stats.gets = stats.sourceRows = stats.projectionRows = 0;
+  assert.deepEqual(await repo().searchAvailable('', 1000), await memory.searchAvailable('', 1000));
+  assert.ok(stats.sourceRows + stats.gets + stats.projectionRows <= PUBLIC_SEARCH_READ_BUDGET);
+  assert.equal((await repo('B').searchAvailable('000', 10))[0].tenantId, 'B');
+  const first = {...vehicle, model: 'Accord', version: 2, stockNumber: '000'};
+  await edit(first);
+  await parity('accord');
+  await edit({...first, status: 'reserved', version: 3});
+  await parity('');
+  await edit({...first, version: 4});
+  for (const target of [memory, repo()]) await target.delete('v', 4,
+    {...event, id: 'delete', type: 'vehicle.deleted', aggregateVersion: 5});
+  await parity('');
 });
 
 test('losing the final cursor race leaves readiness to the winner and preserves a mid-migration edit', async () => {
@@ -562,7 +623,7 @@ test('live status indexes bound hosted reads as sold history grows and stays in 
   store({PK: 'TENANT#A', SK: 'VEHICLE#legacy', data: legacy});
   assert.deepEqual(await repo.featuredAvailable(), [legacy]);
   await dynamo.backfillAvailable('A');
-  assert.deepEqual(queries.map(q => q.input.ExpressionAttributeValues?.[':prefix']), ['VEHICLE#', 'AVAILABLE#']);
+  assert.deepEqual(queries.map(q => q.input.ExpressionAttributeValues?.[':prefix']), ['VEHICLE#', 'AVAILABLE#', 'VEHICLE#']);
   assert.deepEqual(await repo.featuredAvailable(), [legacy]);
   await repo.delete('legacy', 1, {...event, aggregateId: 'legacy', aggregateVersion: 2, type: 'vehicle.deleted'});
   const tenant = {id: 'A', name: 'Dealer A', createdAt: vehicle.createdAt};
@@ -625,8 +686,7 @@ test('live status indexes bound hosted reads as sold history grows and stays in 
     }
     queries.length = 0;
     assert.deepEqual(await searchPublicInventory(repo, ''), await searchPublicInventory(memory.forTenant('A'), ''));
-    assert.equal(queries.length, 3);
-    assert.ok(queries.every(q => q.input.ExpressionAttributeValues?.[':prefix'] === 'AVAILABLE#'));
+    assert.ok(queries.every(q => q.input.ExpressionAttributeValues?.[':prefix'] === 'PUBLIC-SEARCH#'));
   }
 
   const imported = Array.from({length: 47}, (_, i) => make('imp' + String(i).padStart(2, '0'), 23));
@@ -637,10 +697,8 @@ test('live status indexes bound hosted reads as sold history grows and stays in 
   stats.vehicleGets = 0;
   queries.length = 0;
   assert.deepEqual((await searchPublicInventory(repo, 'tEST  imp')).map(v => v.id), imported.slice(0, 10).map(v => v.id));
-  assert.equal(stats.vehicleGets, 32);
-  assert.equal(queries.length, 1);
-  assert.equal(queries[0].input.ExpressionAttributeValues?.[':prefix'], 'AVAILABLE#');
-  assert.equal(queries[0].input.Limit, 32);
+  assert.equal(stats.vehicleGets, 10);
+  assert.ok(queries.every(q => q.input.ExpressionAttributeValues?.[':prefix'] === 'PUBLIC-SEARCH#'));
   assert.deepEqual((await searchPublicInventory(repo, '  ')).map(v => v.id), ['a', 'a0', 'b', 'c', ...imported.slice(0, 6).map(v => v.id)]);
   assert.deepEqual(await repo.featuredAvailable(), imported.slice(0, 3));
   const edit = (v: Vehicle, version: number) => ({...event, type: 'vehicle.updated' as const,
@@ -652,6 +710,8 @@ test('live status indexes bound hosted reads as sold history grows and stays in 
     expectedVersion: 0, event: {...event, id: 'settings', type: 'settings.created', aggregateId: 'workspace'}}],
     [{record: {...imported[0], status: 'sold', version: 2}, expectedVersion: 1, event: edit(imported[0], 2)}]);
   assert.deepEqual(await repo.featuredAvailable(), [changed, imported[2], imported[3]]);
+  assert.deepEqual(await repo.searchAvailable('edited', 10), [changed]);
+  assert.deepEqual(await repo.searchAvailable('imp00', 10), []);
   await repo.update({...imported[0], version: 3}, 2, edit(imported[0], 3));
   await repo.delete(imported[2].id, 1, {...event, id: 'delete', type: 'vehicle.deleted', aggregateId: imported[2].id, aggregateVersion: 2});
   assert.deepEqual((await repo.featuredAvailable()).map(v => v.id), ['imp00', 'imp01', 'imp03']);

@@ -126,6 +126,7 @@ export interface TenantRepository {
   tenant(): Promise<Tenant | undefined>;
   list(query: VehicleQuery): Promise<Vehicle[]>;
   listStatuses(statuses: VehicleStatus[]): Promise<Vehicle[]>;
+  /** First available publicSearch matches in compareStock order (stock number, then id), up to limit and PUBLIC_SEARCH_MAX_RESULTS. */
   searchAvailable(search: string, limit: number): Promise<Vehicle[]>;
   featuredAvailable(): Promise<Vehicle[]>;
   listPage(query: VehicleQuery & {limit: number; offset: number}): Promise<{vehicles: Vehicle[]; total: number}>;
@@ -148,11 +149,16 @@ export interface RepositoryFactory {
   tenantForSlug?(slug: string): Promise<import('./site-slug.js').SlugResolution | undefined>;
   forTenant(tenantId: string): TenantRepository;
 }
-export const publicVehicleTitle = (v: Vehicle) => [v.year, v.make, v.model, v.trim].filter(Boolean).join(' ');
-export const compareStock = (a: Vehicle, b: Vehicle) => (a.stockNumber ?? '').localeCompare(b.stockNumber ?? '') || a.id.localeCompare(b.id);
+// Chat requests ten. Keep the same hard ceiling in both repositories even
+// if a future caller requests more than one page of full vehicle records.
+export const PUBLIC_SEARCH_MAX_RESULTS = 100;
+export const publicSearchLimit = (limit: number) => Math.min(Math.floor(limit), PUBLIC_SEARCH_MAX_RESULTS) || 0;
+export type PublicSearchRef = Pick<Vehicle, 'id' | 'stockNumber' | 'vin' | 'year' | 'make' | 'model' | 'trim'>;
+export const publicVehicleTitle = (v: PublicSearchRef) => [v.year, v.make, v.model, v.trim].filter(Boolean).join(' ');
+export const compareStock = (a: PublicSearchRef, b: PublicSearchRef) => (a.stockNumber ?? '').localeCompare(b.stockNumber ?? '') || a.id.localeCompare(b.id);
 export function publicSearch(search: string) {
   const tokens = search.toLowerCase().split(/\s+/).filter(Boolean);
-  return (v: Vehicle) => {
+  return (v: PublicSearchRef) => {
     const haystack = `${publicVehicleTitle(v)} ${v.stockNumber} ${v.vin}`.toLowerCase();
     return tokens.every(token => haystack.includes(token));
   };

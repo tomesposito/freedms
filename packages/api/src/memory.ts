@@ -1,7 +1,7 @@
 import { equityMining, soldCandidate, type SoldCandidate, type EquityPointerKind } from './equity-mining.js';
 import { assembleFeedRun, splitFeedRun, type FeedDestinationSnapshot } from './feed-snapshot.js';
 import type { MigrationImport } from '@freedms/shared';
-import { type VehicleQuery, compareStock, publicSearch, assertMigrationCommit, migrationHistoryEntry } from './repository.js';
+import { type VehicleQuery, compareStock, publicSearch, publicSearchLimit, assertMigrationCommit, migrationHistoryEntry } from './repository.js';
 import { WEBHOOK_DRAIN_PAGE_SIZE, webhookCandidates, type WebhookDrainScope } from './repository.js';
 import { settleAssistantEntries } from './assistant-settlement.js';
 import type { AssistantPlan, AssistantCycle, AssistantLedgerEntry, AssistantWaitlistEntry } from '@freedms/shared';
@@ -595,9 +595,10 @@ export class MemoryRepositories implements RepositoryFactory {
       listStatuses: async statuses => structuredClone([...new Set(statuses)].flatMap(indexed)),
       searchAvailable: async (search, limit) => {
         const match = publicSearch(search);
+        const count = publicSearchLimit(limit);
         const rows: Vehicle[] = [];
         for (const id of s.availableByStock) {
-          if (rows.length >= limit) break;
+          if (rows.length >= count) break;
           const v = s.vehicles.get(id)!;
           if (!match(v)) continue;
           rows.push(v);
