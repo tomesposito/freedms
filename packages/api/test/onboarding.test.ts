@@ -304,8 +304,9 @@ test('Dynamo signup writes identity, acceptance and metadata event in one condit
   await localSession(JSON.stringify({...payload(), invites: []}), new DynamoRepositories('table', client), s.tokens, now);
   assert.equal(commands.length, 1); assert.ok(commands[0] instanceof TransactWriteCommand);
   const items = commands[0].input.TransactItems!;
-  assert.equal(items.length, 10);
+  assert.equal(items.length, 11);
   assert.equal(items.find(i => i.Put?.Item?.SK === 'PUBLIC-SEARCH-INDEX#ready')?.Put?.Item?.data, true);
+  assert.equal(items.find(i => i.Put?.Item?.SK === 'VEHICLE-LOOKUP-INDEX#ready')?.Put?.Item?.data, true);
   assert.equal(items.find(i => i.Put?.Item?.SK === 'EQUITY-INDEX#ready')?.Put?.Item?.data, true);
   assert.equal(items.find(i => i.Put?.Item?.SK === 'RECON-COMPLETION-INDEX#ready')?.Put?.Item?.data, true);
   const record = items.find(i => i.Put?.Item?.SK === 'TERMS-ACCEPTANCE#signup')!.Put!.Item!.data;

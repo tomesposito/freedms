@@ -591,6 +591,10 @@ export class MemoryRepositories implements RepositoryFactory {
       },
       membership: async id => structuredClone(s.memberships.get(id)),
       tenant: async () => structuredClone(s.tenant),
+      uniqueVehicleId: async (field, value) => {
+        const matches = [...s.vehicles.values()].filter(v => v[field] === value);
+        return matches.length === 1 ? matches[0].id : null;
+      },
       list: async query => structuredClone(select(query)),
       listStatuses: async statuses => structuredClone([...new Set(statuses)].flatMap(indexed)),
       searchAvailable: async (search, limit) => {

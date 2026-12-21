@@ -153,6 +153,13 @@ test('15 identical ADF submissions return one lead with one customer and no repl
   assert.equal(first.status, 201);
   assert.equal(first.data.captureId, 'c15fd4fb-3666-8056-bea7-eaa10064a93c');
   const events = repositories.eventsForTest('A').length;
+  const forTenant = repositories.forTenant.bind(repositories);
+  repositories.forTenant = tenant => ({
+    ...forTenant(tenant),
+    list: async () => assert.fail('replay listed inventory'),
+    uniqueVehicleId: async () => assert.fail('replay queried inventory'),
+    get: async () => assert.fail('replay loaded a vehicle')
+  });
   for (let i = 1; i < 15; i++) {
     const replay = await intake(token, body);
     assert.equal(replay.status, 201);
@@ -162,6 +169,7 @@ test('15 identical ADF submissions return one lead with one customer and no repl
   assert.equal((await repo.crmList('lead')).length, 1);
   assert.equal((await repo.crmList('customer')).length, 1);
   assert.equal(repositories.eventsForTest('A').length, events);
+  repositories.forTenant = forTenant;
   const changed = await intake(token, body + ' ');
   assert.equal(changed.status, 201);
   assert.notEqual(changed.data.lead.id, first.data.lead.id);

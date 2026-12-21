@@ -124,6 +124,7 @@ export interface TenantRepository {
   crmWrite(writes: CrmWrite[], vehicles?: VehicleWrite[]): Promise<void>;
   membership(userId: string): Promise<Membership | undefined>;
   tenant(): Promise<Tenant | undefined>;
+  uniqueVehicleId(field: 'vin' | 'stockNumber', value: string): Promise<string | null>;
   list(query: VehicleQuery): Promise<Vehicle[]>;
   listStatuses(statuses: VehicleStatus[]): Promise<Vehicle[]>;
   /** First available publicSearch matches in compareStock order (stock number, then id), up to limit and PUBLIC_SEARCH_MAX_RESULTS. */

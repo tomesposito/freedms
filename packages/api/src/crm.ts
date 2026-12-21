@@ -44,7 +44,7 @@ async function references(repo: TenantRepository, vehicle: unknown, assignee: un
   return {vehicleId, assigneeId};
 }
 export async function createLead(repo: TenantRepository, principal: Principal, b: Record<string, unknown>, now: Date,
-  {agent = false, adfBodyCapture = false}: {agent?: boolean; adfBodyCapture?: boolean} = {}) {
+  {agent = false, adfBodyCapture = false, adfVehicle}: {agent?: boolean; adfBodyCapture?: boolean; adfVehicle?: () => Promise<string | null>} = {}) {
   onlyKeys(b, ['customerId', 'customer', 'vehicleId', 'vehicleDescription', 'source', 'sourceDetail', 'assigneeId', 'captureId', 'captureOwner', 'capturedAt']);
   captureOwner(b, principal);
   const captureId = b.captureId === undefined ? undefined : captureUuid(b.captureId);
@@ -68,7 +68,7 @@ export async function createLead(repo: TenantRepository, principal: Principal, b
   const ctx = context(principal, now, agent); const writes: CrmWrite[] = []; let customer: Customer; let duplicateIds: string[] = [];
   if (b.customerId) { const existing = await repo.crmGet('customer', requireId(b.customerId)); if (!existing) throw missing(); customer = existing; }
   else { const input = customerInput(b.customer); duplicateIds = await duplicates(repo, input); customer = {...ctx.base(), kind: 'customer', ...input}; writes.push(ctx.write(customer)); }
-  const refs = await references(repo, b.vehicleId, b.assigneeId);
+  const refs = await references(repo, adfVehicle ? await adfVehicle() : b.vehicleId, b.assigneeId);
   const createdAt = captureId && b.capturedAt !== undefined ? timestamp(b.capturedAt, 'Capture timestamp') : ctx.date;
   const lead: Lead = {...ctx.base(), id, createdAt, ...(captureId ? {captureId, captureDuplicateCustomerIds: duplicateIds} : {}), kind: 'lead', customerId: customer.id, ...refs,
     vehicleDescription: text(b.vehicleDescription ?? '', 'Vehicle description', 1000, true), source: source(b.source), sourceDetail: text(b.sourceDetail ?? '', 'Source detail', 500, true),
@@ -110,10 +110,14 @@ export async function intake(request: ApiRequest, repositories: RepositoryFactor
   const body = request.body ?? '';
   const parsed = parseAdf(body);
   const captureId = adfCaptureId(body, parsed.submissionId);
-  const vehicles = await repo.list({});
-  const matches = vehicles.filter(v => (parsed.vin && v.vin === parsed.vin) || (!parsed.vin && parsed.stockNumber && v.stockNumber === parsed.stockNumber));
-  const data = await createLead(repo, {tenantId, userId: 'intake', role: 'staff'},
-    {...parsed.input, captureId, vehicleId: matches.length === 1 ? matches[0].id : null}, now, {adfBodyCapture: !parsed.submissionId});
+  // Defer inventory reads until createLead has resolved the entire replay chain.
+  const data = await createLead(repo, {tenantId, userId: 'intake', role: 'staff'}, {...parsed.input, captureId}, now, {
+    adfBodyCapture: !parsed.submissionId,
+    adfVehicle: async () => {
+      if (parsed.vin) return repo.uniqueVehicleId('vin', parsed.vin);
+      return parsed.stockNumber ? repo.uniqueVehicleId('stockNumber', parsed.stockNumber) : null;
+    }
+  });
   return response(201, {data});
 }
 export async function crm(request: ApiRequest, principal: Principal, repo: TenantRepository, now: Date): Promise<ApiResponse> {

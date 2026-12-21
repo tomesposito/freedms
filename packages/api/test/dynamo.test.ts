@@ -1,9 +1,11 @@
+import { readFileSync } from 'node:fs';
+import { intake } from '../src/crm.js';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
 import type { Invite, OutboxEvent, Vehicle } from '@freedms/shared';
-import { DynamoRepositories, PUBLIC_SEARCH_READ_BUDGET } from '../src/dynamo.js';
+import { DynamoRepositories, PUBLIC_SEARCH_READ_BUDGET, VEHICLE_LOOKUP_METADATA_READS } from '../src/dynamo.js';
 const vehicle: Vehicle = {id: 'v', tenantId: 'A', version: 1, mileage: null, stockNumber: 'test', vin: '1HGCM82633A004352', year: 2003, make: 'Test', model: 'Test', trim: '', status: 'available', listPrice: 0, cost: 0, reconCosts: [], dateStocked: '2026-10-19', location: '', notes: '', createdAt: '2026-10-19T00:00:00Z', updatedAt: '2026-10-19T00:00:00Z'};
 const event: OutboxEvent = {id: 'e', tenantId: 'A', actorId: 'user', aggregateId: 'v', aggregateVersion: 1, type: 'vehicle.created', occurredAt: vehicle.createdAt, deliveryStatus: 'pending'};
 test('Dynamo uses tenant partition keys for every read and follows all list pages', async () => {
@@ -29,7 +31,8 @@ test('Dynamo mutations send the business row and event together, with optimistic
   await repo.update({...vehicle, version: 2}, 1, {...event, id: 'e2', aggregateVersion: 2, type: 'vehicle.updated'});
   await repo.delete('v', 2, {...event, id: 'e3', aggregateVersion: 3, type: 'vehicle.deleted'});
   for (const command of commands) {
-    assert.ok(command instanceof TransactWriteCommand); const items = command.input.TransactItems!; assert.equal(items.length, 4);
+    assert.ok(command instanceof TransactWriteCommand); const items = command.input.TransactItems!; assert.equal(items.length, 6);
+    assert.equal(items.filter(i => (i.Put?.Item ?? i.Delete?.Key)?.SK.startsWith('VEHICLE-LOOKUP#')).length, 2);
     assert.ok(items.some(i => i.Put?.Item?.SK.startsWith('PUBLIC-SEARCH#')));
     assert.equal(items[1].Put?.Item?.PK, 'TENANT#A'); assert.match(items[1].Put?.Item?.SK, /^EVENT#/);
     assert.equal((items[0].Put?.Item ?? items[0].Delete?.Key)?.PK, 'TENANT#A');
@@ -95,9 +98,9 @@ test('Dynamo desking/settings use scoped keys and mixed sold writes are one cond
   const vehicles = [{record: {...vehicle, version: 2, status: 'sold' as const}, expectedVersion: 1, event: {...event, id: 'ev', aggregateVersion: 2, type: 'vehicle.updated' as const}}];
   await repo.crmWrite(writes, vehicles);
   const items = (commands.at(-1) as TransactWriteCommand).input.TransactItems!;
-  assert.equal(items.length, 11); assert.ok(items.every(i => (i.Put?.Item ?? i.Delete?.Key)?.PK === 'TENANT#A'));
+  assert.equal(items.length, 13); assert.ok(items.every(i => (i.Put?.Item ?? i.Delete?.Key)?.PK === 'TENANT#A'));
   assert.ok(items.some(i => i.Delete?.Key?.SK.startsWith('AVAILABLE#')));
-  assert.deepEqual(items.filter(i => i.Put && !i.Put.Item?.SK.startsWith('EVENT#')).map(i => i.Put?.ExpressionAttributeValues?.[':v']), [undefined, undefined, undefined, undefined, 1, 2, 1]);
+  assert.deepEqual(items.filter(i => i.Put && !i.Put.Item?.SK.startsWith('EVENT#')).map(i => i.Put?.ExpressionAttributeValues?.[':v']), [undefined, undefined, undefined, undefined, undefined, undefined, 1, 2, 1]);
   const count = commands.length;
   await assert.rejects(repo.crmWrite([{...settingsWrite, record: {...settings, tenantId: 'B'}}]), /scope/);
   await assert.rejects(repo.crmWrite(writes, [{...vehicles[0], record: {...vehicles[0].record, tenantId: 'B'}}]), /scope/);
@@ -433,13 +436,14 @@ function statusDynamo(pageSize = 2) {
   const table = new Map<string, Item>();
   const store = (item: Item) => table.set(item.PK + '/' + item.SK, item);
   const queries: QueryCommand[] = [];
-  const stats = {gets: 0, vehicleGets: 0, sourceRows: 0, projectionRows: 0, loseCursor: false};
+  const stats = {gets: 0, vehicleGets: 0, lookupMetadata: 0, lookupRows: 0, sourceRows: 0, projectionRows: 0, loseCursor: false};
   const transactions: TransactWriteCommand[] = [];
   const client = {send: async (command: GetCommand | QueryCommand | TransactWriteCommand | PutCommand) => {
     if (command instanceof GetCommand) {
       const key = command.input.Key!;
       assert.equal(command.input.ConsistentRead, true);
       stats.gets++;
+      if (key.SK.includes('VEHICLE-LOOKUP-INDEX#') || key.SK === 'MIGRATION#EPOCH') stats.lookupMetadata++;
       if (key.SK.startsWith('VEHICLE#')) stats.vehicleGets++;
       return {Item: table.get(key.PK + '/' + key.SK)};
     }
@@ -465,6 +469,7 @@ function statusDynamo(pageSize = 2) {
         && row.SK > (command.input.ExclusiveStartKey?.SK ?? '')).sort((a, b) => a.SK < b.SK ? -1 : 1);
       const items = rows.slice(0, Math.min(pageSize, command.input.Limit ?? Infinity));
       if (values[':prefix'] === 'VEHICLE#') stats.sourceRows += items.length;
+      if (values[':prefix'].startsWith('VEHICLE-LOOKUP#')) stats.lookupRows += items.length;
       if (values[':prefix'] === 'PUBLIC-SEARCH#') stats.projectionRows += items.length;
       const last = items.at(-1);
       return {Items: items, LastEvaluatedKey: items.length < rows.length && last ? {PK: last.PK, SK: last.SK} : undefined};
@@ -489,6 +494,101 @@ function statusDynamo(pageSize = 2) {
   }} as unknown as DynamoDBDocumentClient;
   return {client, stats, table, store, queries, transactions};
 }
+
+test('ADF reads only exact matches on a fresh tenant and skips inventory entirely on replay', async () => {
+  const {client, stats, store, queries} = statusDynamo(1);
+  const repositories = new DynamoRepositories('table', client);
+  const repo = repositories.forTenant('A');
+  await repo.provision({id: 'A', name: 'Dealer', createdAt: vehicle.createdAt}, {id: 'owner', name: 'Owner'},
+    {tenantId: 'A', userId: 'owner', role: 'admin', active: true}, {...event, aggregateId: 'A', type: 'tenant.created'});
+  const sold = {...vehicle, status: 'sold' as const, stockNumber: 'H123'};
+  for (let i = 0; i < 120; i++) {
+    const id = 'other' + i;
+    await repo.create({...sold, id, vin: String(i).padStart(17, '0'), stockNumber: 'H123#' + i}, {...event, id, aggregateId: id});
+  }
+  await repositories.forTenant('B').create({...sold, tenantId: 'B', id: 'foreign'},
+    {...event, tenantId: 'B', aggregateId: 'foreign'});
+  assert.equal(await repo.uniqueVehicleId('vin', sold.vin), null);
+  await repo.create(sold, event);
+  const intakeToken = 'A.' + 'a'.repeat(64);
+  store({PK: 'TENANT#A', SK: 'INTAKE#token', data: {tenantId: 'A', updatedAt: vehicle.createdAt,
+    hash: createHash('sha256').update(intakeToken).digest('hex')}});
+  const xml = readFileSync(new URL('./fixtures/website.adf.xml', import.meta.url), 'utf8');
+  const submit = async (body: string, matches: number, replay = false) => {
+    stats.sourceRows = stats.vehicleGets = stats.lookupRows = stats.lookupMetadata = queries.length = 0;
+    const response = await intake({method: 'POST', path: '/intake/adf', intakeToken, body}, repositories, new Date(vehicle.createdAt));
+    assert.equal(response.statusCode, 201);
+    assert.equal(stats.sourceRows, 0);
+    assert.equal(stats.lookupMetadata, replay ? 0 : VEHICLE_LOOKUP_METADATA_READS);
+    assert.equal(stats.lookupRows, matches);
+    assert.equal(stats.vehicleGets, matches === 1 ? 1 : 0);
+    if (replay) assert.equal(queries.length, 0);
+    return JSON.parse(response.body).data.lead;
+  };
+  const first = await submit(xml, 1);
+  assert.equal(first.vehicleId, sold.id);
+  assert.equal((await submit(xml, 0, true)).id, first.id);
+  assert.equal((await submit(xml.replace('web-123', 'missing').replace(sold.vin, '2HGCM82633A004352'), 0)).vehicleId, null);
+  const stock = xml.replace('<vin>' + sold.vin + '</vin>', '').replace('web-123', 'stock');
+  assert.equal((await submit(stock, 1)).vehicleId, sold.id);
+  await repo.create({...sold, id: 'second'}, {...event, aggregateId: 'second', id: 'second'});
+  assert.equal((await submit(xml.replace('web-123', 'ambiguous'), 2)).vehicleId, null);
+  assert.equal((await submit(stock.replace('>stock<', '>ambiguous-stock<'), 2)).vehicleId, null);
+  const edited = {...sold, version: 2, stockNumber: 'edited', vin: '2HGCM82633A004352'};
+  await repo.update(edited, 1, {...event, id: 'edit', type: 'vehicle.updated', aggregateVersion: 2});
+  for (const field of ['vin', 'stockNumber'] as const) {
+    assert.equal(await repo.uniqueVehicleId(field, sold[field]), 'second');
+    assert.equal(await repo.uniqueVehicleId(field, edited[field]), sold.id);
+  }
+  await repo.delete(sold.id, 2, {...event, id: 'delete', type: 'vehicle.deleted', aggregateVersion: 3});
+  for (const field of ['vin', 'stockNumber'] as const) assert.equal(await repo.uniqueVehicleId(field, edited[field]), null);
+});
+
+test('a sold import remains searchable across a subsequent import and a CRM edit', async () => {
+  const {client, stats} = statusDynamo();
+  const repo = new DynamoRepositories('table', client).forTenant('A');
+  assert.equal(await repo.uniqueVehicleId('vin', vehicle.vin), null);
+  const sold = {...vehicle, status: 'sold' as const};
+  const second = {...sold, id: 'second', stockNumber: 'second'};
+  for (const [expectedVersion, record] of [sold, second].entries()) {
+    const id = 'import' + expectedVersion;
+    await repo.commitMigration({report: {tenantId: 'A', actorId: 'owner', id, entity: 'inventory', columns: [], rows: [],
+      expected: {count: 1}, actual: {count: 1}, createdAt: vehicle.createdAt}, expectedVersion, guards: [],
+      event: {...event, id, aggregateId: id, type: 'migration.imported'},
+      writes: [{record, event: {...event, id: 'create-' + id, aggregateId: record.id}}]});
+    assert.equal(await repo.uniqueVehicleId('vin', sold.vin), expectedVersion ? null : sold.id);
+  }
+  const edited = {...second, version: 2, vin: '2HGCM82633A004352', stockNumber: 'changed'};
+  await repo.crmWrite([{record: {kind: 'settings', id: 'workspace', tenantId: 'A', version: 1, createdAt: vehicle.createdAt,
+    updatedAt: vehicle.updatedAt, taxRateBps: 0, taxTradeDifference: false, docFee: 0},
+    expectedVersion: 0, event: {...event, id: 'settings', type: 'settings.created', aggregateId: 'workspace'}}],
+    [{record: edited, expectedVersion: 1, event: {...event, id: 'edit', aggregateId: second.id, aggregateVersion: 2, type: 'vehicle.updated'}}]);
+  assert.equal(await repo.uniqueVehicleId('vin', sold.vin), sold.id);
+  assert.equal(await repo.uniqueVehicleId('stockNumber', second.stockNumber), null);
+  for (const field of ['vin', 'stockNumber'] as const) assert.equal(await repo.uniqueVehicleId(field, edited[field]), second.id);
+  assert.equal(stats.sourceRows, 0);
+});
+
+test('vehicle lookup resumes a page at a time and detects ambiguity beyond the cursor', async () => {
+  const {client, store, table, stats} = statusDynamo(1);
+  const fresh = () => new DynamoRepositories('table', client).forTenant('A');
+  const PK = 'TENANT#A';
+  const marker = 'VEHICLE-LOOKUP-INDEX#ready';
+  for (const id of ['a', 'b', 'c']) store({PK, SK: 'VEHICLE#' + id, data: {...vehicle, id, stockNumber: id, status: 'sold'}});
+  assert.equal(await fresh().uniqueVehicleId('vin', vehicle.vin), null);
+  assert.match(table.get(PK + '/!BACKFILL#' + marker)?.cursor, /VEHICLE#a/);
+  assert.equal(await fresh().uniqueVehicleId('stockNumber', 'c'), 'c');
+  assert.match(table.get(PK + '/!BACKFILL#' + marker)?.cursor, /VEHICLE#b/);
+  assert.ok(!table.has(PK + '/' + marker));
+  stats.loseCursor = true;
+  assert.equal(await fresh().uniqueVehicleId('stockNumber', 'a'), 'a');
+  assert.ok(!table.has(PK + '/' + marker));
+  stats.sourceRows = 0;
+  assert.equal(await fresh().uniqueVehicleId('stockNumber', 'c'), 'c');
+  assert.equal(table.get(PK + '/' + marker)?.data, true);
+  assert.equal(await fresh().uniqueVehicleId('vin', vehicle.vin), null);
+  assert.equal(stats.sourceRows, 0);
+});
 
 test('status reads resume a page at a time and match the completed index, including limited searches', async () => {
   const {client, table, store, queries, transactions} = statusDynamo(100);
@@ -625,6 +725,7 @@ test('live status indexes bound hosted reads as sold history grows and stays in 
   await dynamo.backfillAvailable('A');
   assert.deepEqual(queries.map(q => q.input.ExpressionAttributeValues?.[':prefix']), ['VEHICLE#', 'AVAILABLE#', 'VEHICLE#']);
   assert.deepEqual(await repo.featuredAvailable(), [legacy]);
+  assert.equal(await repo.uniqueVehicleId('vin', legacy.vin), legacy.id);
   await repo.delete('legacy', 1, {...event, aggregateId: 'legacy', aggregateVersion: 2, type: 'vehicle.deleted'});
   const tenant = {id: 'A', name: 'Dealer A', createdAt: vehicle.createdAt};
   store({PK: 'TENANT#A', SK: 'PROFILE', data: tenant});
@@ -703,12 +804,16 @@ test('live status indexes bound hosted reads as sold history grows and stays in 
   assert.deepEqual(await repo.featuredAvailable(), imported.slice(0, 3));
   const edit = (v: Vehicle, version: number) => ({...event, type: 'vehicle.updated' as const,
     aggregateId: v.id, aggregateVersion: version, id: 'edit-' + v.id + '-' + version});
+  assert.equal(await repo.uniqueVehicleId('stockNumber', 'imp01'), 'imp01');
   const changed = {...imported[1], version: 2, stockNumber: 'edited'};
   await repo.update(changed, 1, edit(changed, 2));
   await repo.crmWrite([{record: {kind: 'settings', id: 'workspace', tenantId: 'A', version: 1, createdAt: vehicle.createdAt,
     updatedAt: vehicle.updatedAt, taxRateBps: 0, taxTradeDifference: false, docFee: 0},
     expectedVersion: 0, event: {...event, id: 'settings', type: 'settings.created', aggregateId: 'workspace'}}],
     [{record: {...imported[0], status: 'sold', version: 2}, expectedVersion: 1, event: edit(imported[0], 2)}]);
+  assert.equal(await repo.uniqueVehicleId('stockNumber', 'imp01'), null);
+  assert.equal(await repo.uniqueVehicleId('stockNumber', 'edited'), changed.id);
+  assert.equal(await repo.uniqueVehicleId('stockNumber', 'imp00'), imported[0].id);
   assert.deepEqual(await repo.featuredAvailable(), [changed, imported[2], imported[3]]);
   assert.deepEqual(await repo.searchAvailable('edited', 10), [changed]);
   assert.deepEqual(await repo.searchAvailable('imp00', 10), []);

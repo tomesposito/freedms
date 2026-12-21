@@ -34,8 +34,17 @@ const searchKey = (id: string) => searchPrefix + (createHash('sha256').update(id
 const searchRef = ({id, stockNumber, vin, year, make, model, trim}: Vehicle): PublicSearchRef =>
   ({id, stockNumber, vin, year, make, model, trim});
 type SearchBucket = {version: number; refs: PublicSearchRef[]};
-type MigrationEpoch = {version: number; search?: PublicSearchRef[]};
-type IndexMarker = typeof searchMarker | typeof equityMarker | typeof statusMarker | typeof reconMarker;
+const lookupMarker = 'VEHICLE-LOOKUP-INDEX#ready';
+// Ready reads check the marker and the current import, then query only exact matches.
+export const VEHICLE_LOOKUP_METADATA_READS = 2;
+type LookupRef = Pick<Vehicle, 'id' | 'vin' | 'stockNumber'>;
+const lookupPrefix = (field: 'vin' | 'stockNumber', value: string) =>
+  `VEHICLE-LOOKUP#${field}#${JSON.stringify(value)}#`;
+const lookupKeys = (v: LookupRef) => [lookupPrefix('vin', v.vin) + v.id, lookupPrefix('stockNumber', v.stockNumber) + v.id];
+const lookupPuts = (TableName: string, PK: string, v: LookupRef) => lookupKeys(v).map(SK =>
+  ({Put: {TableName, Item: {PK, SK, data: {id: v.id}}}}));
+type MigrationEpoch = {version: number; search?: PublicSearchRef[]; lookup?: LookupRef[]};
+type IndexMarker = typeof lookupMarker | typeof searchMarker | typeof equityMarker | typeof statusMarker | typeof reconMarker;
 type IndexCursor = {phase: number; key?: Record<string, unknown>};
 const dealFields: (keyof EquityDeal)[] = ['id', 'tenantId', 'version', 'status', 'customerId', 'leadId', 'vehicleId', 'updatedAt', 'history'];
 const equityPhases = ['deal', 'lead', 'repair-order', 'service-appointment'] as const;
@@ -125,8 +134,13 @@ export class DynamoRepositories implements RepositoryFactory {
       for (const {SK, data, availableGroup} of page.Items ?? []) {
         assertScope(tenantId, data);
         if (kind) await this.backfillEquityRow(PK, {...data, kind});
-        else if (marker === searchMarker) {
-          if (data.status === 'available' && !await this.backfillSearchRow(PK, SK, data)) return false;
+        else if (marker === lookupMarker) {
+          if (!await this.backfillVehicleRefs(PK, SK, data, lookupPuts(TableName, PK, data))) return false;
+        } else if (marker === searchMarker) {
+          if (data.status === 'available') {
+            const put = await this.searchPut(PK, searchKey(data.id), new Map([[data.id, searchRef(data)]]));
+            if (!await this.backfillVehicleRefs(PK, SK, data, [put])) return false;
+          }
         } else if (marker === reconMarker) await this.backfillReconRow(tenantId, PK, data);
         else if (data.status !== 'sold' && !availableGroup) await this.backfillStatusRow(PK, SK, data);
       }
@@ -160,13 +174,13 @@ export class DynamoRepositories implements RepositoryFactory {
       ExpressionAttributeValues: {':v': old.version}
     } : {ConditionExpression: 'attribute_not_exists(PK)'})}};
   }
-  private async backfillSearchRow(PK: string, SK: string, vehicle: Vehicle) {
-    const put = await this.searchPut(PK, searchKey(vehicle.id), new Map([[vehicle.id, searchRef(vehicle)]]));
+  private async backfillVehicleRefs(PK: string, SK: string, vehicle: Vehicle,
+    puts: NonNullable<TransactWriteCommandInput['TransactItems']>) {
     try {
       await this.client.send(new TransactWriteCommand({TransactItems: [
         {ConditionCheck: {TableName: this.table, Key: {PK, SK}, ConditionExpression: '#d = :vehicle',
           ExpressionAttributeNames: {'#d': 'data'}, ExpressionAttributeValues: {':vehicle': vehicle}}},
-        put
+        ...puts
       ]}));
       return true;
     } catch (error) {
@@ -441,7 +455,7 @@ export class DynamoRepositories implements RepositoryFactory {
       const result = await this.client.send(new GetCommand({TableName: this.table, Key: key(SK), ConsistentRead: true}));
       return result.Item?.data as T | undefined;
     };
-    const put = (SK: string, data: unknown, condition = 'attribute_not_exists(PK)', version?: number, metadata?: {availableGroup?: string; availableRefs?: StatusRef[]; reservedRefs?: StatusRef[]; reconRefs?: StatusRef[]; report?: MigrationImport}) => ({Put: {
+    const put = (SK: string, data: unknown, condition = 'attribute_not_exists(PK)', version?: number, metadata?: {importedSold?: boolean; availableGroup?: string; availableRefs?: StatusRef[]; reservedRefs?: StatusRef[]; reconRefs?: StatusRef[]; report?: MigrationImport}) => ({Put: {
       TableName: this.table, Item: {...key(SK), data, ...metadata}, ConditionExpression: condition,
       ...(version === undefined ? {} : {ExpressionAttributeNames: {'#d': 'data', '#v': 'version'}, ExpressionAttributeValues: {':v': version}})
     }});
@@ -502,7 +516,20 @@ export class DynamoRepositories implements RepositoryFactory {
     // edit. Each transfer atomically removes only the entries it copies.
     const flushImport = async () => {
       const epoch = await get<MigrationEpoch>('MIGRATION#EPOCH');
-      if (!epoch?.search) return;
+      if (!epoch) return;
+      let pending = epoch;
+      const transfer = async (puts: NonNullable<TransactWriteCommandInput['TransactItems']>, data: MigrationEpoch) => {
+        await transact([...puts, {Put: {TableName: this.table, Item: {...key('MIGRATION#EPOCH'), data},
+          ConditionExpression: '#d = :pending', ExpressionAttributeNames: {'#d': 'data'},
+          ExpressionAttributeValues: {':pending': pending}}}]);
+        pending = data;
+      };
+      // Even a full import fits two small lookup rows per vehicle plus the epoch.
+      if (epoch.lookup) {
+        const {lookup, ...rest} = epoch;
+        await transfer(lookup.flatMap(v => lookupPuts(this.table, PK, v)), rest);
+      }
+      if (!epoch.search) return;
       const buckets = new Map<string, Map<string, PublicSearchRef>>();
       for (const ref of epoch.search) {
         const sk = searchKey(ref.id);
@@ -510,17 +537,12 @@ export class DynamoRepositories implements RepositoryFactory {
         buckets.get(sk)!.set(ref.id, ref);
       }
       // Eight 400 KiB items plus the epoch fit below the 4 MiB limit.
-      let pending = epoch;
       while (buckets.size) {
         const batch = [...buckets].slice(0, 8);
         const puts = await Promise.all(batch.map(([sk, changes]) => this.searchPut(PK, sk, changes)));
         for (const [sk] of batch) buckets.delete(sk);
         const remaining = epoch.search.filter(ref => buckets.has(searchKey(ref.id)));
-        const data = {version: epoch.version, ...(remaining.length ? {search: remaining} : {})};
-        await transact([...puts, {Put: {TableName: this.table, Item: {...key('MIGRATION#EPOCH'), data},
-          ConditionExpression: '#d = :pending', ExpressionAttributeNames: {'#d': 'data'},
-          ExpressionAttributeValues: {':pending': pending}}}]);
-        pending = data;
+        await transfer(puts, {version: epoch.version, ...(remaining.length ? {search: remaining} : {})});
       }
     };
     const searchChange = (id: string, next?: Vehicle) => this.searchPut(PK, searchKey(id),
@@ -530,8 +552,12 @@ export class DynamoRepositories implements RepositoryFactory {
         Key: key(`VEHICLE#${requireId(id)}`), ConsistentRead: true}))).Item;
       if (!old || old.data.version !== expectedVersion) throw conflict();
       const changes: NonNullable<TransactWriteCommandInput['TransactItems']> = [];
+      if (old.availableGroup || old.importedSold) await flushImport();
+      const keys = next ? lookupKeys(next) : [];
+      for (const sk of lookupKeys(old.data)) if (!keys.includes(sk)) changes.push(remove(sk));
+      // Refresh unchanged keys too in case a concurrent backfill loses its condition.
+      if (next) changes.push(...lookupPuts(this.table, PK, next));
       if (old.data.status === 'available' || next?.status === 'available') {
-        if (old.availableGroup) await flushImport();
         changes.push(await searchChange(id, next));
       }
       if (old.data.readyAt && old.data.readyAt !== next?.readyAt) changes.push(remove(reconKey(old.data.readyAt, id)));
@@ -997,6 +1023,8 @@ export class DynamoRepositories implements RepositoryFactory {
         // version preparation saw and still unsold (#220). Preparation caps
         // the batch so these checks fit the 100-item transaction limit.
         if (expectedVersion) await flushImport();
+        const lookup = writes.flatMap(({record}) => 'kind' in record ? [] :
+          [{id: record.id, vin: record.vin, stockNumber: record.stockNumber}]);
         const search = writes.flatMap(({record}) => !('kind' in record) && record.status === 'available'
           ? [searchRef(record)] : []).sort(compareStock);
         const guardChecks = guards.map(guard => ({ConditionCheck: {TableName: this.table, Key: key(`VEHICLE#${guard.vehicleId}`),
@@ -1026,14 +1054,14 @@ export class DynamoRepositories implements RepositoryFactory {
           ...writes.flatMap(({record}) => !('kind' in record) && record.readyAt
             ? [{Put: {TableName: this.table, Item: {PK, SK: reconKey(record.readyAt, record.id), data: {id: record.id}}}}] : []),
           ...[...groups].map(([status, refs]) => put(groupKey(status, refs, report.id), refs)),
-          put('MIGRATION#EPOCH', {version: expectedVersion + 1, ...(search.length ? {search} : {})},
+          put('MIGRATION#EPOCH', {version: expectedVersion + 1, ...(lookup.length ? {lookup} : {}), ...(search.length ? {search} : {})},
             expectedVersion ? '#d.#v = :v' : 'attribute_not_exists(PK)', expectedVersion || undefined),
           ...(inlineReport ? [] : [put(`MIGRATION-REPORT#${report.id}`, report)]),
           put(`MIGRATION-HISTORY#${report.id}`, migrationHistoryEntry(report), 'attribute_not_exists(PK)', undefined, metadata),
           eventPut(event),
           ...writes.flatMap(({record, event}) => [
             put(`${'kind' in record ? record.kind.toUpperCase() : 'VEHICLE'}#${record.id}`, record,
-              'attribute_not_exists(PK)', undefined, !('kind' in record) && record.status !== 'sold' ? {availableGroup: report.id} : undefined),
+              'attribute_not_exists(PK)', undefined, 'kind' in record ? undefined : record.status === 'sold' ? {importedSold: true} : {availableGroup: report.id}),
             eventPut(event)
           ])
         ];
@@ -1378,6 +1406,27 @@ export class DynamoRepositories implements RepositoryFactory {
       membership: id => get<Membership>(`MEMBER#${requireId(id)}`),
       tenant: () => get<Tenant>('PROFILE'),
       get: id => get<Vehicle>(`VEHICLE#${requireId(id)}`),
+      uniqueVehicleId: async (field, value) => {
+        const prefix = lookupPrefix(field, value);
+        // ADF fields may exceed Dynamo's sort key limit. Such a key cannot exist.
+        if (Buffer.byteLength(prefix) >= 1024) return null;
+        const ids = new Set<string>();
+        if (!await this.indexReady(tenantId, PK, lookupMarker)) {
+          for await (const {data} of vehicleRows()) {
+            if (data[field] === value) ids.add(data.id);
+            if (ids.size > 1) return null;
+          }
+        } else {
+          // Read the epoch first so a concurrent transfer cannot hide a match.
+          const epoch = await get<MigrationEpoch>('MIGRATION#EPOCH');
+          for (const v of epoch?.lookup ?? []) if (v[field] === value) ids.add(v.id);
+          for await (const {data} of this.indexRows<{id: string}>(PK, prefix)) {
+            ids.add(data.id);
+            if (ids.size > 1) return null;
+          }
+        }
+        return ids.size === 1 ? [...ids][0] : null;
+      },
       list,
       listStatuses,
       searchAvailable: async (text, limit) => {
@@ -1420,7 +1469,7 @@ export class DynamoRepositories implements RepositoryFactory {
       listPage: async query => vehiclePage(await list(query), query),
       create: async (v, event) => {
         assertScope(tenantId, v); assertEvent(v.id, v.version, event, 'vehicle.created');
-        await transact([put(`VEHICLE#${requireId(v.id)}`, v), eventPut(event), ...(v.status !== 'sold' ? [refPut(v)] : []),
+        await transact([put(`VEHICLE#${requireId(v.id)}`, v), eventPut(event), ...lookupPuts(this.table, PK, v), ...(v.status !== 'sold' ? [refPut(v)] : []),
           ...(v.status === 'available' ? [await searchChange(v.id, v)] : []),
           ...(v.readyAt ? [{Put: {TableName: this.table, Item: {...key(reconKey(v.readyAt, v.id)), data: {id: requireId(v.id)}}}}] : [])]);
       },
@@ -1438,7 +1487,7 @@ export class DynamoRepositories implements RepositoryFactory {
         if (acceptance) assertCrmWrites(tenantId, [acceptance]);
         assertScope(tenantId, membership); assertEvent(tenantId, 1, event, 'tenant.created');
         if (tenant.id !== tenantId || membership.userId !== user.id) throw new Error('Invalid provisioning scope');
-        await transact([...(this.subjectBindings ? [subjectPut(user.id)] : []), put('PROFILE', tenant), put(statusMarker, true), put(searchMarker, true), put(equityMarker, true), put(reconMarker, true), put(`USER#${requireId(user.id)}`, user), put(`MEMBER#${user.id}`, membership), eventPut(event), ...(acceptance ? [put(`${acceptance.record.kind.toUpperCase()}#${acceptance.record.id}`, acceptance.record), eventPut(acceptance.event)] : [])]);
+        await transact([...(this.subjectBindings ? [subjectPut(user.id)] : []), put('PROFILE', tenant), put(statusMarker, true), put(lookupMarker, true), put(searchMarker, true), put(equityMarker, true), put(reconMarker, true), put(`USER#${requireId(user.id)}`, user), put(`MEMBER#${user.id}`, membership), eventPut(event), ...(acceptance ? [put(`${acceptance.record.kind.toUpperCase()}#${acceptance.record.id}`, acceptance.record), eventPut(acceptance.event)] : [])]);
       }
     };
   }
