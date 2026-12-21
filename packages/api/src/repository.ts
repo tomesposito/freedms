@@ -46,6 +46,9 @@ export interface TenantRepository {
   pendingAssistantReservations(): Promise<AssistantLedgerEntry[]>;
   clearAssistantReservation(id: string): Promise<void>;
   pendingAssistantRefunds(): Promise<AssistantLedgerEntry[]>;
+  assistantBalances(cycle: AssistantCycle): Promise<import('./assistant-settlement.js').AssistantBalances>;
+  /** Singleton entries and the first entry of an immutable turn batch are keyed by id. */
+  assistantLedgerEntry(start: string, id: string): Promise<AssistantLedgerEntry | undefined>;
   assistantLedger(cycleStart: string): Promise<AssistantLedgerEntry[]>;
   mcpRegistration(clientId: string): Promise<McpRegistration | undefined>;
   mcpRegistrations(): Promise<McpRegistration[]>;

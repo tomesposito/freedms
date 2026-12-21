@@ -103,7 +103,7 @@ async function paidCycle(repo: TenantRepository, old: AssistantPlan | undefined,
     return {cycle: {...current, billedUserCount: sub.quantity!, paidCapacity: Math.max(previousCapacity, capacity), allotmentCredits: current.allotmentCredits + added, version: current.version + 1}};
   }
   const previous = old?.paidPeriodStart ? await repo.assistantCycle(old.paidPeriodStart) : undefined;
-  const carry = previous ? assistantCarry(previous, await repo.assistantLedger(previous.cycleStart)) : {topUpCredits: 0};
+  const carry = previous ? assistantCarry(await repo.assistantBalances(previous)) : {topUpCredits: 0};
   return {cycle: {id: start, tenantId, cycleStart: start, cycleEnd: end, billedUserCount: sub.quantity!, paidCapacity: capacity,
     allotmentCredits: capacity, ...carry, version: 1}, ...(previous ? {previousCycle: {id: previous.id, version: previous.version}} : {})};
 }

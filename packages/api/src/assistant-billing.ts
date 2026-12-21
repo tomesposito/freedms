@@ -6,7 +6,7 @@ import { tools } from './mcp/tools.js';
 import { object, onlyKeys, invalid } from './validation.js';
 import { ApiError } from './errors.js';
 
-import { assistantBalances, assistantCarry, DEFAULT_ASSISTANT_OVERAGE_CAP } from './assistant-settlement.js';
+import { assistantCarry, DEFAULT_ASSISTANT_OVERAGE_CAP } from './assistant-settlement.js';
 export { DEFAULT_ASSISTANT_OVERAGE_CAP } from './assistant-settlement.js';
 export const DEFAULT_ASSISTANT_CREDIT_CAP = 25;
 export const PHOTO_PRICE = {actionClass: 'photo', credits: 3} as const;
@@ -76,7 +76,7 @@ export class AssistantBilling implements AssistantEntitlement {
       // A local plan may skip months without a meter. Carry only unspent persistent credits.
       const previous = await this.repository.latestAssistantCycle();
       const carry = previous && previous.cycleStart < dates.cycleStart && (previous.adjustmentCredits || previous.topUpCredits)
-        ? assistantCarry(previous, await this.repository.assistantLedger(previous.cycleStart)) : {topUpCredits: 0};
+        ? assistantCarry(await this.repository.assistantBalances(previous)) : {topUpCredits: 0};
       cycle = {id: dates.cycleStart, tenantId: plan.tenantId, ...dates, billedUserCount: count, allotmentCredits: count * credits, ...carry, version: 1};
       await this.repository.saveAssistantCycle(cycle, 0);
     } else if (count > cycle.billedUserCount) {
@@ -91,7 +91,7 @@ export class AssistantBilling implements AssistantEntitlement {
     const plan = await this.plan(actor);
     if (!plan) throw new ApiError(402, 'ASSISTANT_PLAN_REQUIRED', 'An AI assistant plan is required.');
     const cycle = await this.ensureCycle(plan);
-    const {usedCredits, balanceCredits} = assistantBalances(cycle, await this.repository.assistantLedger(cycle.cycleStart));
+    const {usedCredits, balanceCredits} = await this.repository.assistantBalances(cycle);
     return {plan, cycle, pool: {tier: plan.tier, status: this.effectiveStatus(plan), disabled: plan.disabled, overageEnabled: plan.overageEnabled,
       overageCapCredits: plan.overageCapCredits, perRequestCreditCap: plan.perRequestCreditCap, cycleStart: cycle.cycleStart, cycleEnd: cycle.cycleEnd,
       allotmentCredits: cycle.allotmentCredits, topUpCredits: cycle.topUpCredits, adjustmentCredits: cycle.adjustmentCredits ?? 0, usedCredits, balanceCredits,
@@ -163,7 +163,7 @@ export class AssistantBilling implements AssistantEntitlement {
             continue;
           }
           // A lost acknowledgement may mean the entry is already durable.
-          if (!(await this.repository.assistantLedger(entry.cycleStart)).some(row => row.id === entry.id)) {
+          if (!await this.repository.assistantLedgerEntry(entry.cycleStart, entry.id)) {
             if (!(error instanceof ApiError) || error.code !== 'CONFLICT' || attempt === 4) throw error;
             continue;
           }
@@ -177,6 +177,11 @@ export class AssistantBilling implements AssistantEntitlement {
     const plan = await this.plan(actor);
     if (!plan || (plan.stripeSubscriptionId && plan.paidPeriodEnd && this.now().getTime() >= Date.parse(plan.paidPeriodEnd))) return undefined;
     return (await this.ensureCycle(plan)).cycleStart;
+  }
+  private async reservationHistory(start: string, id: string) {
+    const rows = await Promise.all([id, id + '-refund', id + '-delivered'].map(key =>
+      this.repository.assistantLedgerEntry(start, key)));
+    return new Map(rows.flatMap(row => row ? [[row.id, row] as const] : []));
   }
   /** Only a successful original-ledger read can establish both nonpayment and funding. */
   private async settleRefund(actor: Actor, reservationId: string, originalCycleStart: string, current: string,
@@ -209,32 +214,25 @@ export class AssistantBilling implements AssistantEntitlement {
           const pending = await this.repository.pendingAssistantRefunds().catch(() => []);
           if (pending.some(row => row.id === id)) return true;
         }
-        const rows = await this.repository.assistantLedger(entry.cycleStart).catch(() => []);
-        if (rows.some(row => row.id === id)) return true;
+        if (await this.repository.assistantLedgerEntry(entry.cycleStart, id).catch(() => undefined)) return true;
       }
     }
     return false;
   }
   private async reconcilePendingRefunds(actor: Actor, current: string): Promise<void> {
-    const originals = new Map<string, Map<string, AssistantLedgerEntry>>();
-    const ledger = async (start: string) => {
-      if (!originals.has(start)) {
-        const rows = await this.repository.assistantLedger(start).catch(() => []);
-        originals.set(start, new Map(rows.map(row => [row.id, row])));
-      }
-      return originals.get(start)!;
-    };
     const refunds = await this.repository.pendingAssistantRefunds().catch(() => []);
     const owed = new Set(refunds.map(marker => marker.id.slice(0, -'-refund-pending'.length)));
     for (const marker of refunds) {
       const id = marker.id.slice(0, -'-refund-pending'.length);
-      await this.settleRefund(actor, id, marker.cycleStart, current, await ledger(marker.cycleStart));
+      const original = await this.reservationHistory(marker.cycleStart, id).catch(() => undefined);
+      if (original) await this.settleRefund(actor, id, marker.cycleStart, current, original);
     }
     const cutoff = this.now().getTime() - SITE_CHAT_RESERVATION_EXPIRY_MS;
     for (const entry of await this.repository.pendingAssistantReservations()) {
       const {id, cycleStart} = entry;
       if (Date.parse(entry.createdAt) >= cutoff || owed.has(id)) continue;
-      const original = await ledger(cycleStart);
+      const original = await this.reservationHistory(cycleStart, id).catch(() => undefined);
+      if (!original) continue;
       if (original.has(id + '-refund') || original.has(id + '-delivered')) {
         await this.repository.clearAssistantReservation(id);
       } else if (original.has(id) && await this.appendReservationMarker(entry, 'refund-pending')) {
@@ -262,9 +260,9 @@ export class AssistantBilling implements AssistantEntitlement {
     if (plan.paidPeriodStart) starts.add(plan.paidPeriodStart);
     starts.add(assistantCycleDates(plan.cycleAnchor, at).cycleStart);
     for (const cycleStart of starts) {
-      const rows = await this.repository.assistantLedger(cycleStart).catch(() => undefined);
-      if (!rows) return undefined;
-      if (rows.some(row => row.id === entryId)) return true;
+      try {
+        if (await this.repository.assistantLedgerEntry(cycleStart, entryId)) return true;
+      } catch { return undefined; }
     }
     return false;
   }
@@ -354,8 +352,8 @@ export class AssistantBilling implements AssistantEntitlement {
             await ensureMarker();
             const current = await this.currentCycleStartFor(actor);
             if (current) {
-              const rows = await this.repository.assistantLedger(entry.cycleStart);
-              settled = await this.settleRefund(actor, entry.id, entry.cycleStart, current, new Map(rows.map(row => [row.id, row])));
+              const original = await this.reservationHistory(entry.cycleStart, entry.id);
+              settled = await this.settleRefund(actor, entry.id, entry.cycleStart, current, original);
               if (settled) {
                 total -= entry.credits;
                 pool.balanceCredits += entry.credits;

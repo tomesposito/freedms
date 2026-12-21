@@ -4,7 +4,7 @@ import { assembleFeedRun, splitFeedRun, type FeedDestinationSnapshot } from './f
 import type { MigrationImport, MigrationHistory } from '@freedms/shared';
 import { type PublicSearchRef, PUBLIC_SEARCH_MAX_RESULTS, publicSearchLimit, compareStock, publicSearch, assertMigrationCommit, migrationItemCount, migrationHistoryEntry } from './repository.js';
 import { WEBHOOK_DRAIN_PAGE_SIZE, webhookCandidates, type WebhookDrainScope } from './repository.js';
-import { settleAssistantEntries } from './assistant-settlement.js';
+import { addSpending, emptySpending, remainingCredits, settleAssistantEntries, type AssistantSpending } from './assistant-settlement.js';
 import type { AssistantPlan, AssistantCycle, AssistantLedgerEntry, AssistantWaitlistEntry } from '@freedms/shared';
 import type { McpRegistration } from './mcp/registration.js';
 import type { McpGrant, Idea } from '@freedms/shared';
@@ -20,6 +20,11 @@ import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, ScanComma
 import type { Customer, Deal, Lead, CrmEntity, User, Membership, OutboxEvent, Tenant, Vehicle, WebsiteSettings } from '@freedms/shared';
 import { assertBillingLink, type AssistantBillingLink, assertAssistantCommit, assertAssistantPlan, assertAssistantWaitlist, assertAssistantWaitlistRemoved, assertAssistantCycle, assertAssistantLedger, assertMcpGrant, assertIdea, assertMfa, assertWebhookEndpoint, assertFeedConfig, assertVehicleWrites, assertCrmWrites, assertEvent, assertScope, matches, commandSearchSelection, vehiclePage, leadPage, countLeads, serviceBoardKinds, serviceBoardSelection, salesReportSelection, forecastSelection, accountingBalanceSelection, type VehicleQuery, type LeadPage, type RepositoryFactory, type TenantRepository } from './repository.js';
 import { ApiError, conflict, requireId, requireCycleStart } from './errors.js';
+export const ASSISTANT_BACKFILL_ROWS = 32;
+type LedgerRow = AssistantLedgerEntry | {entries: AssistantLedgerEntry[]};
+const ledgerEntries = (row: LedgerRow) => 'entries' in row ? row.entries : [row];
+type SpendingProjection = {version: number; spent: AssistantSpending; ready: boolean; cursor?: string};
+
 type Status = Vehicle['status'];
 const equityMarker = 'EQUITY-INDEX#ready';
 const soldPrefix = 'EQUITY-SOLD#';
@@ -608,6 +613,40 @@ export class DynamoRepositories implements RepositoryFactory {
         throw error;
       }
     };
+    const spendingKey = (start: string) => `ASSISTANTBALANCE#${requireCycleStart(start)}`;
+    const spendingPut = (start: string, spent: AssistantSpending, expected: number, cursor?: string) =>
+      put(spendingKey(start), {version: expected + 1, spent, ready: !cursor, ...(cursor ? {cursor} : {})},
+        expected ? '#d.#v = :v' : 'attribute_not_exists(PK)', expected || undefined);
+    const spendingPage = async (start: string, spent: AssistantSpending, cursor?: string) => {
+      const result = await this.client.send(new QueryCommand({TableName: this.table,
+        KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
+        ExpressionAttributeValues: {':pk': PK, ':prefix': `ASSISTANTLEDGER#${start}#`},
+        ConsistentRead: true, Limit: ASSISTANT_BACKFILL_ROWS, ...(cursor ? {ExclusiveStartKey: key(cursor)} : {})}));
+      for (const item of result.Items ?? []) spent = addSpending(spent, start, ledgerEntries(item.data));
+      return {spent, cursor: result.LastEvaluatedKey?.SK as string | undefined};
+    };
+    const spending = async (start: string) => {
+      for (let attempt = 0; ; attempt++) {
+        const old = await get<SpendingProjection>(spendingKey(start));
+        if (old?.ready) return old;
+        const expected = old?.version ?? 0;
+        const page = await spendingPage(start, old?.spent ?? emptySpending, old?.cursor);
+        // Advance one durable page. All monetary writes fence this same version,
+        // so inserts on either side of the cursor cannot slip past a checkpoint.
+        try {
+          await transact([spendingPut(start, page.spent, expected, page.cursor)]);
+        } catch (error) {
+          if (error instanceof ApiError && error.code === 'CONFLICT' && attempt < 4) continue;
+          throw error;
+        }
+        // Until ready, exact answers require the unprojected suffix. Stream it
+        // without retaining ledger rows. A writer can publish the complete sum
+        // with its new entries only if the checkpoint still has this version.
+        let tail = page;
+        while (tail.cursor) tail = await spendingPage(start, tail.spent, tail.cursor);
+        return {spent: tail.spent, version: expected + 1};
+      }
+    };
     // Only the current minute counts. Keep it an extra hour for late writes
     // and clock skew before DynamoDB TTL can remove the row.
     const counterRetentionSeconds = 60 * 60;
@@ -747,6 +786,7 @@ export class DynamoRepositories implements RepositoryFactory {
           put(`STRIPERECEIPT#${requireId(eventId)}`, {tenantId}),
           ...(paymentId ? [put(`STRIPERECEIPT#${requireId(paymentId)}`, {tenantId})] : []),
           put('ASSISTANTPLAN', plan, plan.version > 1 ? '#d.#v = :v' : 'attribute_not_exists(PK)', plan.version > 1 ? plan.version - 1 : undefined),
+          ...(cycle?.version === 1 ? [spendingPut(cycle.id, emptySpending, 0)] : []),
           ...(cycle ? [put(`ASSISTANTCYCLE#${requireCycleStart(cycle.id)}`, cycle, cycle.version > 1 ? '#d.#v = :v' : 'attribute_not_exists(PK)', cycle.version > 1 ? cycle.version - 1 : undefined)] : []), eventPut(event)
         ]);
       },
@@ -782,7 +822,16 @@ export class DynamoRepositories implements RepositoryFactory {
       assistantCycle: start => get<AssistantCycle>(`ASSISTANTCYCLE#${requireCycleStart(start)}`),
       saveAssistantCycle: async (record, expected) => {
         assertAssistantCycle(tenantId, record, expected);
-        await transact([put(`ASSISTANTCYCLE#${requireCycleStart(record.id)}`, record, expected ? '#d.#v = :v' : 'attribute_not_exists(PK)', expected || undefined)]);
+        await transact([...(expected ? [] : [spendingPut(record.id, emptySpending, 0)]),
+          put(`ASSISTANTCYCLE#${requireCycleStart(record.id)}`, record, expected ? '#d.#v = :v' : 'attribute_not_exists(PK)', expected || undefined)]);
+      },
+      assistantBalances: async cycle => {
+        assertScope(tenantId, cycle);
+        return remainingCredits(cycle, (await spending(cycle.cycleStart)).spent);
+      },
+      assistantLedgerEntry: async (start, id) => {
+        const row = await get<LedgerRow>(`ASSISTANTLEDGER#${requireCycleStart(start)}#${requireId(id)}`);
+        return row && ledgerEntries(row).find(entry => entry.id === id);
       },
       commitAssistantLedger: async (entries, cycle, planVersion) => {
         assertAssistantCommit(tenantId, entries, cycle);
@@ -791,11 +840,10 @@ export class DynamoRepositories implements RepositoryFactory {
         // Renewal has already carried unused top-ups forward; the old cycle cannot spend them.
         if (!plan || plan.version !== planVersion ||
             (plan.stripeSubscriptionId && plan.paidPeriodStart && cycle.cycleStart !== plan.paidPeriodStart)) throw conflict();
-        const ledger = (await listRows<AssistantLedgerEntry | {entries: AssistantLedgerEntry[]}>(`ASSISTANTLEDGER#${requireCycleStart(cycle.cycleStart)}#`))
-          .flatMap(row => 'entries' in row ? row.entries : [row]);
+        const {spent, version} = await spending(cycle.cycleStart);
         // Strong reads follow the caller's cycle read; a competing debit moves
         // that cycle version and makes the transaction below conflict.
-        const {updated, rows} = settleAssistantEntries(entries, cycle, plan, ledger);
+        const {updated, rows} = settleAssistantEntries(entries, cycle, plan, remainingCredits(cycle, spent));
         // A bounded turn can contain 201 debits, exceeding Dynamo's 100-item transaction limit.
         // Store its independent debit records in one immutable batch and flatten on reads.
         await transact([
@@ -803,6 +851,7 @@ export class DynamoRepositories implements RepositoryFactory {
             ExpressionAttributeNames: {'#d': 'data', '#v': 'version'}, ExpressionAttributeValues: {':v': planVersion}}},
           put(`ASSISTANTCYCLE#${requireCycleStart(cycle.id)}`, updated, '#d.#v = :v', cycle.version),
           put(`ASSISTANTLEDGER#${requireCycleStart(cycle.cycleStart)}#${entries[0].id}`, {entries: rows}),
+          spendingPut(cycle.cycleStart, addSpending(spent, cycle.cycleStart, rows), version),
           ...rows.filter(row => row.action === 'website-chat-answer' && row.actionClass === 'answer')
             .map(row => put(`ASSISTANTRESERVATION#${row.id}`, row)),
           // Only one cycle can consume this tenant-wide marker, even across renewals.
@@ -814,10 +863,13 @@ export class DynamoRepositories implements RepositoryFactory {
       },
       appendAssistantLedger: async record => {
         assertAssistantLedger(tenantId, record);
+        // Zero-credit delivery and recovery markers leave every counter unchanged.
+        const projection = record.credits ? await spending(record.cycleStart) : undefined;
         const delivered = record.action === 'website-chat-answer-delivered';
         const id = record.id.slice(0, delivered ? -'-delivered'.length : -'-refund-pending'.length);
         await transact([
           put(`ASSISTANTLEDGER#${requireCycleStart(record.cycleStart)}#${requireId(record.id)}`, record),
+          ...(projection ? [spendingPut(record.cycleStart, addSpending(projection.spent, record.cycleStart, [record]), projection.version)] : []),
           // Delivery and refund compete for the same reservation. A stale scan
           // cannot recreate a refund pointer after delivery or settlement.
           ...(record.action === 'website-chat-answer-refund-pending' ? [
@@ -833,7 +885,7 @@ export class DynamoRepositories implements RepositoryFactory {
       pendingAssistantReservations: () => listRows<AssistantLedgerEntry>('ASSISTANTRESERVATION#'),
       clearAssistantReservation: id => transact([{Delete: {TableName: this.table, Key: key(`ASSISTANTRESERVATION#${requireId(id)}`)}}]),
       pendingAssistantRefunds: () => listRows<AssistantLedgerEntry>('ASSISTANTREFUND#'),
-      assistantLedger: async start => (await listRows<AssistantLedgerEntry | {entries: AssistantLedgerEntry[]}>(`ASSISTANTLEDGER#${requireCycleStart(start)}#`)).flatMap(row => 'entries' in row ? row.entries : [row]),
+      assistantLedger: async start => (await listRows<LedgerRow>(`ASSISTANTLEDGER#${requireCycleStart(start)}#`)).flatMap(ledgerEntries),
       ideas: () => listRows<Idea>('IDEA#'),
       idea: id => get<Idea>(`IDEA#${requireId(id)}`),
       saveIdea: async (record, expectedVersion, event) => {

@@ -3,19 +3,34 @@ import { ApiError } from './errors.js';
 
 export const DEFAULT_ASSISTANT_OVERAGE_CAP = 500;
 
-export function assistantBalances(cycle: AssistantCycle, ledger: AssistantLedgerEntry[]) {
-  let usedCredits = 0, legacy = 0, allotment = cycle.allotmentCredits;
-  let topUp = cycle.topUpCredits, adjustment = cycle.adjustmentCredits ?? 0;
-  for (const row of ledger) {
-    if (row.cycleStart !== cycle.cycleStart) continue;
-    usedCredits += row.credits;
+// Keep spending separate from grants so Stripe top-ups and seat changes
+// need no projection rewrite. Legacy spending is re-split at the current grant.
+export const emptySpending = {usedCredits: 0, legacy: 0, allotment: 0, topUp: 0, adjustment: 0};
+export type AssistantSpending = typeof emptySpending;
+
+export function addSpending(previous: AssistantSpending, start: string, rows: AssistantLedgerEntry[]) {
+  const spent = {...previous};
+  for (const row of rows) {
+    if (row.cycleStart !== start) continue;
+    spent.usedCredits += row.credits;
     // A late refund is already in the receiving cycle's persistent grants.
-    if (row.originalCycleStart && row.originalCycleStart !== cycle.cycleStart) continue;
-    if (!row.funding) { legacy += row.credits; continue; }
-    topUp -= row.funding.topUp;
-    adjustment -= row.funding.adjustment;
-    allotment -= row.credits - row.funding.topUp - row.funding.adjustment;
+    if (row.originalCycleStart && row.originalCycleStart !== start) continue;
+    if (!row.funding) { spent.legacy += row.credits; continue; }
+    spent.topUp += row.funding.topUp;
+    spent.adjustment += row.funding.adjustment;
+    spent.allotment += row.credits - row.funding.topUp - row.funding.adjustment;
   }
+  return spent;
+}
+
+export function assistantBalances(cycle: AssistantCycle, ledger: AssistantLedgerEntry[]) {
+  return remainingCredits(cycle, addSpending(emptySpending, cycle.cycleStart, ledger));
+}
+
+export function remainingCredits(cycle: AssistantCycle, spent: AssistantSpending) {
+  const {usedCredits, legacy} = spent;
+  let allotment = cycle.allotmentCredits - spent.allotment, topUp = cycle.topUpCredits - spent.topUp;
+  const adjustment = (cycle.adjustmentCredits ?? 0) - spent.adjustment;
   // Pre-category ledger entries used allotment first, then purchased credits.
   const overflow = Math.max(0, legacy - cycle.allotmentCredits);
   allotment -= legacy - overflow;
@@ -23,14 +38,14 @@ export function assistantBalances(cycle: AssistantCycle, ledger: AssistantLedger
   return {usedCredits, allotment, topUp, adjustment, balanceCredits: allotment + topUp + adjustment};
 }
 
-export function assistantCarry(cycle: AssistantCycle, ledger: AssistantLedgerEntry[]) {
-  const {topUp, adjustment} = assistantBalances(cycle, ledger);
+export type AssistantBalances = ReturnType<typeof remainingCredits>;
+
+export function assistantCarry({topUp, adjustment}: AssistantBalances) {
   return {topUpCredits: Math.max(0, topUp), adjustmentCredits: Math.max(0, adjustment)};
 }
 
 /** Allocate under the same version fence as the debit, including on conflict retries. */
-export function settleAssistantEntries(entries: AssistantLedgerEntry[], cycle: AssistantCycle, plan: AssistantPlan, ledger: AssistantLedgerEntry[]) {
-  const balances = assistantBalances(cycle, ledger);
+export function settleAssistantEntries(entries: AssistantLedgerEntry[], cycle: AssistantCycle, plan: AssistantPlan, balances: AssistantBalances) {
   const debit = entries.reduce((sum, row) => sum + row.credits, 0);
   const overage = plan.overageEnabled && !plan.stripeSubscriptionId ? plan.overageCapCredits ?? DEFAULT_ASSISTANT_OVERAGE_CAP : 0;
   if (debit > balances.balanceCredits + overage)
