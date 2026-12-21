@@ -26,6 +26,10 @@ const ledgerEntries = (row: LedgerRow) => 'entries' in row ? row.entries : [row]
 type SpendingProjection = {version: number; spent: AssistantSpending; ready: boolean; cursor?: string};
 
 type Status = Vehicle['status'];
+const projectionPrefix = 'EQUITY-PROJECTION#';
+const projectionMarker = 'EQUITY-PROJECTION#ready';
+// "ready" is also a legal customer ID. Escape only that ID outside the ID alphabet.
+const projectionKey = (id: string) => projectionPrefix + (requireId(id) === 'ready' ? '#ready' : id);
 const equityMarker = 'EQUITY-INDEX#ready';
 const soldPrefix = 'EQUITY-SOLD#';
 const indexPageSize = 100;
@@ -49,9 +53,21 @@ const lookupKeys = (v: LookupRef) => [lookupPrefix('vin', v.vin) + v.id, lookupP
 const lookupPuts = (TableName: string, PK: string, v: LookupRef) => lookupKeys(v).map(SK =>
   ({Put: {TableName, Item: {PK, SK, data: {id: v.id}}}}));
 type MigrationEpoch = {version: number; search?: PublicSearchRef[]; lookup?: LookupRef[]};
-type IndexMarker = typeof lookupMarker | typeof searchMarker | typeof equityMarker | typeof statusMarker | typeof reconMarker;
+type IndexMarker = typeof lookupMarker | typeof searchMarker | typeof equityMarker | typeof projectionMarker | typeof statusMarker | typeof reconMarker;
 type IndexCursor = {phase: number; key?: Record<string, unknown>};
 const dealFields: (keyof EquityDeal)[] = ['id', 'tenantId', 'version', 'status', 'customerId', 'leadId', 'vehicleId', 'updatedAt', 'history'];
+const projectionPhases = ['customer', 'deal'] as const;
+type ProjectionSource = (EquityCustomer & {kind: 'customer'; version: number}) | (EquityDeal & {kind: 'deal'});
+type ProjectedSale = Omit<SoldCandidate, 'customerId'> & {dealId: string};
+interface EquityProjection {
+  version: number;
+  customer: EquityCustomer;
+  sold: ProjectedSale[];
+  soldCount: number;
+  latestSaleDate: string | null;
+  oldestSaleDate: string | null;
+}
+type Transaction = NonNullable<TransactWriteCommandInput['TransactItems']>;
 const equityPhases = ['deal', 'lead', 'repair-order', 'service-appointment'] as const;
 const pointerPrefix = (kind: EquityPointerKind, customerId: string) =>
   `EQUITY-BY-CUSTOMER#${requireId(customerId)}#${kind.toUpperCase()}#`;
@@ -88,7 +104,7 @@ export class DynamoRepositories implements RepositoryFactory {
   private leadPageCache = new Map<string, LeadPage>();
   // Opt in at hosted entrypoints; legacy repository consumers retain their row layout.
   constructor(private table: string, private client = DynamoDBDocumentClient.from(new DynamoDBClient({})), private subjectBindings = false) {}
-  private backfills = new Map<string, Promise<boolean>>();
+  private backfills = new Map<string, Promise<boolean | 'built'>>();
   private sourcePage(PK: string, prefix: string, cursor?: Record<string, unknown>, fields: string[] = []) {
     const names: Record<string, string> = {'#data': 'data'};
     const projection = fields.map((field, i) => {
@@ -132,13 +148,16 @@ export class DynamoRepositories implements RepositoryFactory {
     // after a crash, without replaying a page or allowing a stale writer to win.
     if (expected !== 'done') {
       const {phase, key}: IndexCursor = expected === undefined ? {phase: 0} : JSON.parse(expected);
-      const kind = marker === equityMarker ? equityPhases[phase] : undefined;
+      const phases = marker === equityMarker ? equityPhases : marker === projectionMarker ? projectionPhases : undefined;
+      const kind = phases?.[phase];
       const prefix = kind ? kind.toUpperCase() + '#' : 'VEHICLE#';
-      const fields = kind === 'deal' ? dealFields : kind ? ['id', 'tenantId', 'version', 'customerId'] : [];
+      const fields = kind === 'customer' ? ['id', 'tenantId', 'version', 'name', 'consent']
+        : kind === 'deal' ? dealFields : kind ? ['id', 'tenantId', 'version', 'customerId'] : [];
       const page = await this.sourcePage(PK, prefix, key, fields);
       for (const {SK, data, availableGroup} of page.Items ?? []) {
         assertScope(tenantId, data);
-        if (kind) await this.backfillEquityRow(PK, {...data, kind});
+        if (marker === projectionMarker) await this.backfillProjection(tenantId, PK, {...data, kind});
+        else if (kind && kind !== 'customer') await this.backfillEquityRow(PK, {...data, kind});
         else if (marker === lookupMarker) {
           if (!await this.backfillVehicleRefs(PK, SK, data, lookupPuts(TableName, PK, data))) return false;
         } else if (marker === searchMarker) {
@@ -150,12 +169,12 @@ export class DynamoRepositories implements RepositoryFactory {
         else if (data.status !== 'sold' && !availableGroup) await this.backfillStatusRow(PK, SK, data);
       }
       const next = page.LastEvaluatedKey ? JSON.stringify({phase, key: page.LastEvaluatedKey})
-        : kind && equityPhases[phase + 1] ? JSON.stringify({phase: phase + 1}) : 'done';
+        : phases?.[phase + 1] ? JSON.stringify({phase: phase + 1}) : 'done';
       const saved = await this.writeCursor(Key, expected, next);
       if (!saved || next !== 'done') return false;
     }
     await this.client.send(new PutCommand({TableName, Item: {PK, SK: marker, data: true}}));
-    return true;
+    return 'built' as const;
   }
   async backfillAvailable(tenantId: string): Promise<void> {
     const PK = `TENANT#${requireId(tenantId)}`;
@@ -196,6 +215,89 @@ export class DynamoRepositories implements RepositoryFactory {
       if (reasons?.[0]?.Code === 'ConditionalCheckFailed') return true;
       if (reasons?.[1]?.Code === 'ConditionalCheckFailed' || reasons?.some(r => r.Code === 'TransactionConflict')) return false;
       throw error;
+    }
+  }
+  // Fold a batch into one conditional write per affected customer. A stale
+  // read of a sibling sale must never overwrite another transaction's change.
+  private async projectionWrites(tenantId: string, PK: string, records: ProjectionSource[], previous: EquityDeal[] = []) {
+    const changes = new Map<string, {customer?: EquityCustomer; sales: Map<string, ProjectedSale | null>}>();
+    const change = (id: string) => {
+      if (!changes.has(id)) changes.set(id, {sales: new Map()});
+      return changes.get(id)!;
+    };
+    for (const deal of previous) {
+      assertScope(tenantId, deal);
+      if (deal.status === 'sold') change(deal.customerId).sales.set(deal.id, null);
+    }
+    for (const record of records) {
+      if (record.kind === 'customer') {
+        const {id, tenantId, name, consent} = record;
+        change(id).customer = {id, tenantId, name, consent};
+      } else if (record.status === 'sold') {
+        const {customerId, ...sale} = soldCandidate(record);
+        change(customerId).sales.set(record.id, {dealId: record.id, ...sale});
+      }
+    }
+    const items: Transaction = [];
+    const TableName = this.table;
+    for (const [id, delta] of changes) {
+      const Key = {PK, SK: projectionKey(id)};
+      const current = (await this.client.send(new GetCommand({TableName, Key, ConsistentRead: true}))).Item?.data as EquityProjection | undefined;
+      if (current) assertScope(tenantId, current.customer);
+      const customer = delta.customer ?? current?.customer;
+      if (!customer) {
+        // Orphan or a legacy customer not yet reached by the customer phase.
+        // Serialize before its creation so the subsequent deal phase sees us.
+        items.push({ConditionCheck: {TableName, Key, ConditionExpression: 'attribute_not_exists(PK)'}});
+        continue;
+      }
+      const sold = (current?.sold ?? []).filter(sale => !delta.sales.has(sale.dealId));
+      for (const sale of delta.sales.values()) if (sale) sold.push(sale);
+      // Match EQUITY-SOLD# key order for declined-work ties.
+      sold.sort((a, b) => a.dealId < b.dealId ? -1 : Number(a.dealId > b.dealId));
+      let latestSaleDate: string | null = null, oldestSaleDate: string | null = null;
+      for (const {saleDate} of sold) {
+        if (latestSaleDate === null || saleDate > latestSaleDate) latestSaleDate = saleDate;
+        if (oldestSaleDate === null || saleDate < oldestSaleDate) oldestSaleDate = saleDate;
+      }
+      const data: EquityProjection = {version: (current?.version ?? 0) + 1, customer, sold, soldCount: sold.length, latestSaleDate, oldestSaleDate};
+      items.push({Put: {TableName, Item: {...Key, data}, ...(current ? {
+        ConditionExpression: '#d.#v = :v', ExpressionAttributeNames: {'#d': 'data', '#v': 'version'},
+        ExpressionAttributeValues: {':v': current.version}
+      } : {ConditionExpression: 'attribute_not_exists(PK)'})}});
+    }
+    return items;
+  }
+  private async backfillProjection(tenantId: string, PK: string, record: ProjectionSource) {
+    if (record.kind === 'deal' && record.status !== 'sold') return;
+    const writes = await this.projectionWrites(tenantId, PK, [record]);
+    if (!writes[0].Put) return; // customer phase complete, orphan deal
+    try {
+      await this.client.send(new TransactWriteCommand({TransactItems: [
+        {ConditionCheck: {TableName: this.table, Key: {PK, SK: record.kind.toUpperCase() + '#' + record.id},
+          ConditionExpression: '#d.#v = :v', ExpressionAttributeNames: {'#d': 'data', '#v': 'version'},
+          ExpressionAttributeValues: {':v': record.version}}},
+        ...writes
+      ]}));
+    } catch (error) {
+      // Only a changed source is safe to skip. A projection conflict retries the page.
+      if (!(error instanceof Error && error.name === 'TransactionCanceledException' &&
+        (error as {CancellationReasons?: {Code?: string}[]}).CancellationReasons?.[0]?.Code === 'ConditionalCheckFailed')) throw error;
+    }
+  }
+  private async *projectionRows(PK: string) {
+    // Exclude the marker itself from evaluated rows. IDs use [a-zA-Z0-9_-],
+    // so readx~ precedes ready and ready! precedes every extension of ready.
+    for (const [lo, hi] of [['', 'readx~'], ['ready!', '~']]) {
+      let cursor: Record<string, unknown> | undefined;
+      do {
+        const page = await this.client.send(new QueryCommand({TableName: this.table,
+          KeyConditionExpression: 'PK = :pk AND SK BETWEEN :lo AND :hi',
+          ExpressionAttributeValues: {':pk': PK, ':lo': projectionPrefix + lo, ':hi': projectionPrefix + hi},
+          Limit: indexPageSize, ConsistentRead: true, ExclusiveStartKey: cursor}));
+        for (const item of page.Items ?? []) yield item.data as EquityProjection;
+        cursor = page.LastEvaluatedKey;
+      } while (cursor);
     }
   }
   private async backfillEquityRow(PK: string, record: IndexedRecord) {
@@ -1103,6 +1205,8 @@ export class DynamoRepositories implements RepositoryFactory {
         const items = [
           ...guardChecks,
           ...equity,
+          ...await this.projectionWrites(tenantId, PK, writes.flatMap(({record}) =>
+            'kind' in record && (record.kind === 'customer' || record.kind === 'deal') ? [record] : [])),
           ...writes.flatMap(({record}) => !('kind' in record) && record.readyAt
             ? [{Put: {TableName: this.table, Item: {PK, SK: reconKey(record.readyAt, record.id), data: {id: record.id}}}}] : []),
           ...[...groups].map(([status, refs]) => put(groupKey(status, refs, report.id), refs)),
@@ -1328,14 +1432,32 @@ export class DynamoRepositories implements RepositoryFactory {
       },
       equityMining: async query => {
         const ready = await this.indexReady(tenantId, PK, equityMarker);
+        // A call that finished the pointer index already spent its one backfill page.
+        const projected = ready === true && await this.indexReady(tenantId, PK, projectionMarker);
+        const projections = this.projectionRows(PK);
+        const buffered: EquityProjection[] = [];
         const rows = this.indexRows.bind(this);
         async function* customers() {
+          if (projected) {
+            for await (const row of projections) {
+              assertScope(tenantId, row.customer);
+              buffered.push(row);
+              yield row.customer;
+            }
+            return;
+          }
           for await (const {data} of rows<EquityCustomer>(PK, 'CUSTOMER#', ['id', 'tenantId', 'name', 'consent'])) {
             assertScope(tenantId, data);
             yield data;
           }
         }
         async function* sold(): AsyncGenerator<[string, SoldCandidate]> {
+          if (projected) {
+            for (const {customer, sold} of buffered) {
+              for (const {dealId, ...sale} of sold) yield [dealId, {customerId: customer.id, ...sale}];
+            }
+            return;
+          }
           if (!ready) {
             for await (const {data} of rows<EquityDeal>(PK, 'DEAL#', dealFields)) {
               assertScope(tenantId, data);
@@ -1379,18 +1501,40 @@ export class DynamoRepositories implements RepositoryFactory {
       },
       crmList: kind => listRows(`${kind.toUpperCase()}#`) as never,
       crmGet: (kind, id) => get<CrmEntity>(`${kind.toUpperCase()}#${requireId(id)}`) as never,
+      crmDelete: async (kind, id, version, event) => {
+        assertEvent(requireId(id), version + 1, event, `${kind}.deleted`);
+        const SK = kind.toUpperCase() + '#' + id;
+        const old = await get<Customer | Deal>(SK);
+        if (!old || old.version !== version) throw conflict();
+        assertScope(tenantId, old);
+        const items: Transaction = [{Delete: {TableName: this.table, Key: key(SK),
+          ConditionExpression: '#d.#v = :v', ExpressionAttributeNames: {'#d': 'data', '#v': 'version'},
+          ExpressionAttributeValues: {':v': version}}}, eventPut(event)];
+        if (old.kind === 'customer') {
+          const epoch = await get<{version: number}>('LEADLIST#EPOCH');
+          items.push(remove(projectionKey(id)), put('LEADLIST#EPOCH', {version: (epoch?.version ?? 0) + 1},
+            epoch ? '#d.#v = :v' : 'attribute_not_exists(PK)', epoch?.version));
+        } else if (old.status === 'sold') {
+          items.push(remove(soldPrefix + id), ...await this.projectionWrites(tenantId, PK, [], [old]));
+        }
+        await transact(items);
+      },
       crmWrite: async (writes, vehicles = []) => {
         assertVehicleWrites(tenantId, vehicles, writes);
         assertCrmWrites(tenantId, writes);
-        const reservations: NonNullable<TransactWriteCommandInput['TransactItems']> = [];
+        const reservations: Transaction = [];
+        const previousDeals: EquityDeal[] = [];
         for (const {record, expectedVersion} of writes) {
           if (record.kind !== 'deal' && record.kind !== 'lead' && record.kind !== 'repair-order' && record.kind !== 'service-appointment') continue;
           const old = expectedVersion ? await get<IndexedRecord>(`${record.kind.toUpperCase()}#${requireId(record.id)}`) : undefined;
+          if (old?.kind === 'deal') previousDeals.push(old);
           const row = equityRow(record);
           if (row) reservations.push(expectedVersion ? {Put: {TableName: this.table, Item: {PK, ...row}}} : put(row.SK, row.data));
           const previous = old && equityRow(old);
           if (previous && previous.SK !== row?.SK) reservations.push(remove(previous.SK));
         }
+        reservations.push(...await this.projectionWrites(tenantId, PK, writes.flatMap(({record}) =>
+          record.kind === 'customer' || record.kind === 'deal' ? [record] : []), previousDeals));
         // Reserve part numbers in the same transaction, including concurrent creates/renames.
         for (const {record, expectedVersion} of writes) if (record.kind === 'part') {
           const old = expectedVersion ? await get<Extract<CrmEntity, {kind: 'part'}>>(`PART#${record.id}`) : undefined;
@@ -1536,10 +1680,13 @@ export class DynamoRepositories implements RepositoryFactory {
           ConditionExpression: '#d.#v = :v', ExpressionAttributeNames: {'#d': 'data', '#v': 'version'}, ExpressionAttributeValues: {':v': version}}}, eventPut(event), ...await indexChange(id, version)]);
       },
       provision: async (tenant, user, membership, event, acceptance) => {
-        if (acceptance) assertCrmWrites(tenantId, [acceptance]);
+        if (acceptance) {
+          if (acceptance.record.kind !== 'terms-acceptance') throw new Error('Invalid provisioning acceptance');
+          assertCrmWrites(tenantId, [acceptance]);
+        }
         assertScope(tenantId, membership); assertEvent(tenantId, 1, event, 'tenant.created');
         if (tenant.id !== tenantId || membership.userId !== user.id) throw new Error('Invalid provisioning scope');
-        await transact([...(this.subjectBindings ? [subjectPut(user.id)] : []), put('PROFILE', tenant), put(statusMarker, true), put(lookupMarker, true), put(searchMarker, true), put(equityMarker, true), put(reconMarker, true), put(`USER#${requireId(user.id)}`, user), put(`MEMBER#${user.id}`, membership), eventPut(event), ...(acceptance ? [put(`${acceptance.record.kind.toUpperCase()}#${acceptance.record.id}`, acceptance.record), eventPut(acceptance.event)] : [])]);
+        await transact([...(this.subjectBindings ? [subjectPut(user.id)] : []), put('PROFILE', tenant), put(statusMarker, true), put(lookupMarker, true), put(searchMarker, true), put(equityMarker, true), put(projectionMarker, true), put(reconMarker, true), put(`USER#${requireId(user.id)}`, user), put(`MEMBER#${user.id}`, membership), eventPut(event), ...(acceptance ? [put(`${acceptance.record.kind.toUpperCase()}#${acceptance.record.id}`, acceptance.record), eventPut(acceptance.event)] : [])]);
       }
     };
   }

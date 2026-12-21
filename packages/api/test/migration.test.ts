@@ -138,7 +138,7 @@ test('Dynamo migration reads and atomic writes use the tenant partition and reje
   const items = transaction.input.TransactItems ?? [];
   assert.ok(items.every(item => item.Put?.Item?.PK === 'TENANT#A'));
   assert.deepEqual(items.map(item => item.Put?.Item?.SK),
-    ['MIGRATION#EPOCH', 'MIGRATION-REPORT#report', 'MIGRATION-HISTORY#report', 'EVENT#import', 'CUSTOMER#customer', 'EVENT#created', 'LEADLIST#EPOCH']);
+    ['EQUITY-PROJECTION#customer', 'MIGRATION#EPOCH', 'MIGRATION-REPORT#report', 'MIGRATION-HISTORY#report', 'EVENT#import', 'CUSTOMER#customer', 'EVENT#created', 'LEADLIST#EPOCH']);
 });
 
 test('migration approval fails by name when the linked vehicle moves after preparation (#220)', async () => {

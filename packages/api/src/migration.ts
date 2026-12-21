@@ -237,15 +237,15 @@ async function prepare(entity: MigrationEntity, body: Record<string, unknown>, p
     }
   }
   actual.count = records.length;
-  // One customer pointer per lead. The report can share the history item.
-  if (entity === 'leads' && migrationItemCount(records, 0) > 101) {
-    throw invalid('This leads file is too large to approve safely in one batch. Split the CSV into smaller files.');
+  // One projection per customer or pointer per lead. The report can share the history item.
+  if ((entity === 'customers' || entity === 'leads') && migrationItemCount(records, 0) > 101) {
+    throw invalid(`This ${entity} file is too large to approve safely in one batch. Split the CSV into smaller files.`);
   }
   // DynamoDB caps a transaction at 100 items: epoch, report, history and the
   // migration event (4) plus a record and event per row (2 each) plus one
   // condition check per guarded vehicle. Reject a deals batch that cannot be
   // guarded atomically instead of approving it unguarded.
-  if (entity === 'deals' && 4 + 2 * records.length + guards.length > 100) {
+  if (entity === 'deals' && migrationItemCount(records, guards.length) > 100) {
     throw invalid('This deals file is too large to approve safely in one batch. Split the CSV into smaller files.');
   }
   // The approval token binds the guarded vehicle versions, so any change to

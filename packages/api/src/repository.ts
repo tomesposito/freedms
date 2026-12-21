@@ -124,6 +124,7 @@ export interface TenantRepository {
   equityMining(query: EquityQuery): ReturnType<typeof equityMining>;
   crmList<K extends CrmEntity['kind']>(kind: K): Promise<Extract<CrmEntity, {kind: K}>[]>;
   crmGet<K extends CrmEntity['kind']>(kind: K, id: string): Promise<Extract<CrmEntity, {kind: K}> | undefined>;
+  crmDelete(kind: 'customer' | 'deal', id: string, expectedVersion: number, event: OutboxEvent): Promise<void>;
   crmWrite(writes: CrmWrite[], vehicles?: VehicleWrite[]): Promise<void>;
   membership(userId: string): Promise<Membership | undefined>;
   tenant(): Promise<Tenant | undefined>;
@@ -221,6 +222,7 @@ export function migrationHistoryEntry({rows, columns: _columns, ...report}: Migr
 // pairs, vehicle guards and all maintained indexes. Inlining saves one slot.
 export function migrationItemCount(records: MigrationRecord[], guards: number) {
   const groups = new Set<Vehicle['status']>();
+  const projections = new Set<string>();
   let indexRows = 0, leadEpoch = 0;
   for (const record of records) {
     if (!('kind' in record)) {
@@ -228,10 +230,12 @@ export function migrationItemCount(records: MigrationRecord[], guards: number) {
       if (record.readyAt) indexRows++;
     } else {
       if (record.kind === 'lead' || record.kind === 'customer') leadEpoch = 1;
+      if (record.kind === 'customer') projections.add(record.id);
+      if (record.kind === 'deal' && record.status === 'sold') projections.add(record.customerId);
       if (record.kind === 'lead' || (record.kind === 'deal' && record.status === 'sold')) indexRows++;
     }
   }
-  return 4 + 2 * records.length + guards + groups.size + indexRows + leadEpoch;
+  return 4 + 2 * records.length + guards + groups.size + indexRows + leadEpoch + projections.size;
 }
 
 export function assertMigrationCommit(tenantId: string, {report, event, writes, guards}: MigrationCommit): void {

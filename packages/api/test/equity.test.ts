@@ -289,17 +289,22 @@ test('indexed joins return the exact payload for repeat customers with several d
 });
 
 function equityDynamo(partitions: Map<string, Map<string, unknown>>, pageSize = 1) {
-  const reads = {pk: 'TENANT#A', failWrite: '', migrating: false, steps: [] as [string, string | undefined][], gets: [] as string[], queries: [] as string[]};
+  const reads = {primary: 0, pk: 'TENANT#A', failWrite: '', migrating: false, steps: [] as [string, string | undefined][], gets: [] as string[], queries: [] as string[]};
   const dynamo = new DynamoRepositories('table', {send: async (command: GetCommand | QueryCommand | PutCommand | TransactWriteCommand) => {
     const rows = partitions.get(reads.pk)!;
     if (command instanceof TransactWriteCommand) {
       const items = command.input.TransactItems!;
       assert.ok(items.length <= 100);
+      assert.equal(new Set(items.map(i => (i.Put?.Item ?? i.Delete?.Key ?? i.ConditionCheck?.Key)?.SK)).size, items.length);
       for (const {Put, Delete, ConditionCheck} of items) {
         const key = (Put?.Item ?? Delete?.Key ?? ConditionCheck?.Key)!;
         assert.equal(key.PK, reads.pk);
+        if (Put && key.SK.startsWith('EQUITY-PROJECTION#')) {
+          assert.equal(Put.ExpressionAttributeValues?.[':v'], (rows.get(key.SK) as {version: number} | undefined)?.version);
+        }
         if (Put && key.SK === reads.failWrite) throw new Error('index write failed');
         if (ConditionCheck && key.SK.startsWith('VEHICLE#')) continue;
+        if (ConditionCheck?.ConditionExpression === 'attribute_not_exists(PK)') { assert.ok(!rows.has(key.SK)); continue; }
         if (ConditionCheck) {
           assert.equal((rows.get(key.SK) as CrmEntity).version, ConditionCheck.ExpressionAttributeValues![':v']);
         } else if (Delete) rows.delete(key.SK);
@@ -315,7 +320,7 @@ function equityDynamo(partitions: Map<string, Map<string, unknown>>, pageSize = 
         rows.set(SK, command.input.Item!.cursor);
         return {};
       }
-      assert.equal(SK, 'EQUITY-INDEX#ready');
+      assert.match(SK, /^EQUITY-(INDEX|PROJECTION)#ready$/);
       assert.equal(data, true);
       rows.set(SK, data);
       return {};
@@ -325,20 +330,20 @@ function equityDynamo(partitions: Map<string, Map<string, unknown>>, pageSize = 
       const {PK, SK} = command.input.Key!;
       assert.equal(PK, reads.pk);
       if (SK.startsWith('!BACKFILL#')) { reads.migrating = true; return {Item: {cursor: rows.get(SK)}}; }
-      assert.match(SK, /^(EQUITY-INDEX|VEHICLE|DEAL|LEAD|REPAIR-ORDER|SERVICE-APPOINTMENT|LEADLIST|SERVICEBOARD)#/);
+      assert.match(SK, /^(EQUITY-INDEX|EQUITY-PROJECTION|CUSTOMER|VEHICLE|DEAL|LEAD|REPAIR-ORDER|SERVICE-APPOINTMENT|LEADLIST|SERVICEBOARD)#/);
       reads.gets.push(SK);
       return rows.has(SK) ? {Item: {data: rows.get(SK)}} : {};
     }
     assert.ok(command instanceof QueryCommand);
     const input = command.input;
-    assert.equal(input.KeyConditionExpression, 'PK = :pk AND begins_with(SK, :prefix)');
-    const {':pk': PK, ':prefix': prefix} = input.ExpressionAttributeValues!;
+    const {':pk': PK, ':lo': lo, ':hi': hi, ':prefix': prefix = 'EQUITY-PROJECTION#'} = input.ExpressionAttributeValues!;
+    assert.equal(input.KeyConditionExpression, lo ? 'PK = :pk AND SK BETWEEN :lo AND :hi' : 'PK = :pk AND begins_with(SK, :prefix)');
     assert.equal(PK, reads.pk);
     assert.equal(input.Limit, 100);
     assert.equal(input.FilterExpression, undefined);
     reads.queries.push(prefix);
     if (!prefix.startsWith('EQUITY-') && prefix !== 'CUSTOMER#') {
-      assert.equal(rows.has('EQUITY-INDEX#ready'), false);
+      if (rows.has('EQUITY-INDEX#ready')) assert.equal(prefix, 'DEAL#');
       assert.match(prefix, /^(DEAL|LEAD|REPAIR-ORDER|SERVICE-APPOINTMENT)#$/);
       if (reads.migrating) {
         assert.ok(input.ProjectionExpression);
@@ -346,18 +351,19 @@ function equityDynamo(partitions: Map<string, Map<string, unknown>>, pageSize = 
         reads.steps.push([prefix, input.ExclusiveStartKey?.SK]);
       }
     }
-    const keys = [...rows.keys()].filter(key => key.startsWith(prefix)).sort();
+    const keys = [...rows.keys()].filter(key => lo ? key >= lo && key <= hi : key.startsWith(prefix)).sort();
     const offset = input.ExclusiveStartKey ? keys.indexOf(input.ExclusiveStartKey.SK) + 1 : 0;
     if (input.ExclusiveStartKey) {
       assert.equal(input.ExclusiveStartKey.PK, reads.pk);
       assert.ok(offset > 0);
     }
     const fields = input.ProjectionExpression?.split(', ').map(path => input.ExpressionAttributeNames![path.split('.')[1]]);
-    if (prefix === 'CUSTOMER#') assert.deepEqual(fields, ['id', 'tenantId', 'name', 'consent']);
+    if (prefix === 'CUSTOMER#' && !fields?.includes('version')) assert.deepEqual(fields, ['id', 'tenantId', 'name', 'consent']);
     const Items = keys.slice(offset, offset + pageSize).map(SK => {
       const row = rows.get(SK) as Record<string, unknown>;
       return fields ? {data: Object.fromEntries(fields.map(field => [field, row[field]]))} : {SK, data: row};
     });
+    if (['CUSTOMER#', 'DEAL#', 'EQUITY-SOLD#', 'EQUITY-PROJECTION#'].includes(prefix)) reads.primary += Items.length;
     return {Items, LastEvaluatedKey: offset + pageSize < keys.length ? {PK, SK: keys[offset + pageSize - 1]} : undefined};
   }} as unknown as DynamoDBDocumentClient);
   return {reads, dynamo};
@@ -378,7 +384,8 @@ test('equity payload matches the stage-1 golden byte for byte', async () => {
   const sold = await deal('old', {customerId: 'customer', vehicleId: 'vehicle', leadId: 'linked', history: [], updatedAt: date});
   await save({...sold, tenantId: 'B'});
   await deal('newer', {customerId: 'customer', vehicleId: 'vehicle', leadId: 'missing', history: [], updatedAt: '2024-01-01T12:00:00.000Z'});
-  await deal('working', {customerId: 'customer', status: 'working'});
+  const reversed = await deal('working', {customerId: 'customer'});
+  await save({...reversed, version: 2, status: 'working'}, 1);
   await deal('orphan', {customerId: 'missing', vehicleId: 'missing'});
   await save({id: 'visit', tenantId: 'A', version: 1, createdAt: date, updatedAt: date, kind: 'repair-order', customerId: 'customer', vehicleId: 'vehicle', vehicleDescription: '2016 Civic',
     recommendations: Array.from({length: 54}, (_, i) => ({id: `rec-${i}`, description: 'Service', status: i % 2 ? 'pending' : 'declined', estimatedPriceCents: 12345}))
@@ -413,7 +420,14 @@ test('equity payload matches the stage-1 golden byte for byte', async () => {
   for (const [pk, rows] of partitions) {
     reads.pk = pk;
     const repo = dynamo.forTenant(pk.slice('TENANT#'.length));
-    for (let i = 0; i < 100 && !rows.has('EQUITY-INDEX#ready'); i++) await repo.equityMining({now, search: ''});
+    const fallback = await repo.equityMining({now, search: ''});
+    for (let i = 0; i < 100 && !rows.has('EQUITY-PROJECTION#ready'); i++) {
+      assert.deepEqual(await repo.equityMining({now, search: ''}), fallback);
+    }
+    assert.equal(rows.get('EQUITY-PROJECTION#ready'), true);
+    for (const search of ['', 'jam', 'private']) {
+      assert.deepEqual(await repo.equityMining({now, search}), await repositories.forTenant(pk.slice(7)).equityMining({now, search}));
+    }
   }
   assert.ok(reads.queries.includes('EQUITY-SOLD#'));
   assert.ok(reads.queries.includes('EQUITY-BY-CUSTOMER#customer#LEAD#'));
@@ -458,16 +472,20 @@ test('ready equity index reads details only for the match across 201 sold custom
   }
   assert.equal(steps.length, 0);
   reads.queries.length = reads.gets.length = 0;
+  for (let i = 0; i < 6; i++) assert.deepEqual(await repo.equityMining({search: 'jam', now}), warm);
+  assert.equal(rows.get('EQUITY-PROJECTION#ready'), true);
+  reads.queries.length = reads.gets.length = reads.primary = 0;
   const result = await repo.equityMining({search: 'jam', now});
+  assert.equal(reads.primary, 201);
   assert.deepEqual(result, warm);
   assert.deepEqual(result.summary, {soldDeals: 201, oldestSaleMonths: 44});
   assert.equal(result.declinedTotal, 1);
   assert.equal(result.declinedWork[0].leadId, 'l0');
   assert.deepEqual(result.data.map(row => row.dealId), ['d0']);
   assert.equal(result.counts.servicedRecently, 1);
-  assert.deepEqual(reads.queries, ['CUSTOMER#', 'CUSTOMER#', 'CUSTOMER#', 'EQUITY-SOLD#', 'EQUITY-SOLD#', 'EQUITY-SOLD#',
+  assert.deepEqual(reads.queries, ['EQUITY-PROJECTION#', 'EQUITY-PROJECTION#', 'EQUITY-PROJECTION#', 'EQUITY-PROJECTION#',
     'EQUITY-BY-CUSTOMER#c0#REPAIR-ORDER#', 'EQUITY-BY-CUSTOMER#c0#SERVICE-APPOINTMENT#', 'EQUITY-BY-CUSTOMER#c0#LEAD#']);
-  assert.deepEqual(reads.gets, ['EQUITY-INDEX#ready', 'REPAIR-ORDER#r0', 'SERVICE-APPOINTMENT#a0', 'LEAD#l0', 'DEAL#d0', 'VEHICLE#v0']);
+  assert.deepEqual(reads.gets, ['EQUITY-INDEX#ready', 'EQUITY-PROJECTION#ready', 'REPAIR-ORDER#r0', 'SERVICE-APPOINTMENT#a0', 'LEAD#l0', 'DEAL#d0', 'VEHICLE#v0']);
 });
 
 test('equity indexes follow sold transitions, customer moves and migration creates in both repositories', async () => {
@@ -580,4 +598,201 @@ test('lead imports fit 32 records and their pointers in a single 100-item transa
   }
   assert.equal(rows.size, 100);
   assert.equal([...rows.keys()].filter(key => key.startsWith('EQUITY-BY-CUSTOMER#')).length, 32);
+});
+
+const projectionMarker = 'EQUITY-PROJECTION#ready';
+async function projectedFixture() {
+  const {deal, lead, repositories} = await setup();
+  const customer = {...(await repositories.forTenant('A').crmGet('customer', lead.customerId))!, id: 'one'};
+  const sale = await deal('sale', {customerId: customer.id});
+  const rows = new Map<string, unknown>([['EQUITY-INDEX#ready', true], [projectionMarker, true]]);
+  const {reads, dynamo} = equityDynamo(new Map([['TENANT#A', rows]]), 2);
+  const repo = dynamo.forTenant('A');
+  const event = {tenantId: 'A', actorId: 'userA', occurredAt: now.toISOString(), deliveryStatus: 'pending' as const};
+  const write = (record: CrmEntity) => ({record, expectedVersion: record.version - 1,
+    event: {...event, id: record.id + record.version, aggregateId: record.id, aggregateVersion: record.version,
+      type: `${record.kind}.${record.version === 1 ? 'created' : 'updated'}` as 'deal.created'}});
+  const save = (...records: CrmEntity[]) => repo.crmWrite(records.map(write));
+  const remove = (record: typeof customer | Deal) => repo.crmDelete(record.kind, record.id, record.version,
+    {...event, id: 'delete-' + record.id, aggregateId: record.id, aggregateVersion: record.version + 1, type: `${record.kind}.deleted`});
+  const mine = (search = '') => repo.equityMining({now, search});
+  const projection = (id = 'one') => rows.get('EQUITY-PROJECTION#' + id) as {
+    customer: typeof customer; sold: {dealId: string}[]; soldCount: number; latestSaleDate: string | null; oldestSaleDate: string | null
+  };
+  return {repo, rows, reads, customer, sale, save, write, remove, projection, mine, event};
+}
+
+test('a deal becoming sold joins the projection in key order with both sale extrema', async () => {
+  const {customer, sale, save, projection, mine} = await projectedFixture();
+  await save(customer, {...sale, status: 'working'}, {...sale, id: 'z', history: [], updatedAt: now.toISOString()});
+  assert.equal(projection().soldCount, 1);
+  await save({...sale, version: 2});
+  assert.deepEqual(projection().sold.map(s => s.dealId), ['sale', 'z']);
+  assert.equal(projection().oldestSaleDate, sale.updatedAt);
+  assert.equal(projection().latestSaleDate, now.toISOString());
+  assert.equal((await mine()).summary.soldDeals, 2);
+});
+
+test('reversing the last sale clears both dates and retains the customer', async () => {
+  const {customer, sale, save, projection, mine} = await projectedFixture();
+  await save(customer, sale);
+  await save({...sale, status: 'working', version: 2});
+  assert.equal(projection().soldCount, 0);
+  assert.equal(projection().oldestSaleDate, null);
+  assert.equal(projection().latestSaleDate, null);
+  assert.equal((await mine()).summary.soldDeals, 0);
+});
+
+test('reassigning a sold deal touches only its two projections', async () => {
+  const {customer, sale, save, projection, reads, mine} = await projectedFixture();
+  await save(customer, sale, {...customer, id: 'two'});
+  reads.gets.length = 0;
+  await save({...sale, version: 2, customerId: 'two'});
+  assert.deepEqual(reads.queries, []);
+  assert.deepEqual(reads.gets, ['DEAL#sale', 'EQUITY-PROJECTION#one', 'EQUITY-PROJECTION#two']);
+  assert.equal(projection().soldCount, 0);
+  assert.equal(projection('two').soldCount, 1);
+  assert.equal((await mine()).data[0].customerId, 'two');
+});
+
+test('deleting a deal removes both sale references and writes the event', async () => {
+  const {customer, sale, save, remove, rows, projection, mine} = await projectedFixture();
+  await save(customer, sale);
+  await remove(sale);
+  assert.ok(rows.has('EVENT#delete-sale') && !rows.has('EQUITY-SOLD#sale'));
+  assert.equal(projection().soldCount, 0);
+  assert.equal((await mine()).summary.soldDeals, 0);
+});
+
+test('customer rename updates search and preserves sales', async () => {
+  const {customer, sale, save, mine} = await projectedFixture();
+  await save(customer, sale);
+  await save({...customer, name: 'Renamed', version: 2});
+  assert.equal((await mine('renamed')).data[0].customer.name, 'Renamed');
+  assert.deepEqual((await mine('jamie')).data, []);
+});
+
+test('customer consent change reaches the projected opportunity', async () => {
+  const {customer, sale, save, mine} = await projectedFixture();
+  await save(customer, sale);
+  await save({...customer, version: 2, consent: {...customer.consent, status: 'revoked'}});
+  assert.equal((await mine()).data[0].consent.status, 'revoked');
+});
+
+test('customer delete removes the projection and excludes orphan sales', async () => {
+  const {customer, sale, save, remove, rows, mine} = await projectedFixture();
+  await save(customer, sale);
+  await remove(customer);
+  assert.ok(rows.has('EVENT#delete-one') && !rows.has('EQUITY-PROJECTION#one'));
+  assert.equal((await mine()).summary.soldDeals, 0);
+});
+
+test('migration coalesces a customer and multiple sold deals into one projection', async () => {
+  const {repo, customer, sale, write, mine, projection, event} = await projectedFixture();
+  const totals = {count: 3};
+  await repo.commitMigration({expectedVersion: 0, guards: [{vehicleId: sale.vehicleId, expectedVersion: 1}],
+    report: {id: 'import', tenantId: 'A', actorId: 'userA', createdAt: now.toISOString(), entity: 'deals',
+      rows: [], columns: [], expected: totals, actual: totals},
+    event: {...event, id: 'import', aggregateId: 'import', aggregateVersion: 1, type: 'migration.imported'},
+    writes: [customer, sale, {...sale, id: 'another'}].map(record => ({record, event: write(record).event}))});
+  assert.equal(projection().soldCount, 2);
+  assert.equal((await mine()).summary.soldDeals, 2);
+});
+
+test('ready primary reads stay at one row per customer across 240 sales and a marker-name collision', async () => {
+  const {customer, sale, save, mine, reads, rows} = await projectedFixture();
+  for (const id of ['a', 'readxZ', 'ready', 'ready0', 'z', 'other']) {
+    await save({...customer, id});
+    for (let i = 0; i < 40; i += 10) {
+      await save(...Array.from({length: 10}, (_, j) => ({...sale, customerId: id, id: id + '-' + (i + j)})));
+    }
+  }
+  assert.equal(rows.get(projectionMarker), true);
+  assert.equal((await mine('miss')).summary.soldDeals, 240);
+  assert.equal(reads.primary, 6);
+  assert.ok(reads.queries.every(prefix => prefix === 'EQUITY-PROJECTION#'));
+});
+
+test('a foreign snapshot fails tenant checks on projected reads and updates', async () => {
+  const {customer, sale, save, mine, projection} = await projectedFixture();
+  await save(customer);
+  projection().customer.tenantId = 'B';
+  await assert.rejects(mine(), /scope/);
+  await assert.rejects(save(sale), /scope/);
+});
+
+test('projection backfill resumes the failed deal page across cold starts and keeps the exact fallback', async () => {
+  const {rows, customer, sale, save, mine, projection} = await projectedFixture();
+  await save(customer, sale, {...sale, id: 'a'}, {...sale, id: 'z'}, {...sale, id: 'reversed'});
+  await save({...sale, id: 'reversed', version: 2, status: 'working'});
+  const expected = await mine();
+  rows.delete(projectionMarker);
+  rows.delete('EQUITY-PROJECTION#one');
+  const fresh = () => equityDynamo(new Map([['TENANT#A', rows]]), 2);
+  const run = (client = fresh()) => client.dynamo.forTenant('A').equityMining({now, search: ''});
+  assert.deepEqual(await run(), expected);
+  assert.equal(projection().soldCount, 0);
+  assert.deepEqual(await run(), expected);
+  assert.equal(projection().soldCount, 1);
+  const cursorKey = '!BACKFILL#' + projectionMarker;
+  const cursor = rows.get(cursorKey);
+  assert.match(String(cursor), /DEAL#reversed/);
+  const failing = fresh();
+  failing.reads.failWrite = 'EQUITY-PROJECTION#one';
+  await assert.rejects(run(failing), /index write failed/);
+  assert.equal(rows.get(cursorKey), cursor);
+  assert.ok(!rows.has(projectionMarker));
+  const retry = fresh();
+  assert.deepEqual(await run(retry), expected);
+  assert.deepEqual(retry.reads.steps, [['DEAL#', 'DEAL#reversed']]);
+  assert.equal(projection().soldCount, 3);
+  assert.equal(rows.get(projectionMarker), true);
+  assert.deepEqual(await run(), expected);
+});
+
+test('zero-sale customers retain declined work and both repositories agree after deletes', async () => {
+  const {customer, sale, save, mine, rows, write, repo, event} = await projectedFixture();
+  const memory = new MemoryRepositories().forTenant('A');
+  const other = {...customer, id: 'other', name: 'Service only'};
+  const order = {id: 'order', tenantId: 'A', version: 1, createdAt: sale.updatedAt, updatedAt: sale.updatedAt,
+    kind: 'repair-order', customerId: other.id, vehicleId: null, vehicleDescription: 'Civic',
+    recommendations: [{id: 'rec', description: 'Service', status: 'declined', estimatedPriceCents: 12345}]} as RepairOrder;
+  await save(customer, sale, other, order);
+  await memory.crmWrite([customer, sale, other, order].map(write));
+  const result = await mine('service');
+  assert.equal(result.declinedTotal, 1);
+  assert.equal(result.summary.soldDeals, 1);
+  assert.deepEqual(result, await memory.equityMining({now, search: 'service'}));
+  rows.delete(projectionMarker);
+  assert.deepEqual(await mine('service'), result);
+  assert.ok(!rows.has(projectionMarker));
+  assert.deepEqual(await mine('service'), result);
+  assert.ok(rows.has(projectionMarker));
+  for (const {kind, id} of [sale, other]) {
+    const deletion = {...event, id: 'delete-' + id, aggregateId: id, aggregateVersion: 2, type: `${kind}.deleted` as const};
+    for (const repository of [repo, memory]) {
+      await assert.rejects(repository.crmDelete(kind, id, 1, {...deletion, tenantId: 'B'}), /scope/);
+      await repository.crmDelete(kind, id, 1, deletion);
+    }
+    assert.deepEqual(await mine(), await memory.equityMining({now, search: ''}));
+  }
+});
+
+test('customer imports fit 32 projections with the inline report and reject 33 before writing', async () => {
+  const {customer, repo, rows, write, event} = await projectedFixture();
+  const batch = (count: number): MigrationCommit => ({
+    expectedVersion: 0, guards: [],
+    report: {id: 'import', tenantId: 'A', actorId: 'userA', createdAt: now.toISOString(), entity: 'customers',
+      rows: [], columns: [], expected: {count}, actual: {count}},
+    event: {...event, id: 'import', aggregateId: 'import', aggregateVersion: 1, type: 'migration.imported'},
+    writes: Array.from({length: count}, (_, i) => {
+      const record = {...customer, id: 'c' + i};
+      return {record, event: write(record).event};
+    })
+  });
+  await assert.rejects(repo.commitMigration(batch(33)), /Invalid migration batch/);
+  assert.equal(rows.size, 2);
+  await repo.commitMigration(batch(32));
+  assert.equal(rows.size, 102);
+  assert.ok(rows.has('EQUITY-PROJECTION#c31'));
 });

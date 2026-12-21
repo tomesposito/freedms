@@ -553,6 +553,19 @@ export class MemoryRepositories implements RepositoryFactory {
       })),
       crmList: async kind => structuredClone([...(s.crmByKind.get(kind)?.values() ?? [])]) as never,
       crmGet: async (kind, id) => structuredClone(s.crm.get(`${kind}#${requireId(id)}`)) as never,
+      crmDelete: async (kind, id, version, event) => {
+        check(event);
+        assertEvent(requireId(id), version + 1, event, `${kind}.deleted`);
+        const key = `${kind}#${id}`;
+        if (s.crm.get(key)?.version !== version) throw conflict();
+        s.crm.delete(key);
+        s.crmByKind.get(kind)?.delete(id);
+        if (kind === 'deal') {
+          s.equitySold.delete(id);
+          s.forecastEpoch++;
+        } else s.leadPageEpoch++;
+        storeEvent(event);
+      },
       crmWrite: async (writes, vehicles = []) => {
         // #267: a claimed slug is globally unique — the same check the
         // Dynamo SLUG# pointer's conditional write enforces. A live alias
@@ -653,7 +666,10 @@ export class MemoryRepositories implements RepositoryFactory {
         s.forecastEpoch++;
       },
       provision: async (tenant, user, membership, event, acceptance) => {
-        if (acceptance) assertCrmWrites(tenantId, [acceptance]);
+        if (acceptance) {
+          if (acceptance.record.kind !== 'terms-acceptance') throw new Error('Invalid provisioning acceptance');
+          assertCrmWrites(tenantId, [acceptance]);
+        }
         assertScope(tenantId, membership); check(event); assertEvent(tenantId, 1, event, 'tenant.created');
         if (tenant.id !== tenantId || membership.userId !== user.id) throw new Error('Invalid provisioning scope');
         if (s.tenant) throw conflict();
