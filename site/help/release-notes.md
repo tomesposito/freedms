@@ -1,0 +1,90 @@
+## December 18, 2026
+
+### New
+- Take a guided tour on the freeDMS home page. Follow a vehicle from inventory to a deal, then see how to review the whole lot.
+
+### Improved
+- The Leads page shows the expiry date when you create an ADF intake token. Give your lead providers a replacement before the 90 days are up.
+- Vehicle photo uploads take turns with other requests so you can keep working during an upload.
+- Old or mistyped links on the freeDMS site now offer a way back to the main guides.
+
+### Fixed
+- Sending the same lead twice through an ADF connection no longer creates a second copy on retry.
+- Asking the assistant for a make such as Ford now searches your inventory instead of opening finance and insurance information.
+- Links beginning with www.freedms.co now take you to the same page on freedms.co.
+
+## December 2026
+
+### New
+- [Add a vehicle](getting-started.html) by scanning its VIN with your phone camera instead of typing all 17 characters.
+- Install freeDMS from the app. On iPhone, follow the instructions for adding it to your Home Screen.
+- Start a lead, write a note or capture vehicle photos without a signal. Check what is waiting to sync when you reconnect.
+- Track reconditioning on each vehicle. Assign work, record costs and see which cars are waiting on the reconditioning board.
+- See how long cars take to get ready in Lot Analytics. Ask the assistant which jobs are holding up the lot.
+- Find previous buyers who may be ready to trade. Review ownership time, recent service and declined work before you call, or ask the assistant for prospects.
+- Choose a readable address for your dealership website. Draft home and About text, local pages and search descriptions for review.
+- Write a listing description on the vehicle or draft descriptions for several cars at once. Review the copy before publishing it to your website and feeds.
+
+### Improved
+- Resume a batch of vehicle descriptions after closing the page. See the credit charge for each car.
+- Website chat checks store hours and prices against your saved information. The assistant checks that a change succeeded before telling you it did.
+- The assistant stays in view when the iPhone keyboard opens. Tapping a form field no longer zooms the page.
+
+### Fixed
+- Cars sold after reconditioning count toward completed work. Costs stay with the vehicle across repeat visits.
+- A second request for the same description no longer charges twice while the first draft is being saved.
+- Failed website chats return reserved credits. Empty assistant replies no longer cost credits.
+- A form left open while a dealership changes its website address can no longer send a lead to a different store.
+
+## November 2026
+
+### New
+- Send a private suggestion through Ideas and follow its status.
+- Use the search bar or Ctrl K to find vehicles, people and deals from any screen.
+- Ask the AI assistant about the record you have open, summarize a lead or review suggested corrections. Check the credit cost before running a task and see the receipt afterward.
+- View AI credit balances, assign access to team members and join the waiting list for paid access.
+- Connect an AI app to freeDMS, review what it can access and revoke access from AI Connections.
+- [Stock a vehicle](getting-started.html) and upload its photos. Review suggested photo edits or choose a replacement background before using the results.
+- Publish a dealership website with inventory, vehicle pages and a contact form. Shoppers can ask about cars in chat and leave their details for follow-up.
+- Share a live inventory list with your website provider.
+- Create vehicle feeds for Facebook, Google Vehicle Ads and other listing services. Copy the full address for each destination.
+- Bring records over from another DMS with a guided import. Compare the two systems side by side before switching.
+- Review aging inventory, pricing and sales by make in Lot Analytics. Approve suggested price changes or ask the assistant for a lot review.
+
+### Improved
+- Sign in once across browser tabs. Signing out also ends access from older tabs.
+- The assistant charges for individual actions. Once you pay for an action, its final answer carries no extra charge.
+- [Set up your workspace](getting-started.html) or accept an invitation with an optional way to tell us how you found freeDMS.
+- Copy a team invitation when you create it. The link appears only once.
+- Inventory imports spend less time looking up repeated VINs. Reports open in smaller groups to reduce interruptions.
+
+### Fixed
+- All-time sales reports work for stores with more than a year of sales.
+- A vehicle’s public photos stop showing when it leaves available inventory.
+- If a vehicle changes while you review an imported deal, freeDMS checks it again before approval.
+- Simultaneous assistant requests respect your remaining credit balance.
+
+## October 2026
+
+### New
+- [Request pilot access or create a local workspace](getting-started.html). Invite teammates, assign roles and manage your profile, password and authenticator.
+- [Add your first vehicle](getting-started.html), track mileage, pricing and reconditioning costs, or preview a CSV import before adding a whole lot.
+- Receive leads from ADF providers, track conversations and schedule follow-ups from the customer timeline. Draft a vehicle or lead from a short description and check it before saving.
+- Pencil cash, finance and lease deals. Compare saved offers, add trade details and present finance and insurance products.
+- Share a deal with a buyer, collect uploads and credit applications, and keep signed documents and compliance records together.
+- Print the deal jacket, attach files and collect signatures in store. Search saved documents and see which ones have reached their retention date.
+- Track privacy requests, review account activity and record identity checks.
+- Post deals to the general ledger, calculate commissions, manage bills and receivables, balance cash drawers and reconcile bank accounts.
+- Schedule service, dispatch technicians, record inspections and close repair orders. Purchase parts, reserve stock for jobs and handle returns and counter sales.
+- Review sales, inventory turn, technician results and department statements. Build custom reports, forecast results and export accounting data.
+- Download listing feeds, send updates to connected systems and let authorized AI tools work with dealership records.
+
+### Improved
+- Browse large inventories, lead boards and service schedules one page at a time. Collapse the sidebar for more room.
+- Invite a teammate from Users even after [initial setup](getting-started.html). The invitation shows the dealership and role before the person joins.
+- Import spreadsheets with different column names and let freeDMS assign missing stock numbers.
+
+### Fixed
+- Reopening a saved offer keeps its original deal type.
+- Closing or reopening a repair order updates its appointment. Parts reserved for a job stay accounted for when stock changes.
+- Deal postings put negative amounts on the correct side of the ledger.

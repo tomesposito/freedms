@@ -5,6 +5,7 @@ const empty = {vehicles: [], people: [], deals: []};
 test('command bar owns the sole sidebar toggle and unbranded search/assistant slots', () => {
   const html = commandBarHtml('<button id="sidebar-toggle"></button>');
   assert.equal((html.match(/id="sidebar-toggle"/g) ?? []).length, 1);
+  assert.ok(html.includes('<a href="https://freedms.co/help/" target="_blank" rel="noopener noreferrer">Help</a>'));
   assert.match(html, /command-assistant/); assert.match(html, /aria-controls="command-palette"/); assert.doesNotMatch(html, /brand|logo/);
 });
 test('palette explicitly separates records, priced skills and last ask action, escaping data', () => {

@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync, readFileSync, readdirSync, rmSync} from 'node:fs';
+import {cpSync, writeFileSync, mkdtempSync, readFileSync, readdirSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {runInNewContext} from 'node:vm';
 import {createHash} from 'node:crypto';
@@ -21,7 +21,9 @@ test('marketing image references match immutable packaged assets and pilot links
       const hash = createHash('sha256').update(readFileSync(`${destination}/${path}`)).digest('hex').slice(0, 20);
       assert.ok(path.endsWith(`-${hash}.${path.slice(path.lastIndexOf('.') + 1)}`));
     }
-    assert.equal(readdirSync(`${destination}/assets`).length, readdirSync('site/assets').length);
+    const screenshots = new Set(marketingPages.filter(page => page.startsWith('help/')).flatMap(page =>
+      [...readFileSync(`${destination}/${page}`, 'utf8').matchAll(/src="(\/assets\/[^"]+\.png)"/g)].map(match => match[1])));
+    assert.equal(readdirSync(`${destination}/assets`).length, readdirSync('site/assets').length + screenshots.size);
     assert.ok(readdirSync(`${destination}/assets`).some(name => /^og-image-[a-f0-9]{20}\.jpg$/.test(name)));
     // Discover source pages independently so a new guide cannot silently miss a release.
     const pages = readdirSync('site').filter(name => name.endsWith('.html'));
@@ -46,7 +48,7 @@ test('marketing image references match immutable packaged assets and pilot links
     for (const match of readFileSync(`${destination}/sitemap.xml`, 'utf8').matchAll(/<loc>([^<]+)<\/loc>/g)) {
       const url = new URL(match[1]);
       assert.equal(url.origin, 'https://freedms.co');
-      const page = readFileSync(`${destination}/${url.pathname === '/' ? 'index.html' : url.pathname.slice(1)}`, 'utf8');
+      const page = readFileSync(`${destination}/${url.pathname.slice(1) + (url.pathname.endsWith('/') ? 'index.html' : '')}`, 'utf8');
       const snippet = [...page.split('</head>')[0].matchAll(/<script>([\s\S]*?)<\/script>/g)]
         .map(match => match[1]).find(script => script.includes('window.posthog'));
       assert.ok(snippet, url.pathname);
@@ -150,8 +152,9 @@ test('both demo payment grids and front gross match the real deal worksheet', ()
 
 test('the release role names each packaged marketing page explicitly', () => {
   const access = readFileSync('infra/release-access.yaml', 'utf8');
-  const pages = [...access.matchAll(/\$\{FrontendBucket\}\/marketing\/([^'\/]+\.html)'/g)].map(match => match[1]);
+  const pages = [...access.matchAll(/\$\{FrontendBucket\}\/marketing\/([^']+\.html)'/g)].map(match => match[1]);
   assert.deepEqual(pages.sort(), [...marketingPages].sort());
+  assert.ok(access.includes('${FrontendBucket}/marketing/help/search-index.json'));
 });
 
 const template = readFileSync('infra/template.yaml', 'utf8');
@@ -387,4 +390,64 @@ test('challenge failures keep the error panel and reset the widget for a fresh r
   await harness.submit();
   assertOutcome(harness, true);
   assert.equal(harness.resets, 1);
+});
+
+test('help ships as navigable static pages with a combined search index', () => {
+  const destination = mkdtempSync(`${tmpdir()}/freedms-help-`);
+  try {
+    buildMarketing('site', destination, {});
+    const read = path => readFileSync(destination + path, 'utf8');
+    const generated = readdirSync(destination + '/help').map(name => 'help/' + name);
+    assert.deepEqual(generated.sort(), [...marketingPages.filter(page => page.startsWith('help/')), 'help/search-index.json'].sort());
+    const index = JSON.parse(read('/help/search-index.json'));
+    assert.deepEqual(new Set(index.map(item => item.kind)), new Set(['article', 'release note']));
+    assert.ok(index.some(item => item.href === '/help/getting-started.html'));
+    assert.ok(index.some(item => item.kind === 'release note' && item.title === 'October 2026'));
+    for (const item of index) {
+      const [path, id] = item.href.split('#');
+      const html = read(path);
+      if (item.kind === 'release note') assert.ok(id && html.includes(`id="${id}"`));
+      else assert.ok(read('/help/index.html').includes(`href="${path}"`));
+    }
+    const article = read('/help/getting-started.html');
+    assert.match(article, /Last updated with the .* release/);
+    assert.match(article, /src="\/assets\/getting-started-saved-[a-f0-9]{20}\.png"/);
+    assert.match(article, /<ol>[\s\S]*<li>/);
+    assert.doesNotMatch(read('/help/index.html'), /<h2>Work a lead<\/h2>/);
+    for (const page of marketingPages) {
+      const html = read('/' + page);
+      assert.match(html, /<header[^>]*>[\s\S]*?href="\/help\/"[\s\S]*?<\/header>/);
+      assert.match(html, /<footer[^>]*>[\s\S]*?href="\/help\/"[\s\S]*?<\/footer>/);
+      if (!page.startsWith('help/')) continue;
+      const url = 'https://freedms.co/' + page.replace('index.html','');
+      assert.ok(read('/sitemap.xml').includes(`<loc>${url}</loc>`));
+      assert.ok(html.includes(`<meta property="og:url" content="${url}">`));
+      for (const [, path] of html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)) {
+        const hash = createHash('sha256').update(readFileSync(destination + path)).digest('hex').slice(0, 20);
+        assert.ok(path.includes('-' + hash + '.'));
+      }
+    }
+  } finally { rmSync(destination, {recursive:true, force:true}); }
+});
+
+test('an admin article aborts publication before writing pages, images or search data', () => {
+  const root = mkdtempSync(`${tmpdir()}/freedms-help-admin-`);
+  try {
+    cpSync('site', root + '/site', {recursive:true});
+    const source = readFileSync('site/help/articles/getting-started.md', 'utf8');
+    writeFileSync(root + '/site/help/articles/private.md', source.replace('audience: public', 'audience: admin'));
+    assert.throws(() => buildMarketing(root + '/site', root, {}), /private.md: audience admin is not public/);
+    assert.deepEqual(readdirSync(root), ['site']);
+  } finally { rmSync(root, {recursive:true, force:true}); }
+});
+
+test('only public help documents route on the marketing host', () => {
+  for (const path of ['/help', '/help/', '/help/index.html', '/help/getting-started.html', '/help/release-notes.html', '/help/search-index.json']) {
+    const target = ['/help', '/help/'].includes(path) ? '/help/index.html' : path;
+    assert.equal(route('freedms.co', path).uri, '/marketing' + target);
+    assert.equal(route('app.freedms.co', path).statusCode, 404);
+  }
+  for (const path of ['/help/articles/private.md', '/help/private.html', '/help/release-notes.md']) {
+    assert.equal(route('freedms.co', path).statusCode, 404);
+  }
 });
