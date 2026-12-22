@@ -191,6 +191,8 @@ Resources:
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
+      # Only short-lived counter rows use a numeric, top-level expiresAt.
+      TimeToLiveSpecification: {AttributeName: expiresAt, Enabled: true}
       BillingMode: PROVISIONED
       ProvisionedThroughput:
         ReadCapacityUnits: 5

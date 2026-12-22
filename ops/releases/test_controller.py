@@ -62,6 +62,17 @@ def package(directory):
 
 
 class PackageTests(unittest.TestCase):
+    def test_illustrated_help_inventory_and_count_limit(self):
+        files = {path: b'document' for path in ['index.html', 'marketing/index.html', *c.FRONTEND_DOCUMENTS]}
+        for size in (231, c.MAX_FRONTEND_FILES):
+            while len(files) < size:
+                files[f'marketing/assets/help-{len(files):020x}.png'] = b'screenshot'
+            archive, entries = build_frontend_tar(files)
+            self.assertEqual(c.frontend_files(archive, entries), files)
+        files['marketing/assets/extra.png'] = b'extra'
+        with self.assertRaisesRegex(RuntimeError, 'Invalid frontend inventory'):
+            c.frontend_files(*build_frontend_tar(files))
+
     def test_operator_command_starts_without_shadowing_the_standard_library(self):
         result = subprocess.run([sys.executable, str(Path(__file__).with_name('release_operator.py')), '--help'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -407,6 +418,15 @@ class PromotionTests(unittest.TestCase):
             aws.put(f'approvals/{SOURCE}-{digest}.json', c.encode(approval))
             with patch('controller.urllib.request.urlopen', return_value=io.BytesIO(b'old code')), patch('controller.smoke', side_effect=RuntimeError('Smoke failed') if smoke_error else None):
                 return c.promote(aws, CONFIG, aws.current, aws.etag, c.digest(c.encode(CONFIG)), SOURCE, digest, manifest, code, files, 'test-run')
+
+    def test_asset_failure_stops_before_switching_the_live_release(self):
+        aws = FakeAws()
+        with patch.object(aws, 'asset', side_effect=RuntimeError('Asset mismatch')):
+            with self.assertRaisesRegex(RuntimeError, 'Asset mismatch'):
+                self.run_release(aws)
+        self.assertEqual(aws.code, b'old code')
+        self.assertEqual(aws.get('index.html', 'frontend')[0], b'old index')
+        self.assertNotIn((None, 'state/lock.json'), aws.rows)
 
     def test_success_records_exact_source_and_clears_lock(self):
         aws = FakeAws()
