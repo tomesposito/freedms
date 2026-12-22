@@ -4,7 +4,9 @@ import {buildHelp} from './help.mjs';
 
 const staticPages = ['index.html', 'dms-cost.html', 'free-dealer-management-software.html',
   'bhph.html', 'compare.html', 'paperwork.html', 'recon.html', 'states.html', 'switching.html', '404.html'];
-export const marketingPages = [...staticPages, 'help/index.html', 'help/getting-started.html', 'help/release-notes.html'];
+export const marketingPages = [...staticPages,
+  'help/index.html', 'help/getting-started.html', 'help/add-inventory.html', 'help/work-a-lead.html', 'help/pencil-a-deal.html',
+  'help/deal-jacket.html', 'help/invite-your-team.html', 'help/ai-credits.html', 'help/release-notes.html'];
 export const marketingDocuments = ['help/search-index.json', 'robots.txt', 'sitemap.xml', 'llms.txt', ...marketingPages.filter(page => page !== 'index.html')];
 export const rootIcons = ['favicon.ico', 'favicon.svg', 'apple-touch-icon.png'];
 // PWA shell files (#206) served from the app root, next to the root icons.

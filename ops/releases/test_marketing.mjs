@@ -413,7 +413,17 @@ test('help ships as navigable static pages with a combined search index', () => 
     assert.match(article, /Last updated with the .* release/);
     assert.match(article, /src="\/assets\/getting-started-saved-[a-f0-9]{20}\.png"/);
     assert.match(article, /<ol>[\s\S]*<li>/);
-    assert.doesNotMatch(read('/help/index.html'), /<h2>Work a lead<\/h2>/);
+    const journeys = {
+      'add-inventory': 'Add inventory', 'work-a-lead': 'Work a lead', 'pencil-a-deal': 'Pencil a deal',
+      'deal-jacket': 'Print/export the deal jacket', 'invite-your-team': 'Invite your team', 'ai-credits': 'AI credits and billing',
+    };
+    for (const [slug, group] of Object.entries(journeys)) {
+      const href = `/help/${slug}.html`;
+      assert.ok(index.some(item => item.kind === 'article' && item.href === href), slug);
+      assert.ok(read('/help/index.html').includes(`<h2>${group}</h2>`), group);
+      assert.ok(read(href).includes(`src="/assets/${slug}-`), slug);
+      assert.ok(read('/help/release-notes.html').includes(`href="${slug}.html"`), slug);
+    }
     for (const page of marketingPages) {
       const html = read('/' + page);
       assert.match(html, /<header[^>]*>[\s\S]*?href="\/help\/"[\s\S]*?<\/header>/);
@@ -442,7 +452,7 @@ test('an admin article aborts publication before writing pages, images or search
 });
 
 test('only public help documents route on the marketing host', () => {
-  for (const path of ['/help', '/help/', '/help/index.html', '/help/getting-started.html', '/help/release-notes.html', '/help/search-index.json']) {
+  for (const path of ['/help', '/help/', ...marketingPages.filter(page => page.startsWith('help/')).map(page => '/' + page), '/help/search-index.json']) {
     const target = ['/help', '/help/'].includes(path) ? '/help/index.html' : path;
     assert.equal(route('freedms.co', path).uri, '/marketing' + target);
     assert.equal(route('app.freedms.co', path).statusCode, 404);

@@ -16,6 +16,7 @@
 ## December 2026
 
 ### New
+- New illustrated guides show how to [add inventory](add-inventory.html), [follow up with a lead](work-a-lead.html), [compare offers](pencil-a-deal.html), [print a deal jacket](deal-jacket.html), [invite your team](invite-your-team.html) and [check AI credits and billing](ai-credits.html).
 - [Add a vehicle](getting-started.html) by scanning its VIN with your phone camera instead of typing all 17 characters.
 - Install freeDMS from the app. On iPhone, follow the instructions for adding it to your Home Screen.
 - Start a lead, write a note or capture vehicle photos without a signal. Check what is waiting to sync when you reconnect.
