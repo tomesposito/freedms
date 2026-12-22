@@ -16,6 +16,7 @@
 ## December 2026
 
 ### New
+- Three new guides show how to [track reconditioning steps and costs](reconditioning.html), [schedule service, sell parts and record purchase orders](service-and-parts.html) and [run reports, post payments and reconcile bank statements](reports-and-accounting.html).
 - Learn how to [change your password or replace your authenticator](account-security.html), [set deal defaults, offline capture and reconditioning steps](workspace-settings.html) and [update your dealer website address, store details and sales chat](website-settings.html).
 - New illustrated guides show how to [add inventory](add-inventory.html), [follow up with a lead](work-a-lead.html), [compare offers](pencil-a-deal.html), [print a deal jacket](deal-jacket.html), [invite your team](invite-your-team.html) and [check AI credits and billing](ai-credits.html).
 - [Add a vehicle](getting-started.html) by scanning its VIN with your phone camera instead of typing all 17 characters.
