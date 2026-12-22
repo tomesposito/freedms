@@ -416,6 +416,9 @@ test('help ships as navigable static pages with a combined search index', () => 
     const journeys = {
       'add-inventory': 'Add inventory', 'work-a-lead': 'Work a lead', 'pencil-a-deal': 'Pencil a deal',
       'deal-jacket': 'Print/export the deal jacket', 'invite-your-team': 'Invite your team', 'ai-credits': 'AI credits and billing',
+      'account-security': 'Billing, accounts, and settings',
+      'workspace-settings': 'Billing, accounts, and settings',
+      'website-settings': 'Billing, accounts, and settings',
     };
     for (const [slug, group] of Object.entries(journeys)) {
       const href = `/help/${slug}.html`;

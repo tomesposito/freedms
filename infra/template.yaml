@@ -824,7 +824,7 @@ Resources:
             var target = 'https://${RootDomain}' + request.uri + (pairs.length ? '?' + pairs.join('&') : '');
             return {statusCode: 301, headers: {location: {value: target}, 'cache-control': {value: 'max-age=300'}}};
           }
-          var marketingFile = /^\/(robots\.txt|sitemap\.xml|llms\.txt|dms-cost\.html|free-dealer-management-software\.html|bhph\.html|compare\.html|paperwork\.html|recon\.html|states\.html|switching\.html|404\.html|help(\/((index|getting-started|add-inventory|work-a-lead|pencil-a-deal|deal-jacket|invite-your-team|ai-credits|release-notes)\.html|search-index\.json)?)?)$/.test(request.uri);
+          var marketingFile = /^\/(robots\.txt|sitemap\.xml|llms\.txt|dms-cost\.html|free-dealer-management-software\.html|bhph\.html|compare\.html|paperwork\.html|recon\.html|states\.html|switching\.html|404\.html|help(\/((index|getting-started|add-inventory|work-a-lead|pencil-a-deal|deal-jacket|invite-your-team|ai-credits|account-security|workspace-settings|website-settings|release-notes)\.html|search-index\.json)?)?)$/.test(request.uri);
           var rootIcon = /^\/(favicon\.ico|favicon\.svg|apple-touch-icon\.png)$/.test(request.uri);
           if (request.headers.host.value === '${RootDomain}') {
             if (request.uri === '/api/access-requests' && request.method === 'POST') {
