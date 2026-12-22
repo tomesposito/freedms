@@ -36,6 +36,19 @@ jobs:
       - name: Package the tested application and marketing site
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
         run: node ops/releases/package.mjs
+      - name: Validate packaged frontend with the release controller
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, 'ops/releases')
+          import controller
+          root = Path('release')
+          entries = json.loads((root / 'release.json').read_bytes())['frontend']
+          controller.frontend_files((root / 'web.tar.gz').read_bytes(), entries)
+          print(f'Validated {len(entries)} frontend files')
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         id: bundle
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'

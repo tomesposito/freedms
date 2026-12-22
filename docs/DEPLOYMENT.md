@@ -544,10 +544,26 @@ these explicit document keys, pin the updated private controller, verify public
 routes and the Free subscription, and record the infrastructure digest and each
 document digest under `marketingDocumentsSha256` in the release baseline.
 
-Every subsequent release checks those digests, snapshots all twelve documents,
+Every subsequent release checks those digests, snapshots all tracked documents,
 uses conditional writes, and restores them with the Lambda and both indexes if
 promotion fails. External edits stop recovery and retain the durable lock.
 Adding or removing a document path requires another operator baseline migration.
+
+For the first help center release, include the 16 HTML documents and the search
+index under `marketing/help/`. Use the reviewed controller in both repositories,
+pin the private workflow and update the AWS role trust together. Stage the
+attested documents and their content-addressed assets before enabling routes.
+Record and verify all new digests under the migration lock before promotion.
+The controller accepts up to 384 frontend files within the existing byte limits.
+CI checks the actual archive against those rules before publishing a build.
+
+The main application table uses top-level numeric `expiresAt` values for
+short-lived rate counters. Before enabling TTL, check for existing numeric
+values on other item types and verify point-in-time recovery. Confirm the
+table referenced by `TABLE_NAME` reports TTL enabled on `expiresAt`.
+The separate MCP OAuth table has its own TTL. Existing counters without an
+expiration field are unaffected. Rate limits use the current bucket and do
+not depend on when DynamoDB removes expired rows.
 
 1. Merge the reviewed change into `master` and wait for the public build to pass.
 2. Download `release.json` from `build-<full-source-sha>` and calculate its SHA-256.

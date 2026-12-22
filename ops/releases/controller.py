@@ -1,5 +1,6 @@
 """Reviewed release controller. Deployed from a pinned private-repository commit."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import io
@@ -17,6 +18,9 @@ import time
 import urllib.request
 import urllib.error
 import zipfile
+
+# Allow room for illustrated help pages. Per-file and total byte limits still apply.
+MAX_FRONTEND_FILES = 384
 
 MARKETING_DOCUMENTS = {f'marketing/{name}': content_type for name, content_type in [
     ('help/search-index.json', 'application/json'),
@@ -115,7 +119,7 @@ class Aws:
 
 
 def frontend_files(archive, entries):
-    require(isinstance(entries, list) and 1 < len(entries) <= 200, 'Invalid frontend inventory')
+    require(isinstance(entries, list) and 1 < len(entries) <= MAX_FRONTEND_FILES, 'Invalid frontend inventory')
     expected = {}
     for entry in entries:
         path = entry['path']
@@ -351,10 +355,14 @@ def promote(aws, config, current, current_etag, config_digest, source, manifest_
             aws.put(prefix + '/frontend/' + path, data, content_type=FRONTEND_DOCUMENTS[path], create=True)
         snapshot = {'previous': current, 'target': source, 'manifest': manifest_digest, 'operation': operation, 'prefix': prefix}
         aws.put(prefix + '/snapshot.json', encode(snapshot), create=True)
-        for path, data in files.items():
+        # Stage only immutable objects concurrently. All must verify before any live change.
+        def stage_asset(item):
+            path, data = item
             if path not in ['index.html', 'marketing/index.html'] and path not in FRONTEND_DOCUMENTS:
                 content_type = {'js': 'application/javascript', 'css': 'text/css', 'svg': 'image/svg+xml', 'png': 'image/png', 'jpg': 'image/jpeg', 'woff2': 'font/woff2', 'html': 'text/html', 'txt': 'text/plain', 'xml': 'application/xml'}[path.rsplit('.', 1)[1]]
                 aws.asset(path, data, config['frontendBucket'], content_type)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(stage_asset, files.items()))
         # Changes are compatible application bytes only. Existing assets remain available.
         started = True
         code_sha = replace_code(aws, config, code, info['Configuration']['RevisionId'])
