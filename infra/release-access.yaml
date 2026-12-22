@@ -109,6 +109,7 @@ Resources:
                   - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/marketing/help/reconditioning.html'
                   - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/marketing/help/service-and-parts.html'
                   - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/marketing/help/reports-and-accounting.html'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/marketing/help/equity-mining.html'
                   - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/marketing/help/release-notes.html'
                   - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/marketing/help/search-index.json'
                   - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/favicon.ico'
