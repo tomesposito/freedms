@@ -419,6 +419,9 @@ test('help ships as navigable static pages with a combined search index', () => 
       'account-security': 'Billing, accounts, and settings',
       'workspace-settings': 'Billing, accounts, and settings',
       'website-settings': 'Billing, accounts, and settings',
+      'reconditioning': 'Reconditioning',
+      'service-and-parts': 'Service and parts',
+      'reports-and-accounting': 'Reports and accounting',
     };
     for (const [slug, group] of Object.entries(journeys)) {
       const href = `/help/${slug}.html`;
