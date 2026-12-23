@@ -423,6 +423,9 @@ test('help ships as navigable static pages with a combined search index', () => 
       'service-and-parts': 'Service and parts',
       'reports-and-accounting': 'Reports and accounting',
       'equity-mining': 'Work a lead',
+      'fi-products': 'F&I products',
+      'documents': 'Documents',
+      'compliance': 'Compliance',
     };
     for (const [slug, group] of Object.entries(journeys)) {
       const href = `/help/${slug}.html`;

@@ -12,6 +12,9 @@ const groups = new Map([
   ['Reconditioning', 'Track work and costs until a car is ready to sell.'],
   ['Service and parts', 'Schedule repairs, sell parts and replenish stock.'],
   ['Reports and accounting', 'Run reports, post payments and reconcile bank statements.'],
+  ['F&I products', 'Set up the products you offer on a deal.'],
+  ['Documents', 'Find the paperwork attached to your deals.'],
+  ['Compliance', 'Record the checks your store runs on a deal.'],
 ]);
 
 const anchor = text => text.toLowerCase().replaceAll(',', '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
