@@ -31,7 +31,8 @@ MARKETING_DOCUMENTS.update({f'marketing/{name}.html': 'text/html' for name in ['
     'help/deal-jacket', 'help/invite-your-team', 'help/ai-credits',
     'help/account-security', 'help/workspace-settings', 'help/website-settings',
     'help/reconditioning', 'help/service-and-parts', 'help/reports-and-accounting', 'help/equity-mining', 'help/fi-products', 'help/documents', 'help/compliance',
-    'help/ai-assistant', 'help/ideas', 'help/credit-application', 'help/release-notes']})
+    'help/ai-assistant', 'help/ideas', 'help/credit-application',
+    'help/morning-review', 'help/ai-connections', 'help/switch-from-another-dms', 'help/release-notes']})
 ROOT_ICONS = {prefix + name: content_type for prefix in ['', 'marketing/'] for name, content_type in [
     ('favicon.ico', 'image/x-icon'), ('favicon.svg', 'image/svg+xml'), ('apple-touch-icon.png', 'image/png')]}
 # PWA shell files (#206) served from the app root only; mirrors ops/releases/marketing.mjs.

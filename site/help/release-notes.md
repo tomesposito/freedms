@@ -16,6 +16,7 @@
 ## December 2026
 
 ### New
+- Three new guides show how to [review your lot, sales and leads each morning](morning-review.html), [connect an AI app and manage its access](ai-connections.html) and [switch from another DMS and check your import totals](switch-from-another-dms.html).
 - Three new guides show how to [ask the AI assistant to find or update a record](ai-assistant.html), [submit an idea and check its status](ideas.html) and [record a credit application and a manual decision on a deal](credit-application.html).
 - A new guide shows how to [find past customers who may be ready to trade](equity-mining.html), read the counts and worklist, and draft outreach you send yourself.
 - Three new guides show how to [set up F&I products and present them on a deal](fi-products.html), [find a document from a deal](documents.html) and [work a deal's compliance checklist and read the compliance log](compliance.html).
