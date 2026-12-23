@@ -432,6 +432,9 @@ test('help ships as navigable static pages with a combined search index', () => 
       'morning-review': 'Morning review',
       'ai-connections': 'AI assistant',
       'switch-from-another-dms': 'Getting started',
+      'vehicle-feeds': 'Add inventory',
+      'listing-descriptions': 'Add inventory',
+      'lot-analytics': 'Morning review',
     };
     for (const [slug, group] of Object.entries(journeys)) {
       const href = `/help/${slug}.html`;

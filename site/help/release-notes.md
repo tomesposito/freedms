@@ -16,6 +16,7 @@
 ## December 2026
 
 ### New
+- Learn how to [share inventory with listing services and your website provider](vehicle-feeds.html), [write and review vehicle descriptions](listing-descriptions.html) and [use Lot Analytics to check prices and see how long cars take to get ready](lot-analytics.html).
 - Three new guides show how to [review your lot, sales and leads each morning](morning-review.html), [connect an AI app and manage its access](ai-connections.html) and [switch from another DMS and check your import totals](switch-from-another-dms.html).
 - Three new guides show how to [ask the AI assistant to find or update a record](ai-assistant.html), [submit an idea and check its status](ideas.html) and [record a credit application and a manual decision on a deal](credit-application.html).
 - A new guide shows how to [find past customers who may be ready to trade](equity-mining.html), read the counts and worklist, and draft outreach you send yourself.

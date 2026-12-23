@@ -2,8 +2,8 @@ import {readFileSync, readdirSync} from 'node:fs';
 
 const groups = new Map([
   ['Getting started', 'Set up your store or switch from another DMS.'],
-  ['Morning review', 'Check the lot, sales and leads before you open.'],
-  ['Add inventory', 'Stock, price and photograph your lot.'],
+  ['Morning review', 'Review leads, aging inventory, prices and sales.'],
+  ['Add inventory', 'Stock, price, photograph and list your vehicles.'],
   ['Work a lead', 'Follow up from first contact to sale.'],
   ['Pencil a deal', 'Compare offers and record credit applications.'],
   ['Print/export the deal jacket', 'Prepare the paperwork for a sale.'],
