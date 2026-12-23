@@ -122,6 +122,8 @@ Resources:
                   - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/marketing/help/vehicle-feeds.html'
                   - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/marketing/help/listing-descriptions.html'
                   - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/marketing/help/lot-analytics.html'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/marketing/help/working-offline.html'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/marketing/help/photo-edits.html'
                   - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/marketing/help/release-notes.html'
                   - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/marketing/help/search-index.json'
                   - !Sub 'arn:${AWS::Partition}:s3:::${FrontendBucket}/favicon.ico'

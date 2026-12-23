@@ -16,6 +16,7 @@
 ## December 2026
 
 ### New
+- Two new guides show how to [save leads, notes and photos offline and check what’s waiting to sync](working-offline.html) and [review photo edits and choose a cover for a vehicle](photo-edits.html).
 - Learn how to [share inventory with listing services and your website provider](vehicle-feeds.html), [write and review vehicle descriptions](listing-descriptions.html) and [use Lot Analytics to check prices and see how long cars take to get ready](lot-analytics.html).
 - Three new guides show how to [review your lot, sales and leads each morning](morning-review.html), [connect an AI app and manage its access](ai-connections.html) and [switch from another DMS and check your import totals](switch-from-another-dms.html).
 - Three new guides show how to [ask the AI assistant to find or update a record](ai-assistant.html), [submit an idea and check its status](ideas.html) and [record a credit application and a manual decision on a deal](credit-application.html).
