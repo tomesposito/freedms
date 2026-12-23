@@ -8,7 +8,8 @@ export const marketingPages = [...staticPages,
   'help/index.html', 'help/getting-started.html', 'help/add-inventory.html', 'help/work-a-lead.html', 'help/pencil-a-deal.html',
   'help/deal-jacket.html', 'help/invite-your-team.html', 'help/ai-credits.html',
   'help/account-security.html', 'help/workspace-settings.html', 'help/website-settings.html',
-  'help/reconditioning.html', 'help/service-and-parts.html', 'help/reports-and-accounting.html', 'help/equity-mining.html', 'help/fi-products.html', 'help/documents.html', 'help/compliance.html', 'help/release-notes.html'];
+  'help/reconditioning.html', 'help/service-and-parts.html', 'help/reports-and-accounting.html', 'help/equity-mining.html', 'help/fi-products.html', 'help/documents.html', 'help/compliance.html',
+  'help/ai-assistant.html', 'help/ideas.html', 'help/credit-application.html', 'help/release-notes.html'];
 export const marketingDocuments = ['help/search-index.json', 'robots.txt', 'sitemap.xml', 'llms.txt', ...marketingPages.filter(page => page !== 'index.html')];
 export const rootIcons = ['favicon.ico', 'favicon.svg', 'apple-touch-icon.png'];
 // PWA shell files (#206) served from the app root, next to the root icons.

@@ -16,6 +16,7 @@
 ## December 2026
 
 ### New
+- Three new guides show how to [ask the AI assistant to find or update a record](ai-assistant.html), [submit an idea and check its status](ideas.html) and [record a credit application and a manual decision on a deal](credit-application.html).
 - A new guide shows how to [find past customers who may be ready to trade](equity-mining.html), read the counts and worklist, and draft outreach you send yourself.
 - Three new guides show how to [set up F&I products and present them on a deal](fi-products.html), [find a document from a deal](documents.html) and [work a deal's compliance checklist and read the compliance log](compliance.html).
 - Three new guides show how to [track reconditioning steps and costs](reconditioning.html), [schedule service, sell parts and record purchase orders](service-and-parts.html) and [run reports, post payments and reconcile bank statements](reports-and-accounting.html).

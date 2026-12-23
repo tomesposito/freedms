@@ -4,9 +4,10 @@ const groups = new Map([
   ['Getting started', 'Set up your store and stock your first car.'],
   ['Add inventory', 'Stock, price and photograph your lot.'],
   ['Work a lead', 'Follow up from first contact to sale.'],
-  ['Pencil a deal', 'Build and compare offers.'],
+  ['Pencil a deal', 'Compare offers and record credit applications.'],
   ['Print/export the deal jacket', 'Prepare the paperwork for a sale.'],
   ['Invite your team', 'Give teammates access to your store.'],
+  ['AI assistant', 'Find records and make changes with the assistant.'],
   ['AI credits and billing', 'Check costs and manage credits.'],
   ['Billing, accounts, and settings', 'Manage your plan, account and store.'],
   ['Reconditioning', 'Track work and costs until a car is ready to sell.'],
@@ -14,6 +15,7 @@ const groups = new Map([
   ['Reports and accounting', 'Run reports, post payments and reconcile bank statements.'],
   ['F&I products', 'Set up the products you offer on a deal.'],
   ['Documents', 'Find the paperwork attached to your deals.'],
+  ['Ideas', 'Suggest a change and follow its progress.'],
   ['Compliance', 'Record the checks your store runs on a deal.'],
 ]);
 
