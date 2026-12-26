@@ -35,12 +35,15 @@ export const assistantFailure = () => new ApiError(502, 'ASSISTANT_PROVIDER_FAIL
 // "<parameter:name>" — are not rejected.
 const leakedToolMarkup = /<\/?(?:tool_call|function|parameter|invoke)(?=[\s=>/]|$)|<\|tool_call\|>/;
 /** The user-facing text of a no-tool-call assistant message, or undefined when
- * the message carries none: whitespace-only text, no text blocks, or leaked
+ * the message carries none: whitespace-only text, a lone pronoun, or leaked
  * tool-call markup. Callers must reject an undefined final answer before
  * delivering or charging for it; token telemetry is unaffected. */
 export function assistantFinalText(message: AssistantMessage): string | undefined {
   const text = message.content?.map(block => block.text ?? '').join('\n') ?? '';
-  return text.trim() && !leakedToolMarkup.test(text) ? text : undefined;
+  // #371: an end_turn containing only "I" was charged as an answer.
+  // A length cutoff would also discard legitimate counts such as "0".
+  const trimmed = text.trim();
+  return trimmed && trimmed !== 'I' && !leakedToolMarkup.test(text) ? text : undefined;
 }
 export const assistantConfiguredForTask = (provider: AssistantProvider | undefined, task?: AssistantConverseOptions['task']): provider is AssistantProvider =>
   provider?.configuredForTask ? provider.configuredForTask(task) : !!provider?.configured;

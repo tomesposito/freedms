@@ -199,7 +199,7 @@ test('provider rejects empty and tool-markup final answers but keeps the turn us
   // The two invalid shapes observed live on 2026-12-05 (docs/evaluations/
   // 2026-12-05-ergo/nemotron.json): a whitespace-only reply and a fragment of
   // tool-call markup returned as text with no structured tool call.
-  for (const text of ['  \n\t ', '\n  }\n</parameter>\n</function>\n</tool_call>', 'Let me check.\n<tool_call><function=search_vehicles>']) {
+  for (const text of ['  \n\t ', 'I', '\n  }\n</parameter>\n</function>\n</tool_call>', 'Let me check.\n<tool_call><function=search_vehicles>']) {
     const provider = new BedrockAssistantProvider('nvidia.nemotron-super-3-120b', {send: async () => ({$metadata: {}, stopReason: 'end_turn',
       usage: {inputTokens: 7, outputTokens: 3, totalTokens: 10}, metrics: {latencyMs: 1}, output: {message: reply(text)}})});
     await assert.rejects(provider.converse(user, assistantToolSpecs),

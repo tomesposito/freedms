@@ -382,8 +382,8 @@ test('assistant never exposes an unpaid no-tool answer when the pool is exhauste
   // empty pool the turn stops at the entitlement gate instead of answering free.
   assert.equal((await s.chat()).error.code, 'ASSISTANT_CREDITS_EXHAUSTED');
 });
-test('assistant rejects empty and tool-markup final answers before the answer charge, keeping usage telemetry (#257)', async () => {
-  for (const text of ['  \n ', '\n  }\n</parameter>\n</function>\n</tool_call>']) {
+test('assistant rejects empty, fragment and tool-markup answers before charging, keeping usage telemetry (#257, #371)', async () => {
+  for (const text of ['  \n ', ' I\n', '\n  }\n</parameter>\n</function>\n</tool_call>']) {
     const s = await setup(new Fake([{role: 'assistant', content: [{text}]}])); await s.plan();
     const result = await s.chat();
     assert.equal(result.status, 502); assert.equal(result.error.code, 'ASSISTANT_PROVIDER_FAILED');
@@ -396,6 +396,11 @@ test('assistant rejects empty and tool-markup final answers before the answer ch
     assert.equal(rows.reduce((sum, row) => sum + row.outputTokens, 0), 5);
     assert.equal((await s.billing.pool(s.actor)).balanceCredits, 75);
   }
+});
+test('a single numeric count remains a valid assistant answer (#371)', async () => {
+  const s = await setup(new Fake([{role: 'assistant', content: [{text: '0'}]}])); await s.plan();
+  assert.equal((await s.chat()).status, 200);
+  assert.equal((await s.billing.pool(s.actor)).balanceCredits, 74);
 });
 test('assistant provider-rejected final answers keep Bedrock usage telemetry and settle no answer charge (#257)', async () => {
   // The real Bedrock provider rejects these responses inside converse, after
