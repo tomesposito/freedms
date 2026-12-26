@@ -23,6 +23,8 @@ export interface AssistantBillingLink {
   purchase?: {id: string; tier: AssistantPlan['tier']; userIds: string[]; expiresAt: number};
   seatChange?: {id: string; userIds: string[]; tier?: AssistantPlan['tier']; requestedAt: string};
 }
+// An imported pointer must remain payable after its cycle leaves the discovery window.
+export type PendingAssistantRefund = AssistantLedgerEntry & {legacyFunding?: AssistantLedgerEntry['funding']};
 export interface StripeCommit {eventId: string; paymentId?: string; plan: AssistantPlan; cycle?: AssistantCycle; previousCycle?: {id: string; version: number}; event: OutboxEvent}
 export interface FacebookFeedPointer { tenantId: string; runId: string; createdAt: string; fingerprint: string }
 /** An instance is permanently bound to ONE tenant; no method accepts an alternate tenant. */
@@ -41,12 +43,13 @@ export interface TenantRepository {
   assistantCycle(cycleStart: string): Promise<AssistantCycle | undefined>;
   saveAssistantCycle(record: AssistantCycle, expectedVersion: number): Promise<void>;
   /** Atomically publish a completed turn and advance the cycle version; stale snapshots fail closed. */
-  commitAssistantLedger(entries: AssistantLedgerEntry[], cycle: AssistantCycle, planVersion: number): Promise<void>;
+  commitAssistantLedger(entries: AssistantLedgerEntry[], cycle: AssistantCycle, planVersion: number, legacyRefund?: boolean): Promise<void>;
   appendAssistantLedger(entry: AssistantLedgerEntry, failedConfirmation?: boolean): Promise<void>;
   pendingAssistantReservations(): Promise<AssistantLedgerEntry[]>;
   confirmAssistantDelivery(id: string): Promise<void>;
   clearAssistantReservation(id: string): Promise<void>;
-  pendingAssistantRefunds(): Promise<AssistantLedgerEntry[]>;
+  importPendingAssistantRefund(marker: PendingAssistantRefund): Promise<boolean>;
+  pendingAssistantRefunds(): Promise<PendingAssistantRefund[]>;
   assistantBalances(cycle: AssistantCycle): Promise<import('./assistant-settlement.js').AssistantBalances>;
   /** Singleton entries and the first entry of an immutable turn batch are keyed by id. */
   assistantLedgerEntry(start: string, id: string): Promise<AssistantLedgerEntry | undefined>;

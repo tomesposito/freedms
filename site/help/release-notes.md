@@ -1,3 +1,8 @@
+## December 26, 2026
+
+### Fixed
+- If a website chat refund was still pending before an update, your next website chat now returns the credit automatically.
+
 ## December 18, 2026
 
 ### New

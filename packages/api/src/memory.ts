@@ -283,6 +283,15 @@ export class MemoryRepositories implements RepositoryFactory {
         if (s.pendingRefunds.has(id + '-refund-pending') || !s.pendingReservations.delete(requireId(id))) throw conflict();
       },
       clearAssistantReservation: async id => { s.pendingReservations.delete(requireId(id)); },
+      importPendingAssistantRefund: async marker => {
+        assertAssistantLedger(tenantId, marker);
+        if (marker.action !== 'website-chat-answer-refund-pending' || !marker.id.endsWith('-refund-pending')) return false;
+        const stored = s.assistantLedger.get(requireId(marker.id));
+        if (stored?.cycleStart !== requireCycleStart(marker.cycleStart) || stored.action !== 'website-chat-answer-refund-pending' ||
+            s.assistantLedger.has(marker.id.slice(0, -'-pending'.length))) return false;
+        if (!s.pendingRefunds.has(marker.id)) s.pendingRefunds.set(marker.id, structuredClone(marker));
+        return true;
+      },
       pendingAssistantRefunds: async () => structuredClone([...s.pendingRefunds.values()]),
       assistantLedger: async start => structuredClone([...s.assistantLedger.values()].filter(row => row.cycleStart === start)),
       mcpGrants: async () => structuredClone([...s.mcpGrants.values()]),

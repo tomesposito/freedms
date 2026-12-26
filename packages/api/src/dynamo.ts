@@ -935,7 +935,7 @@ export class DynamoRepositories implements RepositoryFactory {
         const row = await get<LedgerRow>(`ASSISTANTLEDGER#${requireCycleStart(start)}#${requireId(id)}`);
         return row && ledgerEntries(row).find(entry => entry.id === id);
       },
-      commitAssistantLedger: async (entries, cycle, planVersion) => {
+      commitAssistantLedger: async (entries, cycle, planVersion, legacyRefund) => {
         assertAssistantCommit(tenantId, entries, cycle);
         for (const entry of entries) requireId(entry.id);
         const plan = await get<AssistantPlan>('ASSISTANTPLAN');
@@ -956,6 +956,9 @@ export class DynamoRepositories implements RepositoryFactory {
           spendingPut(cycle.cycleStart, addSpending(spent, cycle.cycleStart, rows), version),
           ...rows.filter(row => row.action === 'website-chat-answer' && row.actionClass === 'answer')
             .map(row => put(`ASSISTANTRESERVATION#${row.id}`, row)),
+          // Unlike memory's global ledger ids, Dynamo keys refunds by receiving cycle.
+          // Fence stale imports even after a renewal moves the refund to a different ledger.
+          ...(legacyRefund ? [put(`ASSISTANTREFUNDED#${entries[0].id}`, {cycleStart: cycle.cycleStart})] : []),
           // Only one cycle can consume this tenant-wide marker, even across renewals.
           ...rows.filter(row => row.reservationId).flatMap(row => [
             {Delete: {TableName: this.table, Key: key(`ASSISTANTREFUND#${row.id}-pending`), ConditionExpression: 'attribute_exists(PK)'}},
@@ -991,6 +994,27 @@ export class DynamoRepositories implements RepositoryFactory {
         {ConditionCheck: {TableName: this.table, Key: key(`ASSISTANTREFUND#${id}-refund-pending`), ConditionExpression: 'attribute_not_exists(PK)'}},
       ]),
       clearAssistantReservation: id => transact([{Delete: {TableName: this.table, Key: key(`ASSISTANTRESERVATION#${requireId(id)}`)}}]),
+      importPendingAssistantRefund: async marker => {
+        assertAssistantLedger(tenantId, marker);
+        if (marker.action !== 'website-chat-answer-refund-pending' || !marker.id.endsWith('-refund-pending')) return false;
+        const ledger = `ASSISTANTLEDGER#${requireCycleStart(marker.cycleStart)}#${requireId(marker.id)}`;
+        const pointer = `ASSISTANTREFUND#${marker.id}`;
+        try {
+          await transact([
+            {ConditionCheck: {TableName: this.table, Key: key(ledger), ConditionExpression: 'attribute_exists(PK)'}},
+            {ConditionCheck: {TableName: this.table, Key: key(ledger.slice(0, -'-pending'.length)), ConditionExpression: 'attribute_not_exists(PK)'}},
+            {ConditionCheck: {TableName: this.table, Key: key(`ASSISTANTREFUNDED#${marker.id.slice(0, -'-pending'.length)}`),
+              ConditionExpression: 'attribute_not_exists(PK)'}},
+            put(pointer, marker),
+          ]);
+          return true;
+        } catch (error) {
+          if (!(error instanceof ApiError && error.code === 'CONFLICT')) throw error;
+          const existing = await get<AssistantLedgerEntry>(pointer);
+          return existing?.id === marker.id && existing.cycleStart === marker.cycleStart &&
+            (await get<AssistantLedgerEntry>(ledger))?.id === marker.id;
+        }
+      },
       pendingAssistantRefunds: () => listRows<AssistantLedgerEntry>('ASSISTANTREFUND#'),
       assistantLedger: async start => (await listRows<LedgerRow>(`ASSISTANTLEDGER#${requireCycleStart(start)}#`)).flatMap(ledgerEntries),
       ideas: () => listRows<Idea>('IDEA#'),
