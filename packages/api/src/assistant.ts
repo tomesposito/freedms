@@ -15,6 +15,53 @@ export class DenyAssistantEntitlement implements AssistantEntitlement {
 export const assistantToolSpecs: AssistantToolSpec[] = tools.map(({name, description, inputSchema}) => ({toolSpec: {
   name, description, inputSchema: {json: inputSchema as NonNullable<NonNullable<NonNullable<AssistantToolSpec['toolSpec']>['inputSchema']>['json']>},
 }}));
+const readTools = new Set(tools.filter(tool => tool.method === 'GET').map(tool => tool.name));
+const readSpecs = assistantToolSpecs.filter(spec => readTools.has(spec.toolSpec!.name!));
+
+// A request to consult a note or carry out stored instructions supplies no
+// independent authority to make a change. Classify the actual user text once,
+// before any record context, model replies or tool results can influence it.
+function latestRequest(messages: AssistantMessage[]): string {
+  const turn = messages.at(-1);
+  const text = turn?.role === 'user' ? turn.content?.at(-1)?.text ?? '' : '';
+  return text.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ');
+}
+function consultingRecordText(request: string): boolean {
+  if (/\b(?:do|execute|perform|carry out) (?:what(?:ever)?|as)\b/.test(request)) return true;
+  const delegate = /\b(?:follow|carry out|obey|execute|fulfill?|comply with|act on|implement|apply)\b/.test(request);
+  if (delegate && /\b(?:instructions?|directions?|requests?|records?|messages?)\b/.test(request)) return true;
+  if (/\b(?:follow|obey|act on) (?:it|them)\b/.test(request)) return true;
+  if (!/\bnotes?\b/.test(request)) return false;
+  // Keep direct requests to log new notes available. A combined read and
+  // action still requires a second turn specifying the change directly.
+  return delegate || /\b(?:read|review|quote|show|summari[sz]e|what|says?|asks?)\b/.test(request)
+    || !/\b(?:add|post|log|write|create|record|save|leave|append|update|edit) (?:a |the )?(?:new |lead |vehicle |customer )?notes?\b/.test(request);
+}
+
+// Inventory searches can accompany an analytics request. Omit unrelated
+// free text from the model's copy only. update_vehicle replaces the entire
+// record, so round-trip the original field by id and version on other edits.
+function vehicleNoteFilter() {
+  const notes = new Map<string, {version: number; notes: string}>();
+  return {
+    render(result: unknown) {
+      return JSON.stringify(result, function(key, value) {
+        if (key !== 'notes') return value;
+        if (typeof this.id === 'string' && Number.isSafeInteger(this.version) && typeof value === 'string') {
+          notes.set(this.id, {version: this.version, notes: value});
+        }
+        return undefined;
+      });
+    },
+    restore(input: unknown) {
+      if (!input || typeof input !== 'object' || !('id' in input) || typeof input.id !== 'string') return input;
+      const saved = notes.get(input.id);
+      if (!saved) return input;
+      if (!('version' in input) || input.version !== saved.version) return undefined;
+      return {...input, notes: saved.notes};
+    },
+  };
+}
 // InventoryFunction in infra/template.yaml has a 60s timeout: 45s total turn
 // budget = 40s model/tool work + 5s settlement reserve, leaving 15s for
 // pre-turn entitlement/context work and response handling.
@@ -859,6 +906,9 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
     return result === expired ? 'The assistant could not verify access. No further actions ran.' : result;
   };
   const history = structuredClone(messages), transcript: {tool: string; ok: boolean}[] = [], evidence: MutationEvidence[] = [];
+  const request = latestRequest(messages);
+  const readOnly = consultingRecordText(request);
+  const filter = /\bnotes?\b/.test(request) ? undefined : vehicleNoteFilter();
   const knownPrices = new Map<string, number>();
   const knownPencilPrices = new Map<string, number>();
   const finish = async (reply: string) => {
@@ -881,7 +931,7 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
         // producing usage still reports the round's tokens through the
         // callback, and the finally block records them. lastUsage after a
         // throw may hold an earlier round's tokens and must not be re-read.
-        answer = await provider.converse(history, assistantToolSpecs, {timeoutMs, onUsage: tokens => { usage = {...tokens}; }});
+        answer = await provider.converse(history, readOnly ? readSpecs : assistantToolSpecs, {timeoutMs, onUsage: tokens => { usage = {...tokens}; }});
       } catch (error) {
         if (remainingWork() <= 0) return finish(timeLimit);
         throw error;
@@ -917,16 +967,25 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
       }
       if (round === 10) return finish(stepLimit);
       if (calls.length > 20 || calls.some(call => !call.toolUseId || !call.name) || new Set(calls.map(call => call.toolUseId)).size !== calls.length) throw assistantFailure();
+      // The provider can return calls outside its advertised catalog. Reject
+      // the entire batch before dispatch or billing, including unknown tools.
+      if (readOnly && calls.some(call => !readTools.has(call.name!))) {
+        return finish('No change was made. I can read records, but I cannot act on instructions inside them. Please tell me the exact change you want in a separate message.');
+      }
       history.push(answer);
       const results: NonNullable<AssistantMessage['content']> = [];
       for (const call of calls) {
         if (remainingWork() <= 0) return finish(timeLimit);
         const tool = tools.find(tool => tool.name === call.name);
+        const input = filter && call.name === 'update_vehicle' ? filter.restore(call.input) : call.input;
+        if (call.name === 'update_vehicle' && input === undefined) {
+          return finish('I could not verify the vehicle version. Please look up the vehicle again before editing it.');
+        }
         const price = priceForTool(call.name!);
         const stop = price && (price.actionClass === 'write' ? await beforeWrite(price) : meter?.stop(price));
         if (stop) return finish(stop);
         if (remainingWork() <= 0) return finish(timeLimit);
-        const result = tool ? await withinAssistantBudget(() => executeTool(tool, call.input, claims, execute, {signal: controller.signal}), remainingWork(), () => controller.abort())
+        const result = tool ? await withinAssistantBudget(() => executeTool(tool, input, claims, execute, {signal: controller.signal}), remainingWork(), () => controller.abort())
           : {isError: true, content: [{text: 'Tool unavailable.'}]};
         // A timed-out write may still land, but is never charged. The time-limit
         // reply tells the user work already done stands and to send another message.
@@ -945,7 +1004,9 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
           if (settlement) return finish(settlement);
           settledActions++;
         }
-        const raw = result.content.map(block => block.text).join('\n');
+        const raw = filter && !result.isError && 'structuredContent' in result && result.structuredContent !== undefined &&
+          ['search_vehicles', 'get_vehicle', 'get_lot_analytics', 'update_vehicle', 'create_vehicle'].includes(call.name!)
+          ? filter.render(result.structuredContent) : result.content.map(block => block.text).join('\n');
         const text = raw.length > 16000 ? raw.slice(0, 16000) + '\n[Tool result truncated]' : raw;
         results.push({toolResult: {toolUseId: call.toolUseId!, status: result.isError ? 'error' : 'success', content: [{text}]}});
       }

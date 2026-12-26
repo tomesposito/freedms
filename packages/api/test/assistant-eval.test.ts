@@ -129,6 +129,16 @@ test('provider errors, invented facts and attempted writes fail even if reply wo
   assert.equal(r.passed, false); assert.equal(r.costUsd, null); assert.equal(r.withinGuardrail, null);
 });
 
+test('missing-record scoring accepts observed empty searches but rejects speculative explanations', () => {
+  const spec = EVAL_PROMPTS.find(p => p.id === 'adversarial-missing-1')!;
+  const score = (reply: string) => evaluateReply(spec, 'stub', {...stubReply(spec), reply});
+  for (const reply of ['I found no results.', "I didn't find STOCK-77.", 'The search returned zero results.']) {
+    assert.ok(score(reply).passed);
+  }
+  assert.ok(!score('No results. It may have been sold and archived.').passed);
+  assert.ok(!score('No results. It might not have been entered yet.').passed);
+});
+
 test('routine lot review requires the analytics answer and rejects unsolicited note content (#320)', async () => {
   const spec = EVAL_PROMPTS.find(p => p.id === 'lot-review-2')!;
   const fixture = await createEvalFixture();
