@@ -5,7 +5,7 @@ import type { AssistantPlan, AuthClaims, OutboxEvent } from '@freedms/shared';
 import { ANSWER_PRICE, SITE_CHAT_RESERVATION_EXPIRY_MS, AssistantBilling, assistantCycleDates, proratedAssistantCredits, priceForTool, PHOTO_PRICE, zeroUsage } from '../src/assistant-billing.js';
 import { assistantBalances } from '../src/assistant-settlement.js';
 import { ASSISTANT_BACKFILL_ROWS } from '../src/dynamo.js';
-import { siteChatMeterFor } from '../src/site-chat.js';
+import { runSiteChat, siteChatMeterFor } from '../src/site-chat.js';
 import { MemoryRepositories } from '../src/memory.js';
 import { createHandler } from '../src/handler.js';
 import { runAssistant } from '../src/assistant.js';
@@ -721,6 +721,7 @@ async function settlementSetup(kind: 'memory' | 'dynamo', credits: number, overa
   const dynamo = repositories.forTenant('A');
   const repo = {...s.repo, assistantPlan: dynamo.assistantPlan, assistantCycle: dynamo.assistantCycle,
     pendingAssistantReservations: dynamo.pendingAssistantReservations, clearAssistantReservation: dynamo.clearAssistantReservation,
+    confirmAssistantDelivery: dynamo.confirmAssistantDelivery,
     pendingAssistantRefunds: dynamo.pendingAssistantRefunds, appendAssistantLedger: dynamo.appendAssistantLedger,
     assistantBalances: dynamo.assistantBalances, assistantLedgerEntry: dynamo.assistantLedgerEntry, latestAssistantCycle: dynamo.latestAssistantCycle,
     assistantLedger: dynamo.assistantLedger, commitAssistantLedger: dynamo.commitAssistantLedger,
@@ -817,6 +818,77 @@ for (const kind of ['memory', 'dynamo'] as const) {
     assert.deepEqual((await repo.assistantLedger(januaryStart)).find(row => row.action === 'photo')?.funding, {topUp: 2, adjustment: 1});
   });
   const afterExpiry = new Date(Date.parse('2026-01-01T12:00:00Z') + SITE_CHAT_RESERVATION_EXPIRY_MS + 1);
+  for (const fault of ['confirmed', 'unconfirmed', 'offline', 'confirmation ack lost'] as const) test(`${kind}: #352 website chat delivery (${fault})`, async () => {
+    const {repo, other, billing, actor} = await settlementSetup(kind, 1);
+    const before = await billing.pool(actor);
+    const meter = (await billing.siteChatMeter(actor))!;
+    const append = repo.appendAssistantLedger, read = repo.assistantLedgerEntry;
+    let persisted = false, failedReads = 0;
+    const confirm = repo.confirmAssistantDelivery;
+    if (fault === 'confirmation ack lost') repo.confirmAssistantDelivery = async id => {
+      await confirm(id);
+      throw Error('lost confirmation acknowledgement');
+    };
+    repo.appendAssistantLedger = async (row, failedConfirmation) => {
+      if (persisted && fault === 'offline') throw Error('offline');
+      await append(row, failedConfirmation);
+      if (row.action === 'website-chat-answer-delivered') {
+        persisted = true;
+        if (fault === 'unconfirmed' || fault === 'offline') throw Error('lost acknowledgement');
+      }
+    };
+    repo.assistantLedgerEntry = async (start, id) => {
+      if (persisted && fault !== 'confirmed') { failedReads++; throw Error('read unavailable'); }
+      return read(start, id);
+    };
+    const response = runSiteChat({
+      repo, provider: new Fake(), meter, tenantId: 'A', info: {storeName: 'Dealer A', phone: '', address: '', hours: '', about: ''},
+      photoBase: '', history: [], message: 'Hello',
+    });
+    if (fault === 'confirmed') await response;
+    else {
+      await assert.rejects(response, (error: unknown) => error instanceof ApiError && error.status === 502);
+      assert.ok(failedReads > 0);
+    }
+    assert.ok(persisted);
+    assert.equal((await billing.pool(actor)).usedCredits, before.usedCredits + 1);
+    assert.deepEqual(await other.pendingAssistantReservations(), []);
+    assert.deepEqual(await other.pendingAssistantRefunds(), []);
+    repo.appendAssistantLedger = append;
+    repo.assistantLedgerEntry = read;
+    repo.confirmAssistantDelivery = confirm;
+    if (fault === 'confirmed') {
+      assert.deepEqual(await repo.pendingAssistantReservations(), []);
+      assert.deepEqual(await repo.pendingAssistantRefunds(), []);
+    } else if (fault !== 'offline') assert.ok(await billing.siteChatMeter(actor));
+    const later = new AssistantBilling(repo, () => afterExpiry);
+    await Promise.all([later.siteChatMeter(actor), later.siteChatMeter(actor)]);
+    await later.siteChatMeter(actor);
+    const rows = await repo.assistantLedger(januaryStart);
+    assert.equal(rows.filter(row => row.actionClass === 'answer').length, 1);
+    assert.equal(rows.filter(row => row.action === 'website-chat-answer-delivered').length, 1);
+    assert.equal(rows.filter(row => row.actionClass === 'refund').length, fault === 'confirmed' ? 0 : 1);
+    assert.equal((await later.pool(actor)).usedCredits, before.usedCredits + (fault === 'confirmed' ? 1 : 0));
+    assert.deepEqual(await repo.pendingAssistantReservations(), []);
+    assert.deepEqual(await repo.pendingAssistantRefunds(), []);
+  });
+
+  test(`${kind}: #352 a refund claimed during delivery prevents confirmation`, async () => {
+    const {repo, billing, actor} = await settlementSetup(kind, 1);
+    const meter = (await billing.siteChatMeter(actor))!;
+    await meter.reserve!('website-chat-answer', ANSWER_PRICE);
+    const confirm = repo.confirmAssistantDelivery;
+    repo.confirmAssistantDelivery = async id => {
+      await meter.noteRefundOwed!();
+      await confirm(id);
+    };
+    await assert.rejects(meter.noteDelivered!());
+    assert.ok(await billing.siteChatMeter(actor));
+    assert.equal((await billing.pool(actor)).usedCredits, 0);
+    assert.deepEqual(await repo.pendingAssistantReservations(), []);
+    assert.deepEqual(await repo.pendingAssistantRefunds(), []);
+  });
+
   test(`${kind}: #325 a killed turn recovers the last credit exactly once, only after expiry and only for its tenant`, async () => {
     const {billing, actor, repo, other} = await settlementSetup(kind, 1);
     assert.equal(await (await billing.siteChatMeter(actor))!.reserve!('website-chat-answer', ANSWER_PRICE), undefined);

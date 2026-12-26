@@ -44,7 +44,7 @@ export interface AssistantMeter {
   beforeWrite(price: {credits: number}): Promise<string | undefined>;
   reserve?(action: string, price: {actionClass: 'answer'; credits: number}): Promise<string | undefined>;
   releaseReservation?(): Promise<void>;
-  noteDelivered?(): Promise<void>;
+  noteDelivered?(signal?: AbortSignal): Promise<void>;
   noteRefundOwed?(): Promise<void>;
   charge(action: string, price: Pick<AssistantLedgerEntry, 'actionClass' | 'credits'>, usage?: AssistantTokenUsage, photoBackgroundUsage?: PhotoBackgroundUsage, entryId?: string): Promise<string | undefined>;
   recordUsage?(usage: AssistantTokenUsage, photoBackgroundUsage?: PhotoBackgroundUsage): Promise<void>;
@@ -179,7 +179,7 @@ export class AssistantBilling implements AssistantEntitlement {
     return (await this.ensureCycle(plan)).cycleStart;
   }
   private async reservationHistory(start: string, id: string) {
-    const rows = await Promise.all([id, id + '-refund', id + '-delivered'].map(key =>
+    const rows = await Promise.all([id, id + '-refund'].map(key =>
       this.repository.assistantLedgerEntry(start, key)));
     return new Map(rows.flatMap(row => row ? [[row.id, row] as const] : []));
   }
@@ -188,7 +188,6 @@ export class AssistantBilling implements AssistantEntitlement {
     original: Map<string, AssistantLedgerEntry>): Promise<boolean> {
     const id = reservationId + '-refund';
     if (original.has(id)) return true;
-    if (original.has(reservationId + '-delivered')) return false;
     const reservation = original.get(reservationId);
     if (!reservation?.funding || reservation.actionClass !== 'answer') return false;
     const {topUp, adjustment} = reservation.funding;
@@ -201,13 +200,13 @@ export class AssistantBilling implements AssistantEntitlement {
   }
   // #324: only a resolved atomic append or a positive read-back confirms the
   // marker. A duplicate can mean an earlier attempt lost its acknowledgement.
-  private async appendReservationMarker(entry: AssistantLedgerEntry, outcome: 'refund-pending' | 'delivered'): Promise<boolean> {
+  private async appendReservationMarker(entry: AssistantLedgerEntry, outcome: 'refund-pending' | 'delivered', failedConfirmation = false): Promise<boolean> {
     const id = entry.id + '-' + outcome;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         await this.repository.appendAssistantLedger({id, tenantId: entry.tenantId, actorId: entry.actorId,
           action: 'website-chat-answer-' + outcome, actionClass: 'usage', credits: 0, ...zeroUsage,
-          cycleStart: entry.cycleStart, createdAt: this.now().toISOString()});
+          cycleStart: entry.cycleStart, createdAt: this.now().toISOString()}, failedConfirmation);
         return true;
       } catch {
         if (outcome === 'refund-pending') {
@@ -233,7 +232,7 @@ export class AssistantBilling implements AssistantEntitlement {
       if (Date.parse(entry.createdAt) >= cutoff || owed.has(id)) continue;
       const original = await this.reservationHistory(cycleStart, id).catch(() => undefined);
       if (!original) continue;
-      if (original.has(id + '-refund') || original.has(id + '-delivered')) {
+      if (original.has(id + '-refund')) {
         await this.repository.clearAssistantReservation(id);
       } else if (original.has(id) && await this.appendReservationMarker(entry, 'refund-pending')) {
         await this.settleRefund(actor, id, cycleStart, current, original);
@@ -290,6 +289,7 @@ export class AssistantBilling implements AssistantEntitlement {
     let reserving = false;
     let releasing: Promise<void> | undefined;
     let markerWritten = false;
+    let failedConfirmation = false;
     const entryFor = (action: string, price: Pick<AssistantLedgerEntry, 'actionClass' | 'credits'>,
       usage = zeroUsage, photoBackgroundUsage?: PhotoBackgroundUsage, entryId?: string): AssistantLedgerEntry => ({
       id: entryId ?? randomUUID(), tenantId: actor.tenantId, actorId: actor.userId, action, ...price, ...usage,
@@ -301,7 +301,7 @@ export class AssistantBilling implements AssistantEntitlement {
       return true;
     };
     const ensureMarker = async () => {
-      if (reservation && !markerWritten) markerWritten = await this.appendReservationMarker(reservation, 'refund-pending');
+      if (reservation && !markerWritten) markerWritten = await this.appendReservationMarker(reservation, 'refund-pending', failedConfirmation);
     };
     const withheld = 'The assistant could not settle the answer charge. The answer has been withheld.';
     const meter: AssistantMeter = {
@@ -332,12 +332,26 @@ export class AssistantBilling implements AssistantEntitlement {
           if (!await commit(entry)) return withheld;
           reservation = entry;
           markerWritten = false;
+          failedConfirmation = false;
         } finally { reserving = false; }
       },
-      noteDelivered: async () => {
-        if (!reservation) return;
-        if (!await this.appendReservationMarker(reservation, 'delivered')) throw new Error('Unconfirmed chat delivery');
-        reservation = undefined;
+      noteDelivered: async signal => {
+        const entry = reservation;
+        if (!entry) return;
+        // #352: the delivery append is provisional. Keep expiry recovery live
+        // until the caller has evidence of the write and still has time to reply.
+        if (!await this.appendReservationMarker(entry, 'delivered')) throw new Error('Unconfirmed chat delivery');
+        signal?.throwIfAborted();
+        const onTimeout = () => { failedConfirmation = true; };
+        signal?.addEventListener('abort', onTimeout, {once: true});
+        try {
+          await this.repository.confirmAssistantDelivery(entry.id);
+          signal?.throwIfAborted();
+          reservation = undefined;
+        } catch (error) {
+          failedConfirmation = true;
+          throw error;
+        } finally { signal?.removeEventListener('abort', onTimeout); }
       },
       noteRefundOwed: async () => { await ensureMarker(); },
       releaseReservation: async () => {

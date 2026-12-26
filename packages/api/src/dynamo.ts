@@ -963,7 +963,7 @@ export class DynamoRepositories implements RepositoryFactory {
           ]),
         ]);
       },
-      appendAssistantLedger: async record => {
+      appendAssistantLedger: async (record, failedConfirmation) => {
         assertAssistantLedger(tenantId, record);
         // Zero-credit delivery and recovery markers leave every counter unchanged.
         const projection = record.credits ? await spending(record.cycleStart) : undefined;
@@ -972,19 +972,24 @@ export class DynamoRepositories implements RepositoryFactory {
         await transact([
           put(`ASSISTANTLEDGER#${requireCycleStart(record.cycleStart)}#${requireId(record.id)}`, record),
           ...(projection ? [spendingPut(record.cycleStart, addSpending(projection.spent, record.cycleStart, [record]), projection.version)] : []),
-          // Delivery and refund compete for the same reservation. A stale scan
-          // cannot recreate a refund pointer after delivery or settlement.
+          // Only the failing response can compensate a lost confirmation ack.
+          // The immutable refund-pending ledger key prevents a second claim.
+          // Expiry scans always require the reservation to still exist.
           ...(record.action === 'website-chat-answer-refund-pending' ? [
-            {ConditionCheck: {TableName: this.table, Key: key(`ASSISTANTRESERVATION#${id}`), ConditionExpression: 'attribute_exists(PK)'}},
+            {ConditionCheck: {TableName: this.table, Key: key(failedConfirmation
+              ? `ASSISTANTLEDGER#${record.cycleStart}#${id}-delivered` : `ASSISTANTRESERVATION#${id}`), ConditionExpression: 'attribute_exists(PK)'}},
             put(`ASSISTANTREFUND#${record.id}`, record),
           ] : []),
           ...(delivered ? [
-            {Delete: {TableName: this.table, Key: key(`ASSISTANTRESERVATION#${id}`), ConditionExpression: 'attribute_exists(PK)'}},
-            {Delete: {TableName: this.table, Key: key(`ASSISTANTREFUND#${id}-refund-pending`)}},
+            {ConditionCheck: {TableName: this.table, Key: key(`ASSISTANTRESERVATION#${id}`), ConditionExpression: 'attribute_exists(PK)'}},
           ] : []),
         ]);
       },
       pendingAssistantReservations: () => listRows<AssistantLedgerEntry>('ASSISTANTRESERVATION#'),
+      confirmAssistantDelivery: id => transact([
+        {Delete: {TableName: this.table, Key: key(`ASSISTANTRESERVATION#${requireId(id)}`), ConditionExpression: 'attribute_exists(PK)'}},
+        {ConditionCheck: {TableName: this.table, Key: key(`ASSISTANTREFUND#${id}-refund-pending`), ConditionExpression: 'attribute_not_exists(PK)'}},
+      ]),
       clearAssistantReservation: id => transact([{Delete: {TableName: this.table, Key: key(`ASSISTANTRESERVATION#${requireId(id)}`)}}]),
       pendingAssistantRefunds: () => listRows<AssistantLedgerEntry>('ASSISTANTREFUND#'),
       assistantLedger: async start => (await listRows<LedgerRow>(`ASSISTANTLEDGER#${requireCycleStart(start)}#`)).flatMap(ledgerEntries),

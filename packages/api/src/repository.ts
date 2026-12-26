@@ -42,8 +42,9 @@ export interface TenantRepository {
   saveAssistantCycle(record: AssistantCycle, expectedVersion: number): Promise<void>;
   /** Atomically publish a completed turn and advance the cycle version; stale snapshots fail closed. */
   commitAssistantLedger(entries: AssistantLedgerEntry[], cycle: AssistantCycle, planVersion: number): Promise<void>;
-  appendAssistantLedger(entry: AssistantLedgerEntry): Promise<void>;
+  appendAssistantLedger(entry: AssistantLedgerEntry, failedConfirmation?: boolean): Promise<void>;
   pendingAssistantReservations(): Promise<AssistantLedgerEntry[]>;
+  confirmAssistantDelivery(id: string): Promise<void>;
   clearAssistantReservation(id: string): Promise<void>;
   pendingAssistantRefunds(): Promise<AssistantLedgerEntry[]>;
   assistantBalances(cycle: AssistantCycle): Promise<import('./assistant-settlement.js').AssistantBalances>;

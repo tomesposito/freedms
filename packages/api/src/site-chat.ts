@@ -506,12 +506,16 @@ export async function runSiteChat(args: {
     let deliveryFailed = false;
     if (delivered && meter.noteDelivered) {
       deadline = Math.min(deadline, now() + ASSISTANT_SETTLEMENT_RESERVE_MS);
-      try { deliveryFailed = await withinAssistantBudget(() => meter.noteDelivered!(), totalRemaining()) === expired; }
+      const delivery = new AbortController();
+      try { deliveryFailed = await withinAssistantBudget(() => meter.noteDelivered!(delivery.signal), totalRemaining(), () => delivery.abort()) === expired; }
       catch { deliveryFailed = true; }
       if (deliveryFailed) delivered = false;
     }
     if (!delivered && meter.noteRefundOwed) {
-      try { await withinAssistantBudget(() => meter.noteRefundOwed!(), totalRemaining()); } catch { /* The release below still attempts the refund. */ }
+      // Even if delivery exhausted the budget, start compensation before
+      // telemetry. Only the wait is bounded by the remaining response time.
+      const owed = Promise.resolve().then(() => meter.noteRefundOwed!()).catch(() => {});
+      await withinAssistantBudget(() => owed, totalRemaining());
     }
     let usageWrite: Promise<void> | undefined;
     if (meter.recordUsage && Object.values(usage).some(tokens => tokens !== 0)) {

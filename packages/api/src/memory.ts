@@ -261,22 +261,27 @@ export class MemoryRepositories implements RepositoryFactory {
         s.assistantSpending.set(cycle.cycleStart, addSpending(spent, cycle.cycleStart, rows));
         s.assistantCycles.set(cycle.id, structuredClone(updated));
       },
-      appendAssistantLedger: async record => {
+      appendAssistantLedger: async (record, failedConfirmation) => {
         assertAssistantLedger(tenantId, record); requireId(record.id);
         if (s.assistantLedger.has(record.id)) throw conflict();
         if (record.action === 'website-chat-answer-delivered') {
           const id = record.id.slice(0, -'-delivered'.length);
-          if (!s.pendingReservations.delete(id)) throw conflict();
-          s.pendingRefunds.delete(id + '-refund-pending');
+          if (!s.pendingReservations.has(id)) throw conflict();
         }
-        if (record.action === 'website-chat-answer-refund-pending' &&
-            !s.pendingReservations.has(record.id.slice(0, -'-refund-pending'.length))) throw conflict();
+        if (record.action === 'website-chat-answer-refund-pending') {
+          const id = record.id.slice(0, -'-refund-pending'.length);
+          if (failedConfirmation ? s.assistantLedger.get(id + '-delivered')?.cycleStart !== record.cycleStart
+            : !s.pendingReservations.has(id)) throw conflict();
+        }
         const spent = s.assistantSpending.get(record.cycleStart) ?? emptySpending;
         s.assistantSpending.set(record.cycleStart, addSpending(spent, record.cycleStart, [record]));
         s.assistantLedger.set(record.id, structuredClone(record));
         if (record.action === 'website-chat-answer-refund-pending') s.pendingRefunds.set(record.id, structuredClone(record));
       },
       pendingAssistantReservations: async () => structuredClone([...s.pendingReservations.values()]),
+      confirmAssistantDelivery: async id => {
+        if (s.pendingRefunds.has(id + '-refund-pending') || !s.pendingReservations.delete(requireId(id))) throw conflict();
+      },
       clearAssistantReservation: async id => { s.pendingReservations.delete(requireId(id)); },
       pendingAssistantRefunds: async () => structuredClone([...s.pendingRefunds.values()]),
       assistantLedger: async start => structuredClone([...s.assistantLedger.values()].filter(row => row.cycleStart === start)),

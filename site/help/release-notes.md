@@ -40,6 +40,7 @@
 - The assistant stays in view when the iPhone keyboard opens. Tapping a form field no longer zooms the page.
 
 ### Fixed
+- A failed website chat no longer costs your dealership a credit.
 - Cars sold after reconditioning count toward completed work. Costs stay with the vehicle across repeat visits.
 - A second request for the same description no longer charges twice while the first draft is being saved.
 - Failed website chats return reserved credits. Empty assistant replies no longer cost credits.
