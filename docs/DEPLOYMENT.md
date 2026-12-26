@@ -214,11 +214,18 @@ stub testing.
 ## Access-request CAPTCHA
 
 Create a Cloudflare Turnstile widget in Tom's Cloudflare account for `freedms.co`.
-Set its public site key as `TURNSTILE_SITE_KEY` in the environment of the marketing
-release build (for example, `TURNSTILE_SITE_KEY=your-public-site-key node ops/releases/package.mjs`
-with the usual release environment). Set the matching secret in the stack parameter
+Set the public site key in the GitHub Actions repository variable
+`TURNSTILE_SITE_KEY`. The master packaging step passes it to the marketing build.
+For local packaging set the same environment variable. Put the matching secret only in the stack parameter
 `TurnstileSecret`, which supplies `TURNSTILE_SECRET` to the API. The secret is
 `NoEcho` and must never go in the site build.
+
+Adding, rotating or removing the site key changes the release configuration
+digest. Coordinate the site build, stack update and operator baseline migration.
+Verify the attested homepage contains the intended public key and widget script
+before accepting the new configuration digest. Check that the API rejects a
+missing or invalid token and that a browser can submit a valid challenge. Roll
+back both halves together if either check fails.
 
 The API also binds each successful verification to the hostname Cloudflare
 reports: it must be `freedms.co` or a subdomain of it. Set the optional

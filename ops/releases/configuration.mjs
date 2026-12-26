@@ -10,5 +10,12 @@ export function releaseConfiguration(env) {
     config.userPoolId = env.VITE_COGNITO_USER_POOL_ID;
     config.authFlow = env.VITE_AUTH_FLOW || 'inapp';
   } else if (env.VITE_AUTH_FLOW === 'inapp') throw Error('In-app sign-in requires a Cognito user pool ID');
+  // Bind enabling, rotating or removing the widget to operator approval.
+  // Omit the field entirely for existing sites without a widget.
+  const siteKey = env.TURNSTILE_SITE_KEY?.trim();
+  if (siteKey) {
+    if (!/^[A-Za-z0-9_-]+$/.test(siteKey)) throw Error('Invalid Turnstile site key');
+    config.turnstileSiteKey = siteKey;
+  }
   return config;
 }

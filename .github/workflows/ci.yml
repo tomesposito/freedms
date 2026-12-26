@@ -35,6 +35,8 @@ jobs:
       - run: node --test ops/releases/test_*.mjs
       - name: Package the tested application and marketing site
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+        env:
+          TURNSTILE_SITE_KEY: ${{ vars.TURNSTILE_SITE_KEY }}
         run: node ops/releases/package.mjs
       - name: Validate packaged frontend with the release controller
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
