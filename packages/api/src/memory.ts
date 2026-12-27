@@ -3,7 +3,7 @@ import { assembleFeedRun, splitFeedRun, type FeedDestinationSnapshot } from './f
 import type { MigrationImport } from '@freedms/shared';
 import { type VehicleQuery, compareStock, publicSearch, publicSearchLimit, assertMigrationCommit, migrationHistoryEntry } from './repository.js';
 import { WEBHOOK_DRAIN_PAGE_SIZE, webhookCandidates, type WebhookDrainScope } from './repository.js';
-import { addSpending, emptySpending, remainingCredits, settleAssistantEntries, type AssistantSpending } from './assistant-settlement.js';
+import { addSpending, debitAssistantCarry, emptySpending, remainingCredits, settleAssistantEntries, type AssistantSpending } from './assistant-settlement.js';
 import type { AssistantPlan, AssistantCycle, AssistantLedgerEntry, AssistantWaitlistEntry } from '@freedms/shared';
 import type { McpRegistration } from './mcp/registration.js';
 import type { McpGrant, Idea } from '@freedms/shared';
@@ -151,6 +151,10 @@ export class MemoryRepositories implements RepositoryFactory {
     };
     const check = (event: OutboxEvent) => { assertScope(tenantId, event); if (s.events.has(event.id)) throw conflict(); };
     // Synchronous validation followed by synchronous map writes: no interleaved await or partial commits.
+    const latestAssistantCycle = () => {
+      const latest = [...s.assistantCycles.keys()].sort().at(-1);
+      return latest ? structuredClone(s.assistantCycles.get(latest)) : undefined;
+    };
     return {
       webhookDispatchScope: {owner: this, tenantId},
       acceptInvite: async (invite, user, now, attribution) => {
@@ -219,14 +223,17 @@ export class MemoryRepositories implements RepositoryFactory {
         if ((s.assistantWaitlist?.version ?? 0) !== expectedVersion) throw conflict();
         s.assistantWaitlist = undefined; storeEvent(event);
       },
-      latestAssistantCycle: async () => {
-        const latest = [...s.assistantCycles.keys()].sort().at(-1);
-        return latest ? structuredClone(s.assistantCycles.get(latest)) : undefined;
-      },
+      latestAssistantCycle: async () => latestAssistantCycle(),
       assistantCycle: async start => structuredClone(s.assistantCycles.get(requireCycleStart(start))),
-      saveAssistantCycle: async (record, expected) => {
+      saveAssistantCycle: async (record, expected, previous) => {
         assertAssistantCycle(tenantId, record, expected); requireCycleStart(record.id);
         if ((s.assistantCycles.get(record.id)?.version ?? 0) !== expected) throw conflict();
+        if (previous) {
+          assertScope(tenantId, previous);
+          const latest = latestAssistantCycle();
+          if (expected || previous.id >= record.id || latest?.id !== previous.id || latest.version !== previous.version) throw conflict();
+          s.assistantCycles.set(previous.id, {...latest, version: latest.version + 1});
+        }
         s.assistantCycles.set(record.id, structuredClone(record));
         if (!s.assistantSpending.has(record.id)) s.assistantSpending.set(record.id, emptySpending);
       },
@@ -250,6 +257,11 @@ export class MemoryRepositories implements RepositoryFactory {
         for (const row of rows) {
           if (row.reservationId && !s.pendingRefunds.has(row.id + '-pending')) throw conflict();
         }
+        const latest = !s.assistantPlan?.stripeSubscriptionId && latestAssistantCycle();
+        if (latest && latest.id > cycle.id) {
+          const receiving = debitAssistantCarry(latest, remainingCredits(latest, s.assistantSpending.get(latest.id) ?? emptySpending), rows);
+          if (receiving) s.assistantCycles.set(receiving.id, receiving);
+        }
         for (const row of rows) {
           s.assistantLedger.set(row.id, structuredClone(row));
           if (row.action === 'website-chat-answer' && row.actionClass === 'answer') s.pendingReservations.set(row.id, structuredClone(row));
@@ -272,6 +284,11 @@ export class MemoryRepositories implements RepositoryFactory {
           const id = record.id.slice(0, -'-refund-pending'.length);
           if (failedConfirmation ? s.assistantLedger.get(id + '-delivered')?.cycleStart !== record.cycleStart
             : !s.pendingReservations.has(id)) throw conflict();
+        }
+        if (record.credits && !s.assistantPlan?.stripeSubscriptionId) {
+          const latest = latestAssistantCycle();
+          if (latest && latest.id !== record.cycleStart) throw conflict();
+          if (latest) s.assistantCycles.set(latest.id, {...latest, version: latest.version + 1});
         }
         const spent = s.assistantSpending.get(record.cycleStart) ?? emptySpending;
         s.assistantSpending.set(record.cycleStart, addSpending(spent, record.cycleStart, [record]));

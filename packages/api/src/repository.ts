@@ -41,7 +41,7 @@ export interface TenantRepository {
   deleteAssistantWaitlist(expectedVersion: number, event: OutboxEvent): Promise<void>;
   latestAssistantCycle(): Promise<AssistantCycle | undefined>;
   assistantCycle(cycleStart: string): Promise<AssistantCycle | undefined>;
-  saveAssistantCycle(record: AssistantCycle, expectedVersion: number): Promise<void>;
+  saveAssistantCycle(record: AssistantCycle, expectedVersion: number, previous?: AssistantCycle): Promise<void>;
   /** Atomically publish a completed turn and advance the cycle version; stale snapshots fail closed. */
   commitAssistantLedger(entries: AssistantLedgerEntry[], cycle: AssistantCycle, planVersion: number, legacyRefund?: boolean): Promise<void>;
   appendAssistantLedger(entry: AssistantLedgerEntry, failedConfirmation?: boolean): Promise<void>;

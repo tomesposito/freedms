@@ -4,7 +4,7 @@ import { assembleFeedRun, splitFeedRun, type FeedDestinationSnapshot } from './f
 import type { MigrationImport, MigrationHistory } from '@freedms/shared';
 import { type PublicSearchRef, PUBLIC_SEARCH_MAX_RESULTS, publicSearchLimit, compareStock, publicSearch, assertMigrationCommit, migrationItemCount, migrationHistoryEntry } from './repository.js';
 import { WEBHOOK_DRAIN_PAGE_SIZE, webhookCandidates, type WebhookDrainScope } from './repository.js';
-import { addSpending, emptySpending, remainingCredits, settleAssistantEntries, type AssistantSpending } from './assistant-settlement.js';
+import { addSpending, debitAssistantCarry, emptySpending, remainingCredits, settleAssistantEntries, type AssistantSpending } from './assistant-settlement.js';
 import type { AssistantPlan, AssistantCycle, AssistantLedgerEntry, AssistantWaitlistEntry } from '@freedms/shared';
 import type { McpRegistration } from './mcp/registration.js';
 import type { McpGrant, Idea } from '@freedms/shared';
@@ -747,7 +747,7 @@ export class DynamoRepositories implements RepositoryFactory {
         if (!cycle) throw conflict();
         const cycleVersion = cycle.version;
         const valid = old?.cycleVersion === cycleVersion ? old : undefined;
-        if (valid?.ready) return {spent: valid.spent, version: valid.version, cycleVersion};
+        if (valid?.ready) return {spent: valid.spent, version: valid.version, cycleVersion, cycle};
         const expected = old?.version ?? 0;
         const page = await spendingPage(start, valid?.spent ?? emptySpending, valid?.cursor);
         try {
@@ -767,7 +767,7 @@ export class DynamoRepositories implements RepositoryFactory {
           if (attempt < 4) continue;
           throw conflict();
         }
-        return {spent: tail.spent, version: expected + 1, cycleVersion};
+        return {spent: tail.spent, version: expected + 1, cycleVersion, cycle};
       }
     };
     // Only the current minute counts. Keep it an extra hour for late writes
@@ -825,6 +825,12 @@ export class DynamoRepositories implements RepositoryFactory {
     const workspaceUsers = async () => {
       const [users, members] = await Promise.all([listRows<User>('USER#'), listRows<Membership>('MEMBER#')]);
       return members.map(membership => ({membership, user: users.find(u => u.id === membership.userId)!}));
+    };
+    const latestAssistantCycle = async () => {
+      const result = await this.client.send(new QueryCommand({TableName: this.table,
+        KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
+        ExpressionAttributeValues: {':pk': PK, ':prefix': 'ASSISTANTCYCLE#'}, ConsistentRead: true, ScanIndexForward: false, Limit: 1}));
+      return result.Items?.[0]?.data as AssistantCycle | undefined;
     };
     return {
       webhookDispatchScope: {owner: this, tenantId},
@@ -935,16 +941,21 @@ export class DynamoRepositories implements RepositoryFactory {
           {Delete: {TableName: this.table, Key: {PK: 'OPERATOR#ASSISTANTWAITLIST', SK: `WAITLIST#${tenantId}`}}}
         ]);
       },
-      latestAssistantCycle: async () => {
-        const result = await this.client.send(new QueryCommand({TableName: this.table,
-          KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
-          ExpressionAttributeValues: {':pk': PK, ':prefix': 'ASSISTANTCYCLE#'}, ConsistentRead: true, ScanIndexForward: false, Limit: 1}));
-        return result.Items?.[0]?.data as AssistantCycle | undefined;
-      },
+      latestAssistantCycle,
       assistantCycle: start => get<AssistantCycle>(`ASSISTANTCYCLE#${requireCycleStart(start)}`),
-      saveAssistantCycle: async (record, expected) => {
+      saveAssistantCycle: async (record, expected, previous) => {
         assertAssistantCycle(tenantId, record, expected);
-        await transact([...await cycleSpending(record),
+        // Advance the source in the same transaction. A writer that read it
+        // before rollover must retry and account for the carried grants.
+        const close = [];
+        if (previous) {
+          assertScope(tenantId, previous);
+          const latest = await latestAssistantCycle();
+          if (expected || previous.id >= record.id || latest?.id !== previous.id || latest.version !== previous.version) throw conflict();
+          const closed = {...latest, version: latest.version + 1};
+          close.push(...await cycleSpending(closed), put(`ASSISTANTCYCLE#${closed.id}`, closed, '#d.#v = :v', latest.version));
+        }
+        await transact([...close, ...await cycleSpending(record),
           put(`ASSISTANTCYCLE#${requireCycleStart(record.id)}`, record, expected ? '#d.#v = :v' : 'attribute_not_exists(PK)', expected || undefined)]);
       },
       assistantBalances: async cycle => {
@@ -966,6 +977,15 @@ export class DynamoRepositories implements RepositoryFactory {
         // Strong reads follow the caller's cycle read; a competing debit moves
         // that cycle version and makes the transaction below conflict.
         const {updated, rows} = settleAssistantEntries(entries, cycle, plan, remainingCredits(cycle, spent));
+        const carry = [];
+        const latest = !plan.stripeSubscriptionId && await latestAssistantCycle();
+        if (latest && latest.id > cycle.id) {
+          const current = await spending(latest.id);
+          const receiving = debitAssistantCarry(latest, remainingCredits(latest, current.spent), rows);
+          if (receiving) carry.push(
+            put(`ASSISTANTCYCLE#${latest.id}`, receiving, '#d.#v = :v', latest.version),
+            spendingPut(latest.id, current.spent, current.version, receiving.version));
+        }
         // A bounded turn can contain 201 debits, exceeding Dynamo's 100-item transaction limit.
         // Store its independent debit records in one immutable batch and flatten on reads.
         await transact([
@@ -974,6 +994,7 @@ export class DynamoRepositories implements RepositoryFactory {
           put(`ASSISTANTCYCLE#${requireCycleStart(cycle.id)}`, updated, '#d.#v = :v', cycle.version),
           put(`ASSISTANTLEDGER#${requireCycleStart(cycle.cycleStart)}#${entries[0].id}`, {entries: rows}),
           spendingPut(cycle.cycleStart, addSpending(spent, cycle.cycleStart, rows), version, updated.version),
+          ...carry,
           ...rows.filter(row => row.action === 'website-chat-answer' && row.actionClass === 'answer')
             .map(row => put(`ASSISTANTRESERVATION#${row.id}`, row)),
           // Unlike memory's global ledger ids, Dynamo keys refunds by receiving cycle.
@@ -990,13 +1011,16 @@ export class DynamoRepositories implements RepositoryFactory {
         assertAssistantLedger(tenantId, record);
         // Zero-credit delivery and recovery markers leave every counter unchanged.
         const projection = record.credits ? await spending(record.cycleStart) : undefined;
+        const local = projection && !(await get<AssistantPlan>('ASSISTANTPLAN'))?.stripeSubscriptionId;
+        if (local && (await latestAssistantCycle())?.id !== record.cycleStart) throw conflict();
         const delivered = record.action === 'website-chat-answer-delivered';
         const id = record.id.slice(0, delivered ? -'-delivered'.length : -'-refund-pending'.length);
         await transact([
           put(`ASSISTANTLEDGER#${requireCycleStart(record.cycleStart)}#${requireId(record.id)}`, record),
           ...(projection ? [
-            cycleCheck(record.cycleStart, projection.cycleVersion),
-            spendingPut(record.cycleStart, addSpending(projection.spent, record.cycleStart, [record]), projection.version, projection.cycleVersion),
+            local ? put(`ASSISTANTCYCLE#${record.cycleStart}`, {...projection.cycle, version: projection.cycleVersion + 1},
+              '#d.#v = :v', projection.cycleVersion) : cycleCheck(record.cycleStart, projection.cycleVersion),
+            spendingPut(record.cycleStart, addSpending(projection.spent, record.cycleStart, [record]), projection.version, projection.cycleVersion + (local ? 1 : 0)),
           ] : []),
           // Only the failing response can compensate a lost confirmation ack.
           // The immutable refund-pending ledger key prevents a second claim.

@@ -1,6 +1,7 @@
 ## December 27, 2026
 
 ### Fixed
+- AI credits carried into a new month are no longer counted twice when a charge from the previous month settles late.
 - AI credit balances now correct themselves if an older version of the app recorded usage during an update. This keeps your balance and the credits you carry into renewal accurate.
 
 ## December 26, 2026

@@ -578,6 +578,7 @@ test('assistant Dynamo billing keys, pagination, conditional writes and atomic t
   const client = {send: async (command: Command) => {
     commands.push(command);
     if (command instanceof QueryCommand) {
+      if (command.input.ExpressionAttributeValues?.[':prefix'] === 'ASSISTANTCYCLE#') return {Items: [{data: cycle}]};
       pages++;
       return {Items: [{data: pages === 1 ? row : {entries: [{...row, id: 'batch-entry'}]}}], ...(pages === 1 ? {LastEvaluatedKey: {PK: 'TENANT#A', SK: 'cursor'}} : {})};
     }
@@ -595,7 +596,7 @@ test('assistant Dynamo billing keys, pagination, conditional writes and atomic t
   await repo.commitAssistantLedger(Array.from({length: 201}, (_, i) => ({...row, id: `debit-${i}`})), cycle, plan.version);
   for (const command of commands) {
     if (command instanceof GetCommand) {assert.equal(command.input.Key?.PK, 'TENANT#A'); assert.equal(command.input.ConsistentRead, true);}
-    if (command instanceof QueryCommand) {assert.equal(command.input.ExpressionAttributeValues?.[':pk'], 'TENANT#A'); assert.equal(command.input.ExpressionAttributeValues?.[':prefix'], 'ASSISTANTLEDGER#2026-01-01#'); assert.equal(command.input.ConsistentRead, true);}
+    if (command instanceof QueryCommand) {assert.equal(command.input.ExpressionAttributeValues?.[':pk'], 'TENANT#A'); assert.ok(['ASSISTANTLEDGER#2026-01-01#', 'ASSISTANTCYCLE#'].includes(command.input.ExpressionAttributeValues?.[':prefix'])); assert.equal(command.input.ConsistentRead, true);}
     if (command instanceof TransactWriteCommand) for (const item of command.input.TransactItems!) {
       assert.equal((item.Put?.Item ?? item.ConditionCheck?.Key)?.PK, 'TENANT#A');
       assert.ok(item.Put?.ConditionExpression || item.ConditionCheck?.ConditionExpression);
@@ -886,6 +887,89 @@ test('Dynamo #333 large cycle queries only the two #353 recovery ledgers and set
 
 for (const kind of ['memory', 'dynamo'] as const) {
   const januaryStart = '2026-01-01';
+  async function localRollover() {
+    const db = transport();
+    const s = await settlementSetup(kind, 0, 0, db);
+    const cycle = (await s.repo.assistantCycle(januaryStart))!;
+    await s.repo.saveAssistantCycle({...cycle, topUpCredits: 2, adjustmentCredits: 2, version: cycle.version + 1}, cycle.version);
+    const february = new AssistantBilling(s.repo, () => new Date('2026-02-01T12:00:00Z'));
+    return {...s, february, db};
+  }
+  test(`${kind}: #356 late debit consumes carried top-ups and adjustments exactly once`, async () => {
+    const {repo, actor, billing, february} = await localRollover();
+    const meter = await billing.meter(actor);
+    const next = await february.pool(actor);
+    assert.equal(next.balanceCredits, 79);
+    assert.equal((await repo.assistantCycle(next.cycleStart))!.billedUserCount, 1);
+    assert.equal(await meter.charge('photo', PHOTO_PRICE, zeroUsage, undefined, 'late'), undefined);
+    assert.equal(await meter.charge('photo', PHOTO_PRICE, zeroUsage, undefined, 'late'), undefined);
+    const pool = await february.pool(actor);
+    assert.deepEqual([pool.topUpCredits, pool.adjustmentCredits, pool.balanceCredits], [0, 1, 76]);
+    assert.equal((await repo.assistantLedger(januaryStart)).length, 1);
+    assert.deepEqual((await repo.assistantLedgerEntry(januaryStart, 'late'))?.funding, {topUp: 2, adjustment: 1});
+    await assert.rejects(repo.appendAssistantLedger(legacyDebit('stale')), {code: 'CONFLICT'});
+  });
+  test(`${kind}: #356 late debit cannot reuse credits already spent in the new month`, async () => {
+    const {repo, actor, billing, february} = await localRollover();
+    const meter = await billing.meter(actor);
+    const next = await february.pool(actor);
+    const cycle = (await repo.assistantCycle(next.cycleStart))!;
+    await repo.commitAssistantLedger(Array.from({length: next.balanceCredits}, (_, i) =>
+      ({...legacyDebit('current-' + i), cycleStart: cycle.id})), cycle, (await repo.assistantPlan())!.version);
+    assert.match((await meter.charge('answer', ANSWER_PRICE))!, /withheld/);
+    assert.deepEqual(await repo.assistantLedger(januaryStart), []);
+    assert.equal((await february.pool(actor)).balanceCredits, 0);
+  });
+  if (kind === 'dynamo') test('Dynamo #356 rollover wins after debit reads the old cycle', async () => {
+    const {actor, billing, february, db} = await localRollover();
+    const meter = await billing.meter(actor);
+    db.beforeTransaction = async () => { assert.equal((await february.pool(actor)).balanceCredits, 79); };
+    assert.equal(await meter.charge('photo', PHOTO_PRICE), undefined);
+    assert.equal((await february.pool(actor)).balanceCredits, 76);
+  });
+  for (const writer of ['commit', 'append'] as const)
+    test(`${kind}: #356 rollover recomputes carry after a concurrent ledger ${writer}`, async () => {
+      const {repo, actor, billing, february, db} = await localRollover();
+      const meter = await billing.meter(actor);
+      const spend = async () => {
+        if (writer === 'append') await repo.appendAssistantLedger(legacyDebit('race'));
+        else assert.equal(await meter.charge('answer', ANSWER_PRICE), undefined);
+      };
+      if (kind === 'dynamo') db.beforeTransaction = spend;
+      else {
+        const save = repo.saveAssistantCycle;
+        repo.saveAssistantCycle = async (...args) => {
+          repo.saveAssistantCycle = save;
+          await spend();
+          await save(...args);
+        };
+      }
+      const pool = await february.pool(actor);
+      assert.deepEqual([pool.topUpCredits, pool.adjustmentCredits, pool.balanceCredits], [1, 2, 78]);
+    });
+  for (const timing of ['after', 'during'] as const)
+    test(`${kind}: #356 reservation refund ${timing} rollover restores purchased credit once`, async () => {
+      const {repo, actor, billing, february} = await localRollover();
+      const meter = (await billing.siteChatMeter(actor))!;
+      assert.equal(await meter.reserve!('website-chat-answer', ANSWER_PRICE), undefined);
+      const roll = async () => { assert.equal((await february.pool(actor)).topUpCredits, 1); };
+      if (timing === 'after') await roll();
+      else {
+        const commit = repo.commitAssistantLedger;
+        repo.commitAssistantLedger = async (...args) => {
+          repo.commitAssistantLedger = commit;
+          await roll();
+          await commit(...args);
+        };
+      }
+      await meter.releaseReservation!();
+      assert.equal(await meter.finish(), 0);
+      await february.siteChatMeter(actor);
+      const pool = await february.pool(actor);
+      assert.deepEqual([pool.topUpCredits, pool.adjustmentCredits, pool.balanceCredits], [2, 2, 79]);
+      assert.equal((await repo.assistantLedger(pool.cycleStart)).filter(row => row.actionClass === 'refund').length, 1);
+      assert.deepEqual(await repo.pendingAssistantRefunds(), []);
+    });
   async function legacyChat(outcome: 'pending' | 'delivered' | 'paid' | 'topUp' = 'pending') {
     const db = transport();
     const s = await settlementSetup(kind, 1, 0, db);

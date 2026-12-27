@@ -4,7 +4,7 @@ import type { TenantRepository } from './repository.js';
 import type { AssistantEntitlement } from './assistant.js';
 import { tools } from './mcp/tools.js';
 import { object, onlyKeys, invalid } from './validation.js';
-import { ApiError } from './errors.js';
+import { ApiError, conflict } from './errors.js';
 
 import { assistantCarry, DEFAULT_ASSISTANT_OVERAGE_CAP } from './assistant-settlement.js';
 export { DEFAULT_ASSISTANT_OVERAGE_CAP } from './assistant-settlement.js';
@@ -73,15 +73,28 @@ export class AssistantBilling implements AssistantEntitlement {
     const count = (await this.repository.workspaceUsers()).filter(row => row.membership.active).length;
     const credits = assistantTiers[plan.tier].creditsPerUser;
     let cycle = await this.repository.assistantCycle(dates.cycleStart);
-    if (!cycle) {
-      // A local plan may skip months without a meter. Carry only unspent persistent credits.
+    for (let attempt = 0; !cycle; attempt++) {
+      // A local plan may skip months. Recompute carry if any spending landed
+      // after we read the previous version, or another rollover won.
       const previous = await this.repository.latestAssistantCycle();
-      const carry = previous && previous.cycleStart < dates.cycleStart && (previous.adjustmentCredits || previous.topUpCredits)
+      if (previous && previous.cycleStart >= dates.cycleStart) {
+        cycle = await this.repository.assistantCycle(dates.cycleStart);
+        if (!cycle) throw conflict();
+        break;
+      }
+      const carry = previous && (previous.adjustmentCredits || previous.topUpCredits)
         ? assistantCarry(await this.repository.assistantBalances(previous)) : {topUpCredits: 0};
-      cycle = {id: dates.cycleStart, tenantId: plan.tenantId, ...dates, billedUserCount: count, allotmentCredits: count * credits, ...carry, version: 1};
-      await this.repository.saveAssistantCycle(cycle, 0);
-      this.previousCycleStart = previous?.cycleStart;
-    } else if (count > cycle.billedUserCount) {
+      const next = {id: dates.cycleStart, tenantId: plan.tenantId, ...dates, billedUserCount: count, allotmentCredits: count * credits, ...carry, version: 1};
+      try {
+        await this.repository.saveAssistantCycle(next, 0, previous);
+        this.previousCycleStart = previous?.cycleStart;
+        return next;
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.code !== 'CONFLICT' || attempt >= 4) throw error;
+        cycle = await this.repository.assistantCycle(dates.cycleStart);
+      }
+    }
+    if (count > cycle.billedUserCount) {
       const expected = cycle.version;
       cycle = {...cycle, billedUserCount: count, version: expected + 1,
         allotmentCredits: cycle.allotmentCredits + proratedAssistantCredits(credits, count - cycle.billedUserCount, cycle.cycleStart, cycle.cycleEnd, date)};
@@ -167,6 +180,14 @@ export class AssistantBilling implements AssistantEntitlement {
           // A lost acknowledgement may mean the entry is already durable.
           if (!await this.repository.assistantLedgerEntry(entry.cycleStart, entry.id)) {
             if (!(error instanceof ApiError) || error.code !== 'CONFLICT' || attempt === 4) throw error;
+            // Rollover can win after release/recovery chose a receiving cycle.
+            // The same pending pointer still gates the cross-cycle refund.
+            if (!plan.stripeSubscriptionId && entry.actionClass === 'refund' && entry.funding) {
+              const latest = await this.repository.latestAssistantCycle();
+              if (latest && latest.cycleStart > entry.cycleStart)
+                entry = {...entry, cycleStart: latest.cycleStart,
+                  funding: {topUp: entry.funding.topUp, adjustment: entry.credits - entry.funding.topUp}};
+            }
             continue;
           }
         }

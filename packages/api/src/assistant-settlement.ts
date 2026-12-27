@@ -1,5 +1,5 @@
 import type { AssistantCycle, AssistantLedgerEntry, AssistantPlan } from '@freedms/shared';
-import { ApiError } from './errors.js';
+import { ApiError, conflict } from './errors.js';
 
 export const DEFAULT_ASSISTANT_OVERAGE_CAP = 500;
 
@@ -70,4 +70,21 @@ export function settleAssistantEntries(entries: AssistantLedgerEntry[], cycle: A
     return {...row, funding: {topUp, adjustment}};
   });
   return {updated, rows};
+}
+
+// Keep the original ledger key for idempotency and reservation recovery.
+// Only persistent funding was carried. Never consume it again if another
+// turn has already spent it in the receiving cycle.
+export function debitAssistantCarry(current: AssistantCycle, balances: AssistantBalances, rows: AssistantLedgerEntry[]) {
+  let topUp = 0, adjustment = 0;
+  for (const row of rows) {
+    if (row.actionClass === 'refund') throw conflict(); // retry in the receiving cycle
+    topUp += row.funding?.topUp ?? 0;
+    adjustment += row.funding?.adjustment ?? 0;
+  }
+  if (!topUp && !adjustment) return;
+  if (topUp > balances.topUp || adjustment > balances.adjustment)
+    throw new ApiError(402, 'ASSISTANT_CREDITS_EXHAUSTED', 'The assistant credit pool is exhausted.');
+  return {...current, version: current.version + 1, topUpCredits: current.topUpCredits - topUp,
+    adjustmentCredits: (current.adjustmentCredits ?? 0) - adjustment};
 }
