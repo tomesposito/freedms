@@ -176,18 +176,30 @@ test('Stripe receipt, plan, cycle and outbox are atomic in both repositories wit
   const {DynamoRepositories} = await import('../src/dynamo.js');
   const {GetCommand, TransactWriteCommand} = await import('@aws-sdk/lib-dynamodb');
   const commands: any[] = [];
-  const client = {send: async (command: unknown) => {commands.push(command); return {};}} as unknown as import('@aws-sdk/lib-dynamodb').DynamoDBDocumentClient;
+  const projection = {version: 7, cycleVersion: cycle.version, ready: true,
+    spent: {usedCredits: 1, legacy: 0, allotment: 1, topUp: 0, adjustment: 0}};
+  const client = {send: async (command: unknown) => {
+    commands.push(command);
+    if (command instanceof GetCommand && command.input.Key?.SK === 'ASSISTANTBALANCE#' + cycle.id)
+      return {Item: {data: projection}};
+    return {};
+  }} as unknown as import('@aws-sdk/lib-dynamodb').DynamoDBDocumentClient;
   const dynamo = new DynamoRepositories('offline', client), d = dynamo.forTenant('A');
   await d.commitStripeEvent(commit);
-  const transaction = commands[0]; assert.ok(transaction instanceof TransactWriteCommand);
-  const writes = transaction.input.TransactItems!; assert.equal(writes.length, 5);
+  assert.ok(commands[0] instanceof GetCommand);
+  assert.equal(commands[0].input.Key?.PK, 'TENANT#A');
+  assert.equal(commands[0].input.ConsistentRead, true);
+  const transaction = commands[1]; assert.ok(transaction instanceof TransactWriteCommand);
+  const writes = transaction.input.TransactItems!; assert.equal(writes.length, 6);
   for (const write of writes) {assert.equal(write.Put!.Item!.PK, 'TENANT#A'); assert.ok(write.Put!.ConditionExpression);}
   assert.equal(writes[2].Put!.ExpressionAttributeValues![':v'], old.version);
-  assert.equal(writes[3].Put!.ExpressionAttributeValues![':v'], cycle.version);
+  assert.equal(writes[3].Put!.ExpressionAttributeValues![':v'], projection.version);
+  assert.deepEqual(writes[3].Put!.Item!.data, {...projection, version: 8, cycleVersion: commit.cycle.version});
+  assert.equal(writes[4].Put!.ExpressionAttributeValues![':v'], cycle.version);
   await d.stripeEventProcessed('evt_atomic'); await dynamo.tenantForStripeCustomer('cus_A');
-  for (const command of commands.slice(1)) {assert.ok(command instanceof GetCommand); assert.equal(command.input.ConsistentRead, true);}
+  for (const command of commands.slice(2)) {assert.ok(command instanceof GetCommand); assert.equal(command.input.ConsistentRead, true);}
   await assert.rejects(dynamo.forTenant('B').commitStripeEvent(commit), /scope/);
-  assert.equal(commands.length, 3);
+  assert.equal(commands.length, 4);
 });
 test('HTTP Stripe subscription reads current paid state and item periods; unpaid topups never credit', async () => {
   const prices = {assistant: 'configured-basic', 'assistant-pro': 'configured-pro', 'assistant-heavy': 'configured-heavy', topup: 'configured-topup'};

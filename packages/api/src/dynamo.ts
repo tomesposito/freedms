@@ -23,7 +23,7 @@ import { ApiError, conflict, requireId, requireCycleStart } from './errors.js';
 export const ASSISTANT_BACKFILL_ROWS = 32;
 type LedgerRow = AssistantLedgerEntry | {entries: AssistantLedgerEntry[]};
 const ledgerEntries = (row: LedgerRow) => 'entries' in row ? row.entries : [row];
-type SpendingProjection = {version: number; spent: AssistantSpending; ready: boolean; cursor?: string};
+type SpendingProjection = {version: number; cycleVersion?: number; spent: AssistantSpending; ready: boolean; cursor?: string};
 
 type Status = Vehicle['status'];
 const projectionPrefix = 'EQUITY-PROJECTION#';
@@ -716,9 +716,20 @@ export class DynamoRepositories implements RepositoryFactory {
       }
     };
     const spendingKey = (start: string) => `ASSISTANTBALANCE#${requireCycleStart(start)}`;
-    const spendingPut = (start: string, spent: AssistantSpending, expected: number, cursor?: string) =>
-      put(spendingKey(start), {version: expected + 1, spent, ready: !cursor, ...(cursor ? {cursor} : {})},
+    const spendingPut = (start: string, spent: AssistantSpending, expected: number, cycleVersion: number, cursor?: string) =>
+      put(spendingKey(start), {version: expected + 1, cycleVersion, spent, ready: !cursor, ...(cursor ? {cursor} : {})},
         expected ? '#d.#v = :v' : 'attribute_not_exists(PK)', expected || undefined);
+    const cycleCheck = (start: string, version: number) => ({ConditionCheck: {TableName: this.table,
+      Key: key(`ASSISTANTCYCLE#${requireCycleStart(start)}`), ConditionExpression: '#d.#v = :v',
+      ExpressionAttributeNames: {'#d': 'data', '#v': 'version'}, ExpressionAttributeValues: {':v': version}}});
+    // Grant changes preserve spending. Only advance a checkpoint that was valid
+    // before the change, or we could bless an older writer's missed debit.
+    const cycleSpending = async (cycle: AssistantCycle) => {
+      if (cycle.version === 1) return [spendingPut(cycle.id, emptySpending, 0, cycle.version)];
+      const old = await get<SpendingProjection>(spendingKey(cycle.id));
+      return old?.cycleVersion === cycle.version - 1
+        ? [spendingPut(cycle.id, old.spent, old.version, cycle.version, old.cursor)] : [];
+    };
     const spendingPage = async (start: string, spent: AssistantSpending, cursor?: string) => {
       const result = await this.client.send(new QueryCommand({TableName: this.table,
         KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
@@ -730,13 +741,17 @@ export class DynamoRepositories implements RepositoryFactory {
     const spending = async (start: string) => {
       for (let attempt = 0; ; attempt++) {
         const old = await get<SpendingProjection>(spendingKey(start));
-        if (old?.ready) return old;
+        // Pre-#333 settlements advance the cycle without touching the projection.
+        // A missing or stale generation invalidates even a partial prefix.
+        const cycle = await get<AssistantCycle>(`ASSISTANTCYCLE#${start}`);
+        if (!cycle) throw conflict();
+        const cycleVersion = cycle.version;
+        const valid = old?.cycleVersion === cycleVersion ? old : undefined;
+        if (valid?.ready) return {spent: valid.spent, version: valid.version, cycleVersion};
         const expected = old?.version ?? 0;
-        const page = await spendingPage(start, old?.spent ?? emptySpending, old?.cursor);
-        // Advance one durable page. All monetary writes fence this same version,
-        // so inserts on either side of the cursor cannot slip past a checkpoint.
+        const page = await spendingPage(start, valid?.spent ?? emptySpending, valid?.cursor);
         try {
-          await transact([spendingPut(start, page.spent, expected, page.cursor)]);
+          await transact([cycleCheck(start, cycleVersion), spendingPut(start, page.spent, expected, cycleVersion, page.cursor)]);
         } catch (error) {
           if (error instanceof ApiError && error.code === 'CONFLICT' && attempt < 4) continue;
           throw error;
@@ -746,7 +761,13 @@ export class DynamoRepositories implements RepositoryFactory {
         // with its new entries only if the checkpoint still has this version.
         let tail = page;
         while (tail.cursor) tail = await spendingPage(start, tail.spent, tail.cursor);
-        return {spent: tail.spent, version: expected + 1};
+        // A concurrent settlement or append can insert into the streamed suffix.
+        if (page.cursor && ((await get<SpendingProjection>(spendingKey(start)))?.version !== expected + 1 ||
+            (await get<AssistantCycle>(`ASSISTANTCYCLE#${start}`))?.version !== cycleVersion)) {
+          if (attempt < 4) continue;
+          throw conflict();
+        }
+        return {spent: tail.spent, version: expected + 1, cycleVersion};
       }
     };
     // Only the current minute counts. Keep it an extra hour for late writes
@@ -883,12 +904,11 @@ export class DynamoRepositories implements RepositoryFactory {
         assertAssistantPlan(tenantId, plan, plan.version - 1, event);
         if (cycle) assertAssistantCycle(tenantId, cycle, cycle.version - 1);
         await transact([
-          ...(previousCycle ? [{ConditionCheck: {TableName: this.table, Key: key(`ASSISTANTCYCLE#${requireCycleStart(previousCycle.id)}`),
-            ConditionExpression: '#d.#v = :v', ExpressionAttributeNames: {'#d': 'data', '#v': 'version'}, ExpressionAttributeValues: {':v': previousCycle.version}}}] : []),
+          ...(previousCycle ? [cycleCheck(previousCycle.id, previousCycle.version)] : []),
           put(`STRIPERECEIPT#${requireId(eventId)}`, {tenantId}),
           ...(paymentId ? [put(`STRIPERECEIPT#${requireId(paymentId)}`, {tenantId})] : []),
           put('ASSISTANTPLAN', plan, plan.version > 1 ? '#d.#v = :v' : 'attribute_not_exists(PK)', plan.version > 1 ? plan.version - 1 : undefined),
-          ...(cycle?.version === 1 ? [spendingPut(cycle.id, emptySpending, 0)] : []),
+          ...(cycle ? await cycleSpending(cycle) : []),
           ...(cycle ? [put(`ASSISTANTCYCLE#${requireCycleStart(cycle.id)}`, cycle, cycle.version > 1 ? '#d.#v = :v' : 'attribute_not_exists(PK)', cycle.version > 1 ? cycle.version - 1 : undefined)] : []), eventPut(event)
         ]);
       },
@@ -924,7 +944,7 @@ export class DynamoRepositories implements RepositoryFactory {
       assistantCycle: start => get<AssistantCycle>(`ASSISTANTCYCLE#${requireCycleStart(start)}`),
       saveAssistantCycle: async (record, expected) => {
         assertAssistantCycle(tenantId, record, expected);
-        await transact([...(expected ? [] : [spendingPut(record.id, emptySpending, 0)]),
+        await transact([...await cycleSpending(record),
           put(`ASSISTANTCYCLE#${requireCycleStart(record.id)}`, record, expected ? '#d.#v = :v' : 'attribute_not_exists(PK)', expected || undefined)]);
       },
       assistantBalances: async cycle => {
@@ -953,7 +973,7 @@ export class DynamoRepositories implements RepositoryFactory {
             ExpressionAttributeNames: {'#d': 'data', '#v': 'version'}, ExpressionAttributeValues: {':v': planVersion}}},
           put(`ASSISTANTCYCLE#${requireCycleStart(cycle.id)}`, updated, '#d.#v = :v', cycle.version),
           put(`ASSISTANTLEDGER#${requireCycleStart(cycle.cycleStart)}#${entries[0].id}`, {entries: rows}),
-          spendingPut(cycle.cycleStart, addSpending(spent, cycle.cycleStart, rows), version),
+          spendingPut(cycle.cycleStart, addSpending(spent, cycle.cycleStart, rows), version, updated.version),
           ...rows.filter(row => row.action === 'website-chat-answer' && row.actionClass === 'answer')
             .map(row => put(`ASSISTANTRESERVATION#${row.id}`, row)),
           // Unlike memory's global ledger ids, Dynamo keys refunds by receiving cycle.
@@ -974,7 +994,10 @@ export class DynamoRepositories implements RepositoryFactory {
         const id = record.id.slice(0, delivered ? -'-delivered'.length : -'-refund-pending'.length);
         await transact([
           put(`ASSISTANTLEDGER#${requireCycleStart(record.cycleStart)}#${requireId(record.id)}`, record),
-          ...(projection ? [spendingPut(record.cycleStart, addSpending(projection.spent, record.cycleStart, [record]), projection.version)] : []),
+          ...(projection ? [
+            cycleCheck(record.cycleStart, projection.cycleVersion),
+            spendingPut(record.cycleStart, addSpending(projection.spent, record.cycleStart, [record]), projection.version, projection.cycleVersion),
+          ] : []),
           // Only the failing response can compensate a lost confirmation ack.
           // The immutable refund-pending ledger key prevents a second claim.
           // Expiry scans always require the reservation to still exist.

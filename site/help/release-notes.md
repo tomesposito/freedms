@@ -1,3 +1,8 @@
+## December 27, 2026
+
+### Fixed
+- AI credit balances now correct themselves if an older version of the app recorded usage during an update. This keeps your balance and the credits you carry into renewal accurate.
+
 ## December 26, 2026
 
 ### Fixed
