@@ -35,10 +35,15 @@ export function parseAdf(xml: string) {
   const preferred = (tag: string) => { const nodes = children(contact, tag); return (nodes.find(n => n.attrs.preferredcontact === '1') ?? nodes[0])?.text.trim() ?? ''; };
   const address = one(contact, 'address');
   const vehicle = one(prospect, 'vehicle'); const vendor = one(prospect, 'vendor'); const provider = one(prospect, 'provider');
-  const sourceDetail = [value(provider, 'name'), value(provider, 'service'), value(vendor, 'vendorname')].filter(Boolean).join(' / ');
+  const id = one(prospect, 'id');
+  const details = [value(provider, 'name'), value(provider, 'service'), value(vendor, 'vendorname')];
+  const sourceDetail = details.filter(Boolean).join(' / ');
+  // Keep field boundaries even when labels contain separators or some fields are absent.
+  const identity = [id?.attrs.source ?? '', ...details].map(part => part.trim().replace(/\s+/g, ' ').toLowerCase());
+  const providerIdentity = identity.some(Boolean) ? JSON.stringify(identity) : undefined;
   const input: CustomerInput = {name, phone: preferred('phone'), email: preferred('email'), address: [...children(address, 'street').map(n => n.text.trim()), ...['city', 'regioncode', 'postalcode', 'country'].map(k => value(address, k))].filter(Boolean).join(', '),
     notes: value(customer, 'comments'), consent: {status: 'unknown', timestamp: null, source: 'ADF intake'}};
-  return {submissionId: value(prospect, 'id') || undefined,
+  return {submissionId: id?.text.trim() || undefined, providerIdentity,
     vin: value(vehicle, 'vin').toUpperCase(), stockNumber: value(vehicle, 'stock'), input: {customer: input, source: 'website', sourceDetail,
     vehicleDescription: ['year', 'make', 'model', 'trim', 'vin', 'stock'].map(k => value(vehicle, k)).filter(Boolean).join(' ')}};
 }

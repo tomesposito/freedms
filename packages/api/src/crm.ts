@@ -44,14 +44,15 @@ async function references(repo: TenantRepository, vehicle: unknown, assignee: un
   return {vehicleId, assigneeId};
 }
 export async function createLead(repo: TenantRepository, principal: Principal, b: Record<string, unknown>, now: Date,
-  {agent = false, adfBodyCapture = false, adfVehicle}: {agent?: boolean; adfBodyCapture?: boolean; adfVehicle?: () => Promise<string | null>} = {}) {
+  {agent = false, adfBodyCapture = false, adfLegacyCaptureId, adfVehicle}: {
+    agent?: boolean; adfBodyCapture?: boolean; adfLegacyCaptureId?: string; adfVehicle?: () => Promise<string | null>} = {}) {
   onlyKeys(b, ['customerId', 'customer', 'vehicleId', 'vehicleDescription', 'source', 'sourceDetail', 'assigneeId', 'captureId', 'captureOwner', 'capturedAt']);
   captureOwner(b, principal);
   const captureId = b.captureId === undefined ? undefined : captureUuid(b.captureId);
   let repeatOf: string | undefined;
   let id = captureId ? captureKey(principal, captureId) : randomUUID();
   const result = async (lead: Lead, duplicateCustomerIds: string[]) =>
-    ({lead: await leadView(repo, lead, now), duplicateCustomerIds, ...(captureId ? {captureId} : {})});
+    ({lead: await leadView(repo, lead, now), duplicateCustomerIds, ...(lead.captureId ? {captureId: lead.captureId} : {})});
   if (captureId) {
     let existing = await repo.crmGet('lead', id);
     while (existing?.captureId === captureId) {
@@ -62,6 +63,11 @@ export async function createLead(repo: TenantRepository, principal: Principal, b
       repeatOf = existing.createdAt;
       id = hash(`adf-repeat:${existing.id}`);
       existing = await repo.crmGet('lead', id);
+    }
+    // Pre-namespace submission IDs never expire, just like current provider IDs.
+    if (adfLegacyCaptureId) {
+      const legacy = await repo.crmGet('lead', captureKey(principal, adfLegacyCaptureId));
+      if (legacy?.captureId === adfLegacyCaptureId) return result(legacy, legacy.captureDuplicateCustomerIds ?? []);
     }
   }
   if (!!b.customerId === !!b.customer) throw invalid('Choose an existing customer or supply a new customer.');
@@ -87,9 +93,10 @@ export async function createLead(repo: TenantRepository, principal: Principal, b
   }
   return result(lead, duplicateIds);
 }
-function adfCaptureId(body: string, submissionId?: string): string {
+function adfCaptureId(body: string, submissionId?: string, providerIdentity?: string): string {
   // UUIDv8 with the standard variant and the remaining bits from SHA-256.
-  const digest = hash(submissionId ? `adf-submission:${submissionId}` : body);
+  const namespace = providerIdentity ? `${providerIdentity}:` : '';
+  const digest = hash(submissionId ? `adf-submission:${namespace}${submissionId}` : body);
   const variant = ((parseInt(digest[16], 16) & 3) | 8).toString(16);
   return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-8${digest.slice(13, 16)}-${variant}${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
 }
@@ -109,10 +116,11 @@ export async function intake(request: ApiRequest, repositories: RepositoryFactor
   onlyKeys(request.query ?? {}, []);
   const body = request.body ?? '';
   const parsed = parseAdf(body);
-  const captureId = adfCaptureId(body, parsed.submissionId);
+  const captureId = adfCaptureId(body, parsed.submissionId, parsed.providerIdentity);
   // Defer inventory reads until createLead has resolved the entire replay chain.
   const data = await createLead(repo, {tenantId, userId: 'intake', role: 'staff'}, {...parsed.input, captureId}, now, {
     adfBodyCapture: !parsed.submissionId,
+    adfLegacyCaptureId: parsed.submissionId && parsed.providerIdentity ? adfCaptureId(body, parsed.submissionId) : undefined,
     adfVehicle: async () => {
       if (parsed.vin) return repo.uniqueVehicleId('vin', parsed.vin);
       return parsed.stockNumber ? repo.uniqueVehicleId('stockNumber', parsed.stockNumber) : null;

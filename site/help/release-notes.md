@@ -1,6 +1,7 @@
 ## December 26, 2026
 
 ### Fixed
+- When two lead providers use the same reference number, both leads now appear in your pipeline.
 - If a website chat refund was still pending before an update, your next website chat now returns the credit automatically.
 
 ## December 18, 2026
