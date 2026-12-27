@@ -105,8 +105,8 @@ export class AssistantBilling implements AssistantEntitlement {
   private async snapshot(actor: Actor) {
     const plan = await this.plan(actor);
     if (!plan) throw new ApiError(402, 'ASSISTANT_PLAN_REQUIRED', 'An AI assistant plan is required.');
-    const cycle = await this.ensureCycle(plan);
-    const {usedCredits, balanceCredits} = await this.repository.assistantBalances(cycle);
+    // A renewal refund can change grants between ensureCycle and the spending read.
+    const {cycle, usedCredits, balanceCredits} = await this.repository.assistantBalances(await this.ensureCycle(plan));
     return {plan, cycle, pool: {tier: plan.tier, status: this.effectiveStatus(plan), disabled: plan.disabled, overageEnabled: plan.overageEnabled,
       overageCapCredits: plan.overageCapCredits, perRequestCreditCap: plan.perRequestCreditCap, cycleStart: cycle.cycleStart, cycleEnd: cycle.cycleEnd,
       allotmentCredits: cycle.allotmentCredits, topUpCredits: cycle.topUpCredits, adjustmentCredits: cycle.adjustmentCredits ?? 0, usedCredits, balanceCredits,
@@ -466,12 +466,12 @@ export class AssistantBilling implements AssistantEntitlement {
         requestedAt: entry.requestedAt, requestedByName: entry.requestedByName} : null;
       return {plan: null, users, waitlist};
     }
-    const {cycle, pool} = await this.snapshot(actor);
+    const {cycle, pool, usage} = await this.usageSnapshot(actor);
     const tier = assistantTiers[plan.tier];
     return {users, waitlist: null, billingHold: plan.billingHold, plan: {tier: plan.tier, tierName: tier.name, pricePerUserCents: tier.pricePerUserCents,
       creditsPerUser: tier.creditsPerUser, billedUserCount: plan.paidSeats ?? cycle.billedUserCount,
       monthlyTotalCents: tier.pricePerUserCents * (plan.paidSeats ?? cycle.billedUserCount), renewalDate: cycle.cycleEnd, status: this.effectiveStatus(plan), accessUntil: plan.accessUntil},
-      pool, usage: (await this.usage(actor)).byUser,
+      pool, usage: usage.byUser,
       controls: {disabled: plan.disabled, overageEnabled: plan.overageEnabled,
         overageCapCredits: plan.overageCapCredits, perRequestCreditCap: plan.perRequestCreditCap}};
   }
@@ -518,10 +518,22 @@ export class AssistantBilling implements AssistantEntitlement {
     return this.admin(actor);
   }
   async usage(actor: Actor) {
-    const pool = await this.pool(actor);
+    return (await this.usageSnapshot(actor)).usage;
+  }
+  private async usageSnapshot(actor: Actor) {
+    // A settlement during the ledger read would mix two versions in the admin report.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const {cycle, pool} = await this.snapshot(actor);
+      const rows = await this.repository.assistantLedger(cycle.cycleStart);
+      if ((await this.repository.assistantCycle(cycle.cycleStart))?.version !== cycle.version) continue;
+      return {cycle, pool, usage: await this.summarizeUsage(actor, cycle, rows)};
+    }
+    throw conflict();
+  }
+  private async summarizeUsage(actor: Actor, cycle: AssistantCycle, rows: AssistantLedgerEntry[]) {
     const names = new Map((await this.repository.workspaceUsers()).map(row => [row.membership.userId, row.user.name]));
     const byUser = new Map<string, {userId: string; name: string; lastUsedAt: string | null; actions: number; credits: number; skills: Record<string, {actions: number; credits: number}>} & AssistantTokenUsage>();
-    for (const row of await this.repository.assistantLedger(pool.cycleStart)) {
+    for (const row of rows) {
       if (actor.role !== 'admin' && row.actorId !== actor.userId) continue;
       const sum = byUser.get(row.actorId) ?? {userId: row.actorId, name: names.get(row.actorId) ?? row.actorId, lastUsedAt: null, actions: 0, credits: 0, skills: {}, ...zeroUsage};
       if (!sum.lastUsedAt || row.createdAt > sum.lastUsedAt) sum.lastUsedAt = row.createdAt;
@@ -537,6 +549,6 @@ export class AssistantBilling implements AssistantEntitlement {
       for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const) sum[key] += row[key];
       byUser.set(row.actorId, sum);
     }
-    return {cycleStart: pool.cycleStart, cycleEnd: pool.cycleEnd, byUser: [...byUser.values()].sort((a, b) => a.userId.localeCompare(b.userId))};
+    return {cycleStart: cycle.cycleStart, cycleEnd: cycle.cycleEnd, byUser: [...byUser.values()].sort((a, b) => a.userId.localeCompare(b.userId))};
   }
 }

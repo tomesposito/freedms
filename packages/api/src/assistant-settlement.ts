@@ -35,7 +35,7 @@ export function remainingCredits(cycle: AssistantCycle, spent: AssistantSpending
   const overflow = Math.max(0, legacy - cycle.allotmentCredits);
   allotment -= legacy - overflow;
   topUp -= overflow;
-  return {usedCredits, allotment, topUp, adjustment, balanceCredits: allotment + topUp + adjustment};
+  return {cycle, usedCredits, allotment, topUp, adjustment, balanceCredits: allotment + topUp + adjustment};
 }
 
 export type AssistantBalances = ReturnType<typeof remainingCredits>;

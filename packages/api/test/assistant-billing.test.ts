@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import type { AssistantCycle, AssistantLedgerEntry, AssistantPlan, AuthClaims, OutboxEvent } from '@freedms/shared';
-import { ANSWER_PRICE, SITE_CHAT_RESERVATION_EXPIRY_MS, AssistantBilling, assistantCycleDates, proratedAssistantCredits, priceForTool, PHOTO_PRICE, zeroUsage } from '../src/assistant-billing.js';
+import { type AssistantMeter, ANSWER_PRICE, SITE_CHAT_RESERVATION_EXPIRY_MS, AssistantBilling, assistantCycleDates, proratedAssistantCredits, priceForTool, PHOTO_PRICE, zeroUsage } from '../src/assistant-billing.js';
 import { assistantBalances } from '../src/assistant-settlement.js';
 import { ASSISTANT_BACKFILL_ROWS } from '../src/dynamo.js';
 import { runSiteChat, siteChatMeterFor } from '../src/site-chat.js';
@@ -860,7 +860,8 @@ test('Dynamo #333 an append during backfill includes the unread suffix and an ea
     db.rows.set('ASSISTANTLEDGER#2026-01-01#old-' + i, legacyDebit('old-' + i));
   await repo.assistantBalances(cycle);
   await repo.appendAssistantLedger(legacyDebit('earlier'));
-  const expected = assistantBalances(cycle, await repo.assistantLedger(cycle.id));
+  const current = (await repo.assistantCycle(cycle.id))!;
+  const expected = assistantBalances(current, await repo.assistantLedger(cycle.id));
   db.ledgerPages.length = 0;
   assert.deepEqual(await repo.assistantBalances(cycle), expected);
   assert.deepEqual(db.ledgerPages, []);
@@ -895,6 +896,44 @@ for (const kind of ['memory', 'dynamo'] as const) {
     const february = new AssistantBilling(s.repo, () => new Date('2026-02-01T12:00:00Z'));
     return {...s, february, db};
   }
+  for (const timing of ['balance', 'usage'] as const)
+    test(`${kind}: #357 renewal refunds settling during the ${timing} read restore both categories once`, async () => {
+      const {repo, actor, billing, february, other} = await localRollover();
+      // Each answer costs one credit. Reserve two purchased credits and one adjustment.
+      const meters: AssistantMeter[] = [];
+      for (let i = 0; i < 3; i++) {
+        const meter = (await billing.siteChatMeter(actor))!;
+        assert.equal(await meter.reserve!('website-chat-answer', ANSWER_PRICE), undefined);
+        meters.push(meter);
+      }
+      const start = (await february.pool(actor)).cycleStart;
+      const before = (await repo.assistantCycle(start))!;
+      assert.deepEqual([before.topUpCredits, before.adjustmentCredits], [0, 1]);
+      const balances = repo.assistantBalances, ledger = repo.assistantLedger;
+      const release = async () => {
+        repo.assistantBalances = balances;
+        repo.assistantLedger = ledger;
+        for (const meter of meters) await meter.releaseReservation!();
+      };
+      if (timing === 'balance') repo.assistantBalances = async cycle => { await release(); return balances(cycle); };
+      else repo.assistantLedger = async cycle => { await release(); return ledger(cycle); };
+
+      const report = await february.admin(actor);
+      const pool = report.pool!;
+      const rows = await ledger(start);
+      assert.deepEqual(rows.map(row => [row.originalCycleStart, row.credits, row.funding?.topUp, row.funding?.adjustment]).sort(), [
+        [januaryStart, -1, -1, 0], [januaryStart, -1, -1, 0], [januaryStart, -1, 0, -1],
+      ]);
+      const current = (await repo.assistantCycle(start))!;
+      assert.deepEqual([current.topUpCredits, current.adjustmentCredits], [2, 2]);
+      assert.deepEqual([pool.allotmentCredits, pool.topUpCredits, pool.adjustmentCredits, pool.usedCredits, pool.balanceCredits],
+        [75, 2, 2, -3, 79]);
+      assert.deepEqual(report.usage!.map(row => [row.userId, row.actions, row.credits]), [[actor.userId, 0, -3]]);
+      assert.deepEqual(await balances(before), assistantBalances(current, rows));
+      assert.deepEqual(await february.pool(actor), pool);
+      assert.deepEqual(await other.assistantLedger(start), []);
+    });
+
   test(`${kind}: #356 late debit consumes carried top-ups and adjustments exactly once`, async () => {
     const {repo, actor, billing, february} = await localRollover();
     const meter = await billing.meter(actor);
@@ -1008,6 +1047,8 @@ for (const kind of ['memory', 'dynamo'] as const) {
       assert.equal(pool.balanceCredits, same ? 1 : pool.allotmentCredits + (purchased ? 2 : 1));
       assert.equal(pool.adjustmentCredits, same || purchased ? 0 : 1);
       assert.equal(pool.topUpCredits, purchased ? 2 : 0);
+      assert.equal(pool.usedCredits, same ? 0 : -1);
+      assert.equal((await later.usage(actor)).byUser.reduce((sum, row) => sum + row.credits, 0), pool.usedCredits);
       assert.equal(await repo.importPendingAssistantRefund(marker), false, 'a stale reader cannot reopen the refund');
       let imports = 0;
       repo.importPendingAssistantRefund = async () => { imports++; return false; };

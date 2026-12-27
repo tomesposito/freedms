@@ -960,7 +960,8 @@ export class DynamoRepositories implements RepositoryFactory {
       },
       assistantBalances: async cycle => {
         assertScope(tenantId, cycle);
-        return remainingCredits(cycle, (await spending(cycle.cycleStart)).spent);
+        const current = await spending(cycle.cycleStart);
+        return remainingCredits(current.cycle, current.spent);
       },
       assistantLedgerEntry: async (start, id) => {
         const row = await get<LedgerRow>(`ASSISTANTLEDGER#${requireCycleStart(start)}#${requireId(id)}`);

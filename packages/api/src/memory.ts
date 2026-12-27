@@ -239,7 +239,10 @@ export class MemoryRepositories implements RepositoryFactory {
       },
       assistantBalances: async cycle => {
         assertScope(tenantId, cycle);
-        return remainingCredits(cycle, s.assistantSpending.get(requireCycleStart(cycle.cycleStart)) ?? emptySpending);
+        const start = requireCycleStart(cycle.cycleStart);
+        const current = s.assistantCycles.get(start);
+        if (!current) throw conflict();
+        return remainingCredits(structuredClone(current), s.assistantSpending.get(start) ?? emptySpending);
       },
       assistantLedgerEntry: async (start, id) => {
         const row = s.assistantLedger.get(requireId(id));
