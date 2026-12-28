@@ -1,6 +1,7 @@
 ## December 28, 2026
 
 ### Fixed
+- Website chat checks your AI credit balance quickly and accurately, even when many past chats are waiting for refunds.
 - When a provider resends an identical lead with a reference number from before the update, your pipeline now shows just the original lead.
 
 ## December 27, 2026

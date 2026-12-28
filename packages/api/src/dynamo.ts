@@ -1,3 +1,5 @@
+import { dueKey, legacyStep, ASSISTANT_RECOVERY_LIMIT, type LegacyProgress } from './assistant-recovery.js';
+import type { PendingAssistantRefund } from './repository.js';
 import { createHash } from 'node:crypto';
 import { equityMining, soldCandidate, type EquityPointerKind, type EquityCustomer, type EquityDeal, type SoldCandidate } from './equity-mining.js';
 import { assembleFeedRun, splitFeedRun, type FeedDestinationSnapshot } from './feed-snapshot.js';
@@ -748,26 +750,22 @@ export class DynamoRepositories implements RepositoryFactory {
         const cycleVersion = cycle.version;
         const valid = old?.cycleVersion === cycleVersion ? old : undefined;
         if (valid?.ready) return {spent: valid.spent, version: valid.version, cycleVersion, cycle};
-        const expected = old?.version ?? 0;
-        const page = await spendingPage(start, valid?.spent ?? emptySpending, valid?.cursor);
+        // An exact first answer needs every unknown row. Persist each page
+        // before continuing: for a stable generation, N remaining rows cost
+        // N reads total across calls, with at most ASSISTANT_BACKFILL_ROWS in
+        // memory. A conflict retries from the winning fenced checkpoint.
+        let version = old?.version ?? 0, spent = valid?.spent ?? emptySpending, cursor = valid?.cursor;
         try {
-          await transact([cycleCheck(start, cycleVersion), spendingPut(start, page.spent, expected, cycleVersion, page.cursor)]);
+          do {
+            ({spent, cursor} = await spendingPage(start, spent, cursor));
+            await transact([cycleCheck(start, cycleVersion), spendingPut(start, spent, version, cycleVersion, cursor)]);
+            version++;
+          } while (cursor);
+          return {spent, version, cycleVersion, cycle};
         } catch (error) {
           if (error instanceof ApiError && error.code === 'CONFLICT' && attempt < 4) continue;
           throw error;
         }
-        // Until ready, exact answers require the unprojected suffix. Stream it
-        // without retaining ledger rows. A writer can publish the complete sum
-        // with its new entries only if the checkpoint still has this version.
-        let tail = page;
-        while (tail.cursor) tail = await spendingPage(start, tail.spent, tail.cursor);
-        // A concurrent settlement or append can insert into the streamed suffix.
-        if (page.cursor && ((await get<SpendingProjection>(spendingKey(start)))?.version !== expected + 1 ||
-            (await get<AssistantCycle>(`ASSISTANTCYCLE#${start}`))?.version !== cycleVersion)) {
-          if (attempt < 4) continue;
-          throw conflict();
-        }
-        return {spent: tail.spent, version: expected + 1, cycleVersion, cycle};
       }
     };
     // Only the current minute counts. Keep it an extra hour for late writes
@@ -832,7 +830,79 @@ export class DynamoRepositories implements RepositoryFactory {
         ExpressionAttributeValues: {':pk': PK, ':prefix': 'ASSISTANTCYCLE#'}, ConsistentRead: true, ScanIndexForward: false, Limit: 1}));
       return result.Items?.[0]?.data as AssistantCycle | undefined;
     };
-    return {
+    const duePrefix = 'ASSISTANTDUE#';
+    const recoveryPage = async <T>(prefix: string, cursor?: string, limit = ASSISTANT_RECOVERY_LIMIT) => {
+      const result = await this.client.send(new QueryCommand({TableName: this.table,
+        KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
+        ExpressionAttributeValues: {':pk': PK, ':prefix': prefix}, ConsistentRead: true, Limit: limit,
+        ...(cursor && {ExclusiveStartKey: key(cursor)})}));
+      return {items: (result.Items ?? []) as {SK: string; data: T}[], next: result.LastEvaluatedKey?.SK as string | undefined};
+    };
+    const removeDue = async (pointer: string, required = false) => {
+      const row = await get<AssistantLedgerEntry>(pointer);
+      // A late marker cannot be consumed unless we also know its index key.
+      if (!row && required) throw conflict();
+      return row ? [remove(duePrefix + dueKey(row))] : [];
+    };
+    const pending = async (prefix: string, id?: string) => {
+      if (id === undefined) return listRows<PendingAssistantRefund>(prefix);
+      const row = await get<PendingAssistantRefund>(prefix + requireId(id));
+      return row ? [row] : [];
+    };
+    // Old pointers sort by random id. Walk each prefix once, checking the
+    // authoritative pointer in the same transaction so delivery or settlement
+    // cannot leave a resurrected index entry behind.
+    const indexPointers = async (prefix: string) => {
+      const checkpoint = 'ASSISTANTINDEX#' + prefix;
+      const state = await get<{version: number; cursor?: string; migrating?: boolean; done?: boolean}>(checkpoint);
+      if (state?.done) return true;
+      const {items, next} = await recoveryPage<PendingAssistantRefund>(prefix, state?.cursor);
+      const changes: NonNullable<TransactWriteCommandInput['TransactItems']> = [];
+      for (const {SK, data} of items) {
+        const index = duePrefix + dueKey(data);
+        if (!await get(index)) changes.push(
+          {ConditionCheck: {TableName: this.table, Key: key(SK), ConditionExpression: 'attribute_exists(PK)'}},
+          put(index, data));
+      }
+      // Do not pay in random id order while older unindexed turns may
+      // remain on another page. New writers already maintain the index.
+      const migrating = state?.migrating || changes.length > 0;
+      await transact([...changes, put(checkpoint, {version: (state?.version ?? 0) + 1, ...(next ? {cursor: next, migrating} : {done: true})},
+        state ? '#d.#v = :v' : 'attribute_not_exists(PK)', state?.version)]);
+      return !next || !migrating;
+    };
+    const advanceLegacy = async (current: string, starts: string[]) => {
+      // Keep unfinished cycles discoverable even after a skipped-month
+      // rollover. A completed migration needs only a point read thereafter.
+      const jobs = 'ASSISTANTLEGACYJOB#';
+      for (const start of [...starts, current].sort()) {
+        const status = 'ASSISTANTLEGACY#' + requireCycleStart(start);
+        if (!await get(status)) await transact([put(status, {version: 1}), put(jobs + start, {start})]);
+      }
+      const {items} = await recoveryPage<{start: string}>(jobs, undefined, 3);
+      for (const {SK, data: {start}} of items) {
+        const status = 'ASSISTANTLEGACY#' + start;
+        const state = await get<LegacyProgress>(status);
+        if (!state || state.done) continue;
+        const cycle = await repository.assistantCycle(start);
+        const progress = cycle ? await legacyStep(state, cycle.allotmentCredits, async cursor => {
+          const {items, next} = await recoveryPage<LedgerRow>('ASSISTANTLEDGER#' + start + '#', cursor);
+          return {rows: items.flatMap(item => ledgerEntries(item.data)), next};
+        }, id => repository.assistantLedgerEntry(start, id), async marker => {
+          const refundId = marker.id.slice(0, -'-pending'.length);
+          if (current !== start && await repository.assistantLedgerEntry(current, refundId)) return false;
+          if (await repository.importPendingAssistantRefund(marker)) return true;
+          // A transaction conflict alone does not prove another worker paid.
+          // Keep the checkpoint until a durable payment can be established.
+          if (!await get('ASSISTANTREFUNDED#' + refundId) && !await repository.assistantLedgerEntry(start, refundId)) throw conflict();
+          return false;
+        })
+          : {version: state.version + 1, done: true};
+        await transact([put(status, progress, '#d.#v = :v', state.version), ...(progress.done ? [remove(SK)] : [])]);
+        if (cycle) break; // One physical ledger page across all scheduled cycles.
+      }
+    };
+    const repository: TenantRepository = {
       webhookDispatchScope: {owner: this, tenantId},
       acceptInvite: async (invite, user, now, attribution) => {
         // Read the guard before the profile: competing acceptances cannot move the first stamp.
@@ -987,6 +1057,9 @@ export class DynamoRepositories implements RepositoryFactory {
             put(`ASSISTANTCYCLE#${latest.id}`, receiving, '#d.#v = :v', latest.version),
             spendingPut(latest.id, current.spent, current.version, receiving.version));
         }
+        const retired = await Promise.all(rows.filter(row => row.reservationId).flatMap(row => [
+          removeDue(`ASSISTANTRESERVATION#${row.reservationId}`), removeDue(`ASSISTANTREFUND#${row.id}-pending`, true),
+        ]));
         // A bounded turn can contain 201 debits, exceeding Dynamo's 100-item transaction limit.
         // Store its independent debit records in one immutable batch and flatten on reads.
         await transact([
@@ -997,7 +1070,8 @@ export class DynamoRepositories implements RepositoryFactory {
           spendingPut(cycle.cycleStart, addSpending(spent, cycle.cycleStart, rows), version, updated.version),
           ...carry,
           ...rows.filter(row => row.action === 'website-chat-answer' && row.actionClass === 'answer')
-            .map(row => put(`ASSISTANTRESERVATION#${row.id}`, row)),
+            .flatMap(row => [put(`ASSISTANTRESERVATION#${row.id}`, row), put(duePrefix + dueKey(row), row)]),
+          ...retired.flat(),
           // Unlike memory's global ledger ids, Dynamo keys refunds by receiving cycle.
           // Fence stale imports even after a renewal moves the refund to a different ledger.
           ...(legacyRefund ? [put(`ASSISTANTREFUNDED#${entries[0].id}`, {cycleStart: cycle.cycleStart})] : []),
@@ -1029,19 +1103,28 @@ export class DynamoRepositories implements RepositoryFactory {
           ...(record.action === 'website-chat-answer-refund-pending' ? [
             {ConditionCheck: {TableName: this.table, Key: key(failedConfirmation
               ? `ASSISTANTLEDGER#${record.cycleStart}#${id}-delivered` : `ASSISTANTRESERVATION#${id}`), ConditionExpression: 'attribute_exists(PK)'}},
-            put(`ASSISTANTREFUND#${record.id}`, record),
+            put(`ASSISTANTREFUND#${record.id}`, record), put(duePrefix + dueKey(record), record),
           ] : []),
           ...(delivered ? [
             {ConditionCheck: {TableName: this.table, Key: key(`ASSISTANTRESERVATION#${id}`), ConditionExpression: 'attribute_exists(PK)'}},
           ] : []),
         ]);
       },
-      pendingAssistantReservations: () => listRows<AssistantLedgerEntry>('ASSISTANTRESERVATION#'),
-      confirmAssistantDelivery: id => transact([
+      advanceAssistantRecovery: advanceLegacy,
+      dueAssistantRecovery: async now => {
+        const ready = await Promise.all([indexPointers('ASSISTANTREFUND#'), indexPointers('ASSISTANTRESERVATION#')]);
+        if (!ready.every(Boolean)) return [];
+        const {items} = await recoveryPage<PendingAssistantRefund>(duePrefix);
+        return items.filter(item => item.data.actionClass !== 'answer' || item.SK < duePrefix + now.toISOString() + '~').map(item => item.data);
+      },
+      pendingAssistantReservations: id => pending('ASSISTANTRESERVATION#', id),
+      confirmAssistantDelivery: async id => transact([
+        ...await removeDue(`ASSISTANTRESERVATION#${requireId(id)}`),
         {Delete: {TableName: this.table, Key: key(`ASSISTANTRESERVATION#${requireId(id)}`), ConditionExpression: 'attribute_exists(PK)'}},
         {ConditionCheck: {TableName: this.table, Key: key(`ASSISTANTREFUND#${id}-refund-pending`), ConditionExpression: 'attribute_not_exists(PK)'}},
       ]),
-      clearAssistantReservation: id => transact([{Delete: {TableName: this.table, Key: key(`ASSISTANTRESERVATION#${requireId(id)}`)}}]),
+      clearAssistantReservation: async id => transact([...await removeDue(`ASSISTANTRESERVATION#${requireId(id)}`),
+        remove(`ASSISTANTRESERVATION#${id}`)]),
       importPendingAssistantRefund: async marker => {
         assertAssistantLedger(tenantId, marker);
         if (marker.action !== 'website-chat-answer-refund-pending' || !marker.id.endsWith('-refund-pending')) return false;
@@ -1053,17 +1136,21 @@ export class DynamoRepositories implements RepositoryFactory {
             {ConditionCheck: {TableName: this.table, Key: key(ledger.slice(0, -'-pending'.length)), ConditionExpression: 'attribute_not_exists(PK)'}},
             {ConditionCheck: {TableName: this.table, Key: key(`ASSISTANTREFUNDED#${marker.id.slice(0, -'-pending'.length)}`),
               ConditionExpression: 'attribute_not_exists(PK)'}},
-            put(pointer, marker),
+            put(pointer, marker), put(duePrefix + dueKey(marker), marker),
           ]);
           return true;
         } catch (error) {
           if (!(error instanceof ApiError && error.code === 'CONFLICT')) throw error;
-          const existing = await get<AssistantLedgerEntry>(pointer);
+          const existing = await get<PendingAssistantRefund>(pointer);
+          if (existing && !existing.legacyFunding && marker.legacyFunding && existing.cycleStart === marker.cycleStart) {
+            await transact([put(pointer, marker, 'attribute_exists(PK)'),
+              put(duePrefix + dueKey(marker), marker, 'attribute_exists(PK)')]);
+          }
           return existing?.id === marker.id && existing.cycleStart === marker.cycleStart &&
             (await get<AssistantLedgerEntry>(ledger))?.id === marker.id;
         }
       },
-      pendingAssistantRefunds: () => listRows<AssistantLedgerEntry>('ASSISTANTREFUND#'),
+      pendingAssistantRefunds: id => pending('ASSISTANTREFUND#', id),
       assistantLedger: async start => (await listRows<LedgerRow>(`ASSISTANTLEDGER#${requireCycleStart(start)}#`)).flatMap(ledgerEntries),
       ideas: () => listRows<Idea>('IDEA#'),
       idea: id => get<Idea>(`IDEA#${requireId(id)}`),
@@ -1766,5 +1853,6 @@ export class DynamoRepositories implements RepositoryFactory {
         await transact([...(this.subjectBindings ? [subjectPut(user.id)] : []), put('PROFILE', tenant), put(statusMarker, true), put(lookupMarker, true), put(searchMarker, true), put(equityMarker, true), put(projectionMarker, true), put(reconMarker, true), put(`USER#${requireId(user.id)}`, user), put(`MEMBER#${user.id}`, membership), eventPut(event), ...(acceptance ? [put(`${acceptance.record.kind.toUpperCase()}#${acceptance.record.id}`, acceptance.record), eventPut(acceptance.event)] : [])]);
       }
     };
+    return repository;
   }
 }

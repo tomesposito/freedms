@@ -11,7 +11,7 @@ export { DEFAULT_ASSISTANT_OVERAGE_CAP } from './assistant-settlement.js';
 export const DEFAULT_ASSISTANT_CREDIT_CAP = 25;
 export const PHOTO_PRICE = {actionClass: 'photo', credits: 3} as const;
 // Well beyond the 45s turn budget including the 5s settlement reserve.
-export const SITE_CHAT_RESERVATION_EXPIRY_MS = 10 * 60_000;
+export { SITE_CHAT_RESERVATION_EXPIRY_MS, ASSISTANT_RECOVERY_LIMIT } from './assistant-recovery.js';
 export const ANSWER_PRICE = {actionClass: 'answer', credits: 1} as const;
 export const zeroUsage: AssistantTokenUsage = {inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0};
 export function priceForTool(name: string) {
@@ -173,7 +173,7 @@ export class AssistantBilling implements AssistantEntitlement {
           // Retry the same id on ambiguity. If confirmation never arrives,
           // withhold inference: even a late commit carries its own recovery record.
           if (entry.action === 'website-chat-answer' && entry.actionClass === 'answer') {
-            const pending = await this.repository.pendingAssistantReservations().catch(() => []);
+            const pending = await this.repository.pendingAssistantReservations(entry.id).catch(() => []);
             if (pending.some(row => row.id === entry.id && row.cycleStart === entry.cycleStart)) return true;
             continue;
           }
@@ -234,7 +234,7 @@ export class AssistantBilling implements AssistantEntitlement {
         return true;
       } catch {
         if (outcome === 'refund-pending') {
-          const pending = await this.repository.pendingAssistantRefunds().catch(() => []);
+          const pending = await this.repository.pendingAssistantRefunds(id).catch(() => []);
           if (pending.some(row => row.id === id)) return true;
         }
         if (await this.repository.assistantLedgerEntry(entry.cycleStart, id).catch(() => undefined)) return true;
@@ -243,67 +243,29 @@ export class AssistantBilling implements AssistantEntitlement {
     return false;
   }
   private async reconcilePendingRefunds(actor: Actor, current: string, plan: AssistantPlan): Promise<void> {
-    const previous = this.previousCycleStart;
-    this.previousCycleStart = undefined;
-    const refunds = await this.repository.pendingAssistantRefunds().catch(() => []);
-    // A pointer settles one reservation. Its cycle may also contain unindexed refunds.
-    const refunded = new Set<string>();
-    const owed = new Set(refunds.map(marker => marker.id.slice(0, -'-refund-pending'.length)));
-    for (const marker of refunds) {
-      const id = marker.id.slice(0, -'-refund-pending'.length);
-      const original = await this.reservationHistory(marker.cycleStart, id).catch(() => undefined);
-      if (original && await this.settleRefund(actor, id, marker.cycleStart, current, original, marker.legacyFunding))
-        refunded.add(id);
-    }
-    const cutoff = this.now().getTime() - SITE_CHAT_RESERVATION_EXPIRY_MS;
-    for (const entry of await this.repository.pendingAssistantReservations()) {
-      const {id, cycleStart} = entry;
-      if (Date.parse(entry.createdAt) >= cutoff || owed.has(id)) continue;
+    const starts = new Set<string>();
+    if (!plan.stripeSubscriptionId) starts.add(assistantCycleDates(plan.cycleAnchor, new Date(Date.parse(current) - 1)).cycleStart);
+    if (this.previousCycleStart) starts.add(this.previousCycleStart);
+    try {
+      await this.repository.advanceAssistantRecovery(current, [...starts]);
+      this.previousCycleStart = undefined;
+    } catch { /* Indexed recovery can still run if legacy discovery failed. */ }
+    // A pending marker and its expired reservation can both be indexed.
+    // Consume at most one history and one settlement per distinct turn.
+    const seen = new Set<string>();
+    for (const entry of await this.repository.dueAssistantRecovery(this.now())) {
+      const reservation = entry.actionClass === 'answer';
+      const id = reservation ? entry.id : entry.id.slice(0, -'-refund-pending'.length);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const {cycleStart} = entry;
       const original = await this.reservationHistory(cycleStart, id).catch(() => undefined);
       if (!original) continue;
       if (original.has(id + '-refund')) {
-        await this.repository.clearAssistantReservation(id);
-      } else if (original.has(id) && await this.appendReservationMarker(entry, 'refund-pending')) {
-        await this.settleRefund(actor, id, cycleStart, current, original);
+        if (reservation) await this.repository.clearAssistantReservation(id);
+      } else if (!reservation || (original.has(id) && await this.appendReservationMarker(entry, 'refund-pending'))) {
+        await this.settleRefund(actor, id, cycleStart, current, original, entry.legacyFunding);
       }
-    }
-
-    // Only inspect the current, preceding calendar and last active cycles.
-    const starts = new Set([current]);
-    if (!plan.stripeSubscriptionId) starts.add(assistantCycleDates(plan.cycleAnchor, new Date(Date.parse(current) - 1)).cycleStart);
-    if (previous) starts.add(previous);
-    for (const start of starts) await this.reconcileLegacyRefunds(actor, start, current, refunded);
-  }
-  private async reconcileLegacyRefunds(actor: Actor, start: string, current: string, refunded: Set<string>) {
-    const rows = await this.repository.assistantLedger(start).catch(() => undefined);
-    if (!rows) return;
-    // Read the receiving cycle first so a paid renewal never needs another import attempt.
-    if (start === current) {
-      for (const row of rows) if (row.actionClass === 'refund' && row.reservationId) refunded.add(row.reservationId);
-    }
-    const original = new Map(rows.map(row => [row.id, row]));
-    const pending = new Map<string, AssistantLedgerEntry>();
-    for (const marker of rows) {
-      if (marker.action !== 'website-chat-answer-refund-pending' || !marker.id.endsWith('-refund-pending')) continue;
-      const id = marker.id.slice(0, -'-refund-pending'.length);
-      const reservation = original.get(id);
-      if (reservation?.action !== 'website-chat-answer' || reservation.actionClass !== 'answer' || reservation.funding ||
-          refunded.has(id) || original.has(id + '-refund') || original.has(id + '-delivered')) continue;
-      pending.set(id, marker);
-    }
-    if (!pending.size) return;
-    const cycle = await this.repository.assistantCycle(start).catch(() => undefined);
-    if (!cycle) return;
-    // Replay only pre-category spending. Each debit owns its increase in overflow.
-    let legacy = 0;
-    for (const row of rows.filter(row => !row.funding).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))) {
-      legacy += row.credits;
-      const marker = pending.get(row.id);
-      if (!marker) continue;
-      const topUp = Math.min(row.credits, Math.max(0, legacy - cycle.allotmentCredits));
-      const legacyFunding = {topUp, adjustment: 0};
-      if (await this.repository.importPendingAssistantRefund({...marker, legacyFunding}).catch(() => false))
-        await this.settleRefund(actor, row.id, start, current, original, legacyFunding);
     }
   }
   /** #286: did a ledger entry with this exact id land? Callers that charge

@@ -1,3 +1,4 @@
+import { RecoveryQueue, legacyStep, ASSISTANT_RECOVERY_LIMIT, type LegacyProgress } from './assistant-recovery.js';
 import { equityMining, soldCandidate, type SoldCandidate, type EquityPointerKind } from './equity-mining.js';
 import { assembleFeedRun, splitFeedRun, type FeedDestinationSnapshot } from './feed-snapshot.js';
 import type { MigrationImport } from '@freedms/shared';
@@ -20,6 +21,9 @@ import { assertBillingLink, type AssistantBillingLink, assertAssistantCommit, as
 import { ApiError, conflict, requireId, requireCycleStart } from './errors.js';
 const forecastKinds = new Set<CrmEntity['kind']>(['deal', 'service-appointment', 'part', 'parts-sale', 'repair-order']);
 interface State {
+  recovery: RecoveryQueue;
+  legacyRows: Map<string, AssistantLedgerEntry[]>;
+  legacyJobs: Map<string, LegacyProgress>;
   publicReads?: {bucket: number; counts: Map<string, number>};
   reconCompletions: Map<string, string>;
   equitySold: Map<string, SoldCandidate>;
@@ -80,7 +84,7 @@ export class MemoryRepositories implements RepositoryFactory {
   forTenant(tenantId: string): TenantRepository {
     requireId(tenantId);
     let state = this.states.get(tenantId);
-    if (!state) { state = {reconCompletions: new Map(), equitySold: new Map(), equityPointers: new Map(), stripeReceipts: new Set(), assistantSpending: new Map(), assistantCycles: new Map(), pendingReservations: new Map(), pendingRefunds: new Map(), assistantLedger: new Map(), mcpGrants: new Map(), mcpRegistrations: new Map(), mcpAttempts: new Map(), ideas: new Map(), accessRequests: new Map(), leadPageEpoch: 0, leadPageCache: new Map(), accountingEpoch: 0, accountingCache: new Map(), forecastEpoch: 0, forecastCache: new Map(), serviceBoardEpoch: 0, mfa: new Map(), webhookEndpoints: new Map(), webhookDeliveries: new Map(), feedPointers: new Map(), feedRuns: new Map(), feedDestinations: new Map(), imports: new Map(), migrations: new Map(), migrationVersion: 0, analytics: new Map(), usage: new Map(), crm: new Map(), crmByKind: new Map(), partNumbers: new Map(), users: new Map(), memberships: new Map(), vehicles: new Map(), availableByStock: [], byStatus: new Map(), events: new Map(), eventIds: [], eventOffsets: new Map()}; this.states.set(tenantId, state); }
+    if (!state) { state = {recovery: new RecoveryQueue(), legacyRows: new Map(), legacyJobs: new Map(), reconCompletions: new Map(), equitySold: new Map(), equityPointers: new Map(), stripeReceipts: new Set(), assistantSpending: new Map(), assistantCycles: new Map(), pendingReservations: new Map(), pendingRefunds: new Map(), assistantLedger: new Map(), mcpGrants: new Map(), mcpRegistrations: new Map(), mcpAttempts: new Map(), ideas: new Map(), accessRequests: new Map(), leadPageEpoch: 0, leadPageCache: new Map(), accountingEpoch: 0, accountingCache: new Map(), forecastEpoch: 0, forecastCache: new Map(), serviceBoardEpoch: 0, mfa: new Map(), webhookEndpoints: new Map(), webhookDeliveries: new Map(), feedPointers: new Map(), feedRuns: new Map(), feedDestinations: new Map(), imports: new Map(), migrations: new Map(), migrationVersion: 0, analytics: new Map(), usage: new Map(), crm: new Map(), crmByKind: new Map(), partNumbers: new Map(), users: new Map(), memberships: new Map(), vehicles: new Map(), availableByStock: [], byStatus: new Map(), events: new Map(), eventIds: [], eventOffsets: new Map()}; this.states.set(tenantId, state); }
     const s = state;
     // Keep search in stock order at write time so even an empty query stops at the limit.
     const stockPosition = (v: Vehicle) => {
@@ -155,7 +159,12 @@ export class MemoryRepositories implements RepositoryFactory {
       const latest = [...s.assistantCycles.keys()].sort().at(-1);
       return latest ? structuredClone(s.assistantCycles.get(latest)) : undefined;
     };
-    return {
+    const pending = (rows: Map<string, AssistantLedgerEntry>, id?: string) => {
+      if (id === undefined) return structuredClone([...rows.values()]);
+      const row = rows.get(requireId(id));
+      return row ? [structuredClone(row)] : [];
+    };
+    const repository: TenantRepository = {
       webhookDispatchScope: {owner: this, tenantId},
       acceptInvite: async (invite, user, now, attribution) => {
         const write = acceptanceWrite(tenantId, s.crm.get(`invite#${invite.id}`) as import('@freedms/shared').Invite | undefined, invite, user, [...s.memberships.values()].map(membership => ({membership, user: s.users.get(membership.userId)!})), now, s.tenant, attribution);
@@ -267,8 +276,14 @@ export class MemoryRepositories implements RepositoryFactory {
         }
         for (const row of rows) {
           s.assistantLedger.set(row.id, structuredClone(row));
-          if (row.action === 'website-chat-answer' && row.actionClass === 'answer') s.pendingReservations.set(row.id, structuredClone(row));
+          if (row.action === 'website-chat-answer' && row.actionClass === 'answer') {
+            const stored = structuredClone(row);
+            s.pendingReservations.set(row.id, stored);
+            s.recovery.add(stored);
+          }
           if (row.reservationId) {
+            s.recovery.remove(row.id + '-pending');
+            s.recovery.remove(row.reservationId);
             s.pendingRefunds.delete(row.id + '-pending');
             s.pendingReservations.delete(row.reservationId);
           }
@@ -296,23 +311,55 @@ export class MemoryRepositories implements RepositoryFactory {
         const spent = s.assistantSpending.get(record.cycleStart) ?? emptySpending;
         s.assistantSpending.set(record.cycleStart, addSpending(spent, record.cycleStart, [record]));
         s.assistantLedger.set(record.id, structuredClone(record));
-        if (record.action === 'website-chat-answer-refund-pending') s.pendingRefunds.set(record.id, structuredClone(record));
+        if (record.action === 'website-chat-answer-refund-pending') {
+          const marker = structuredClone(record);
+          s.pendingRefunds.set(record.id, marker);
+          s.recovery.add(marker);
+        }
+        if (record.credits && !record.funding) {
+          const rows = s.legacyRows.get(record.cycleStart) ?? [];
+          rows.push(structuredClone(record));
+          s.legacyRows.set(record.cycleStart, rows);
+        }
       },
-      pendingAssistantReservations: async () => structuredClone([...s.pendingReservations.values()]),
+      advanceAssistantRecovery: async (current, previous) => {
+        for (const start of [...previous, current].sort()) if (s.legacyRows.has(start) && !s.legacyJobs.has(start))
+          s.legacyJobs.set(start, {version: 0});
+        for (const [start, state] of s.legacyJobs) {
+          const rows = s.legacyRows.get(start)!;
+          const next = await legacyStep(structuredClone(state), s.assistantCycles.get(start)!.allotmentCredits,
+            async cursor => {
+              const offset = Number(cursor ?? 0), end = offset + ASSISTANT_RECOVERY_LIMIT;
+              return {rows: rows.slice(offset, end), ...(end < rows.length && {next: String(end)})};
+            }, async id => s.assistantLedger.get(id), repository.importPendingAssistantRefund);
+          if (s.legacyJobs.get(start) !== state) break;
+          if (next.done) {
+            s.legacyJobs.delete(start);
+            s.legacyRows.delete(start);
+          } else s.legacyJobs.set(start, next);
+          break;
+        }
+      },
+      dueAssistantRecovery: async now => s.recovery.due(now),
+      pendingAssistantReservations: async id => pending(s.pendingReservations, id),
       confirmAssistantDelivery: async id => {
         if (s.pendingRefunds.has(id + '-refund-pending') || !s.pendingReservations.delete(requireId(id))) throw conflict();
+        s.recovery.remove(id);
       },
-      clearAssistantReservation: async id => { s.pendingReservations.delete(requireId(id)); },
+      clearAssistantReservation: async id => { s.pendingReservations.delete(requireId(id)); s.recovery.remove(id); },
       importPendingAssistantRefund: async marker => {
         assertAssistantLedger(tenantId, marker);
         if (marker.action !== 'website-chat-answer-refund-pending' || !marker.id.endsWith('-refund-pending')) return false;
         const stored = s.assistantLedger.get(requireId(marker.id));
         if (stored?.cycleStart !== requireCycleStart(marker.cycleStart) || stored.action !== 'website-chat-answer-refund-pending' ||
             s.assistantLedger.has(marker.id.slice(0, -'-pending'.length))) return false;
-        if (!s.pendingRefunds.has(marker.id)) s.pendingRefunds.set(marker.id, structuredClone(marker));
+        if (s.pendingRefunds.has(marker.id) && !marker.legacyFunding) return true;
+        const storedMarker = structuredClone(marker);
+        s.pendingRefunds.set(marker.id, storedMarker);
+        s.recovery.add(storedMarker);
         return true;
       },
-      pendingAssistantRefunds: async () => structuredClone([...s.pendingRefunds.values()]),
+      pendingAssistantRefunds: async id => pending(s.pendingRefunds, id),
       assistantLedger: async start => structuredClone([...s.assistantLedger.values()].filter(row => row.cycleStart === start)),
       mcpGrants: async () => structuredClone([...s.mcpGrants.values()]),
       mcpGrant: async id => structuredClone(s.mcpGrants.get(requireId(id))),
@@ -712,6 +759,7 @@ export class MemoryRepositories implements RepositoryFactory {
         s.memberships.set(user.id, structuredClone(membership)); storeEvent(event);
       }
     };
+    return repository;
   }
   /** Test-only inspection; never exposed by the API. */
   eventsForTest(tenantId: string): OutboxEvent[] { return structuredClone([...this.states.get(tenantId)?.events.values() ?? []]); }

@@ -45,11 +45,15 @@ export interface TenantRepository {
   /** Atomically publish a completed turn and advance the cycle version; stale snapshots fail closed. */
   commitAssistantLedger(entries: AssistantLedgerEntry[], cycle: AssistantCycle, planVersion: number, legacyRefund?: boolean): Promise<void>;
   appendAssistantLedger(entry: AssistantLedgerEntry, failedConfirmation?: boolean): Promise<void>;
-  pendingAssistantReservations(): Promise<AssistantLedgerEntry[]>;
+  /** Advance one page of pre-category refund discovery, retaining unfinished cycles. */
+  advanceAssistantRecovery(current: string, previous: string[]): Promise<void>;
+  /** Earliest eligible pointers, up to ASSISTANT_RECOVERY_LIMIT across both kinds. */
+  dueAssistantRecovery(now: Date): Promise<PendingAssistantRefund[]>;
+  pendingAssistantReservations(id?: string): Promise<AssistantLedgerEntry[]>;
   confirmAssistantDelivery(id: string): Promise<void>;
   clearAssistantReservation(id: string): Promise<void>;
   importPendingAssistantRefund(marker: PendingAssistantRefund): Promise<boolean>;
-  pendingAssistantRefunds(): Promise<PendingAssistantRefund[]>;
+  pendingAssistantRefunds(id?: string): Promise<PendingAssistantRefund[]>;
   assistantBalances(cycle: AssistantCycle): Promise<import('./assistant-settlement.js').AssistantBalances>;
   /** Singleton entries and the first entry of an immutable turn batch are keyed by id. */
   assistantLedgerEntry(start: string, id: string): Promise<AssistantLedgerEntry | undefined>;
