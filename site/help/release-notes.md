@@ -1,6 +1,7 @@
 ## December 28, 2026
 
 ### Improved
+- We now prepare pilot invitations in a dry run and review them before sending anything.
 - Inventory, search, recon, and equity pages open faster while your store’s data is being organized in the background.
 - Equity mining searches run faster at stores with long customer histories.
 

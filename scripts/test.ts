@@ -82,6 +82,7 @@ import '../packages/api/test/mcp-local.test.js';
 import '../packages/api/test/mcp-discovery.test.js';
 
 import '../packages/api/test/access-requests.test.js';
+import '../packages/api/test/outbound.test.js';
 import '../packages/api/test/pilot-inbox.test.js';
 import '../packages/web/test/pilot-requests.test.js';
 import '../packages/api/test/ideas.test.js';
