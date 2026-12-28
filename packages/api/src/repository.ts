@@ -239,8 +239,11 @@ export function migrationItemCount(records: MigrationRecord[], guards: number) {
     } else {
       if (record.kind === 'lead' || record.kind === 'customer') leadEpoch = 1;
       if (record.kind === 'customer') projections.add(record.id);
-      if (record.kind === 'deal' && record.status === 'sold') projections.add(record.customerId);
-      if (record.kind === 'lead' || (record.kind === 'deal' && record.status === 'sold')) indexRows++;
+      if (record.kind === 'deal' && record.status === 'sold') {
+        projections.add(record.customerId);
+        indexRows += 2; // Tenant sold pointer and per-customer sale detail.
+      }
+      if (record.kind === 'lead') indexRows++;
     }
   }
   return 4 + 2 * records.length + guards + groups.size + indexRows + leadEpoch + projections.size;

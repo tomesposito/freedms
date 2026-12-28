@@ -625,7 +625,7 @@ export class MemoryRepositories implements RepositoryFactory {
       },
       equityMining: async query => structuredClone(await equityMining(query, {
         customers: (s.crmByKind.get('customer')?.values() ?? []) as Iterable<Customer>,
-        sold: s.equitySold,
+        soldCandidates: s.equitySold,
         leads: ids => equityDetails('lead', ids),
         repairOrders: ids => equityDetails('repair-order', ids),
         appointments: ids => equityDetails('service-appointment', ids),

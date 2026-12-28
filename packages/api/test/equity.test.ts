@@ -289,20 +289,25 @@ test('indexed joins return the exact payload for repeat customers with several d
 });
 
 function equityDynamo(partitions: Map<string, Map<string, unknown>>, pageSize = 1) {
-  const reads = {primary: 0, pk: 'TENANT#A', failWrite: '', migrating: false, steps: [] as [string, string | undefined][], gets: [] as string[], queries: [] as string[]};
+  const reads = {primary: 0, items: 0, bytes: 0, saleRows: 0, pk: 'TENANT#A', failWrite: '', migrating: false, steps: [] as [string, string | undefined][], gets: [] as string[], queries: [] as string[]};
+  const count = (item: unknown) => {
+    reads.items++;
+    reads.bytes += Buffer.byteLength(JSON.stringify(item));
+    return item;
+  };
   const dynamo = new DynamoRepositories('table', {send: async (command: GetCommand | QueryCommand | PutCommand | TransactWriteCommand) => {
     const rows = partitions.get(reads.pk)!;
     if (command instanceof TransactWriteCommand) {
       const items = command.input.TransactItems!;
       assert.ok(items.length <= 100);
       assert.equal(new Set(items.map(i => (i.Put?.Item ?? i.Delete?.Key ?? i.ConditionCheck?.Key)?.SK)).size, items.length);
+      if (items.some(item => item.Put?.Item?.SK === reads.failWrite)) throw new Error('index write failed');
       for (const {Put, Delete, ConditionCheck} of items) {
         const key = (Put?.Item ?? Delete?.Key ?? ConditionCheck?.Key)!;
         assert.equal(key.PK, reads.pk);
         if (Put && key.SK.startsWith('EQUITY-PROJECTION#')) {
           assert.equal(Put.ExpressionAttributeValues?.[':v'], (rows.get(key.SK) as {version: number} | undefined)?.version);
         }
-        if (Put && key.SK === reads.failWrite) throw new Error('index write failed');
         if (ConditionCheck && key.SK.startsWith('VEHICLE#')) continue;
         if (ConditionCheck?.ConditionExpression === 'attribute_not_exists(PK)') { assert.ok(!rows.has(key.SK)); continue; }
         if (ConditionCheck) {
@@ -330,9 +335,9 @@ function equityDynamo(partitions: Map<string, Map<string, unknown>>, pageSize = 
       const {PK, SK} = command.input.Key!;
       assert.equal(PK, reads.pk);
       if (SK.startsWith('!BACKFILL#')) { reads.migrating = true; return {Item: {cursor: rows.get(SK)}}; }
-      assert.match(SK, /^(EQUITY-INDEX|EQUITY-PROJECTION|CUSTOMER|VEHICLE|DEAL|LEAD|REPAIR-ORDER|SERVICE-APPOINTMENT|LEADLIST|SERVICEBOARD)#/);
+      assert.match(SK, /^(EQUITY-INDEX|EQUITY-PROJECTION|EQUITY-PROJECTION-SALE|CUSTOMER|VEHICLE|DEAL|LEAD|REPAIR-ORDER|SERVICE-APPOINTMENT|LEADLIST|SERVICEBOARD)#/);
       reads.gets.push(SK);
-      return rows.has(SK) ? {Item: {data: rows.get(SK)}} : {};
+      return rows.has(SK) ? {Item: count({PK, SK, data: rows.get(SK)})} : {};
     }
     assert.ok(command instanceof QueryCommand);
     const input = command.input;
@@ -343,7 +348,10 @@ function equityDynamo(partitions: Map<string, Map<string, unknown>>, pageSize = 
     assert.equal(input.FilterExpression, undefined);
     reads.queries.push(prefix);
     if (!prefix.startsWith('EQUITY-') && prefix !== 'CUSTOMER#') {
-      if (rows.has('EQUITY-INDEX#ready')) assert.equal(prefix, 'DEAL#');
+      if (rows.has('EQUITY-INDEX#ready')) {
+        if (reads.migrating) assert.equal(prefix, 'DEAL#');
+        else assert.match(prefix, /^(LEAD|REPAIR-ORDER|SERVICE-APPOINTMENT)#$/);
+      }
       assert.match(prefix, /^(DEAL|LEAD|REPAIR-ORDER|SERVICE-APPOINTMENT)#$/);
       if (reads.migrating) {
         assert.ok(input.ProjectionExpression);
@@ -361,8 +369,10 @@ function equityDynamo(partitions: Map<string, Map<string, unknown>>, pageSize = 
     if (prefix === 'CUSTOMER#' && !fields?.includes('version')) assert.deepEqual(fields, ['id', 'tenantId', 'name', 'consent']);
     const Items = keys.slice(offset, offset + pageSize).map(SK => {
       const row = rows.get(SK) as Record<string, unknown>;
-      return fields ? {data: Object.fromEntries(fields.map(field => [field, row[field]]))} : {SK, data: row};
+      return fields ? {data: Object.fromEntries(fields.map(field => [field, row[field]]))} : {PK, SK, data: row};
     });
+    Items.forEach(count);
+    if (prefix.startsWith('EQUITY-PROJECTION-SALE#')) reads.saleRows += Items.length;
     if (['CUSTOMER#', 'DEAL#', 'EQUITY-SOLD#', 'EQUITY-PROJECTION#'].includes(prefix)) reads.primary += Items.length;
     return {Items, LastEvaluatedKey: offset + pageSize < keys.length ? {PK, SK: keys[offset + pageSize - 1]} : undefined};
   }} as unknown as DynamoDBDocumentClient);
@@ -484,7 +494,8 @@ test('ready equity index reads details only for the match across 201 sold custom
   assert.deepEqual(result.data.map(row => row.dealId), ['d0']);
   assert.equal(result.counts.servicedRecently, 1);
   assert.deepEqual(reads.queries, ['EQUITY-PROJECTION#', 'EQUITY-PROJECTION#', 'EQUITY-PROJECTION#', 'EQUITY-PROJECTION#',
-    'EQUITY-BY-CUSTOMER#c0#REPAIR-ORDER#', 'EQUITY-BY-CUSTOMER#c0#SERVICE-APPOINTMENT#', 'EQUITY-BY-CUSTOMER#c0#LEAD#']);
+    'EQUITY-BY-CUSTOMER#c0#REPAIR-ORDER#', 'EQUITY-BY-CUSTOMER#c0#SERVICE-APPOINTMENT#', 'EQUITY-BY-CUSTOMER#c0#LEAD#',
+    'EQUITY-PROJECTION-SALE#c0#']);
   assert.deepEqual(reads.gets, ['EQUITY-INDEX#ready', 'EQUITY-PROJECTION#ready', 'REPAIR-ORDER#r0', 'SERVICE-APPOINTMENT#a0', 'LEAD#l0', 'DEAL#d0', 'VEHICLE#v0']);
 });
 
@@ -617,39 +628,43 @@ async function projectedFixture() {
     {...event, id: 'delete-' + record.id, aggregateId: record.id, aggregateVersion: record.version + 1, type: `${record.kind}.deleted`});
   const mine = (search = '') => repo.equityMining({now, search});
   const projection = (id = 'one') => rows.get('EQUITY-PROJECTION#' + id) as {
-    customer: typeof customer; sold: {dealId: string}[]; soldCount: number; latestSaleDate: string | null; oldestSaleDate: string | null
+    customer: typeof customer; soldCount: number; latestSaleDate: string | null; oldestSaleDate: string | null
   };
   return {repo, rows, reads, customer, sale, save, write, remove, projection, mine, event};
 }
 
 test('a deal becoming sold joins the projection in key order with both sale extrema', async () => {
-  const {customer, sale, save, projection, mine} = await projectedFixture();
+  const {customer, sale, save, projection, mine, rows} = await projectedFixture();
   await save(customer, {...sale, status: 'working'}, {...sale, id: 'z', history: [], updatedAt: now.toISOString()});
   assert.equal(projection().soldCount, 1);
   await save({...sale, version: 2});
-  assert.deepEqual(projection().sold.map(s => s.dealId), ['sale', 'z']);
+  assert.ok(!('sold' in projection()));
+  assert.deepEqual([...rows.keys()].filter(key => key.startsWith('EQUITY-PROJECTION-SALE#one#')).sort()
+    .map(key => (rows.get(key) as {dealId: string}).dealId), ['sale', 'z']);
   assert.equal(projection().oldestSaleDate, sale.updatedAt);
   assert.equal(projection().latestSaleDate, now.toISOString());
   assert.equal((await mine()).summary.soldDeals, 2);
 });
 
 test('reversing the last sale clears both dates and retains the customer', async () => {
-  const {customer, sale, save, projection, mine} = await projectedFixture();
+  const {customer, sale, save, projection, mine, rows} = await projectedFixture();
   await save(customer, sale);
   await save({...sale, status: 'working', version: 2});
   assert.equal(projection().soldCount, 0);
+  assert.ok(!rows.has('EQUITY-PROJECTION-SALE#one#sale'));
   assert.equal(projection().oldestSaleDate, null);
   assert.equal(projection().latestSaleDate, null);
   assert.equal((await mine()).summary.soldDeals, 0);
 });
 
 test('reassigning a sold deal touches only its two projections', async () => {
-  const {customer, sale, save, projection, reads, mine} = await projectedFixture();
+  const {customer, sale, save, projection, reads, mine, rows} = await projectedFixture();
   await save(customer, sale, {...customer, id: 'two'});
   reads.gets.length = 0;
   await save({...sale, version: 2, customerId: 'two'});
   assert.deepEqual(reads.queries, []);
-  assert.deepEqual(reads.gets, ['DEAL#sale', 'EQUITY-PROJECTION#one', 'EQUITY-PROJECTION#two']);
+  assert.deepEqual(reads.gets, ['DEAL#sale', 'EQUITY-PROJECTION#one', 'EQUITY-PROJECTION-SALE#one#sale', 'EQUITY-PROJECTION#two']);
+  assert.ok(!rows.has('EQUITY-PROJECTION-SALE#one#sale') && rows.has('EQUITY-PROJECTION-SALE#two#sale'));
   assert.equal(projection().soldCount, 0);
   assert.equal(projection('two').soldCount, 1);
   assert.equal((await mine()).data[0].customerId, 'two');
@@ -659,6 +674,7 @@ test('deleting a deal removes both sale references and writes the event', async 
   const {customer, sale, save, remove, rows, projection, mine} = await projectedFixture();
   await save(customer, sale);
   await remove(sale);
+  assert.ok(!rows.has('EQUITY-PROJECTION-SALE#one#sale'));
   assert.ok(rows.has('EVENT#delete-sale') && !rows.has('EQUITY-SOLD#sale'));
   assert.equal(projection().soldCount, 0);
   assert.equal((await mine()).summary.soldDeals, 0);
@@ -708,7 +724,12 @@ test('ready primary reads stay at one row per customer across 240 sales and a ma
     }
   }
   assert.equal(rows.get(projectionMarker), true);
+  reads.gets.length = reads.items = reads.bytes = 0;
   assert.equal((await mine('miss')).summary.soldDeals, 240);
+  assert.equal(reads.saleRows, 0);
+  assert.equal(reads.items, 8);
+  assert.ok(reads.bytes < 4096);
+  assert.deepEqual(reads.gets, ['EQUITY-INDEX#ready', projectionMarker]);
   assert.equal(reads.primary, 6);
   assert.ok(reads.queries.every(prefix => prefix === 'EQUITY-PROJECTION#'));
 });
@@ -728,6 +749,7 @@ test('projection backfill resumes the failed deal page across cold starts and ke
   const expected = await mine();
   rows.delete(projectionMarker);
   rows.delete('EQUITY-PROJECTION#one');
+  for (const key of rows.keys()) if (key.startsWith('EQUITY-PROJECTION-SALE#one#')) rows.delete(key);
   const fresh = () => equityDynamo(new Map([['TENANT#A', rows]]), 2);
   const run = (client = fresh()) => client.dynamo.forTenant('A').equityMining({now, search: ''});
   assert.deepEqual(await run(), expected);
@@ -795,4 +817,125 @@ test('customer imports fit 32 projections with the inline report and reject 33 b
   await repo.commitMigration(batch(32));
   assert.equal(rows.size, 102);
   assert.ok(rows.has('EQUITY-PROJECTION#c31'));
+});
+
+function embedSales(rows: Map<string, unknown>, id: string) {
+  const prefix = 'EQUITY-PROJECTION-SALE#' + id + '#';
+  const sold = [...rows.keys()].filter(key => key.startsWith(prefix)).sort().map(key => {
+    const sale = rows.get(key);
+    rows.delete(key);
+    return sale;
+  });
+  const key = 'EQUITY-PROJECTION#' + id;
+  rows.set(key, {...rows.get(key) as object, sold});
+}
+
+test('empty and broad searches page activity once per kind and narrow searches read only matching sales', async () => {
+  const {customer, sale, save, write, rows} = await projectedFixture();
+  const memory = new MemoryRepositories().forTenant('A');
+  const ids = Array.from({length: 40}, (_, i) => 'buyer-' + i);
+  for (const [i, id] of ids.entries()) {
+    const base = {tenantId: 'A', version: 1, customerId: id, createdAt: sale.updatedAt, updatedAt: sale.updatedAt};
+    const lead = {...base, id: 'lead-' + i, kind: 'lead'} as Lead;
+    const order = {...base, id: 'ro-' + i, kind: 'repair-order', vehicleId: null, vehicleDescription: 'Civic',
+      recommendations: [{id: 'rec', description: 'Service', status: 'declined', estimatedPriceCents: 12345}]} as RepairOrder;
+    const visit = {...base, id: 'visit-' + i, kind: 'service-appointment', vehicleId: sale.vehicleId,
+      status: 'scheduled', scheduledStart: '2026-09-01T12:00:00Z'} as ServiceAppointment;
+    const records = [{...customer, id, name: (i < 30 ? 'West ' : 'East ') + id}, lead, order, visit,
+      ...Array.from({length: 12}, (_, j) => ({...sale, customerId: id, id: id + '-' + j, leadId: lead.id,
+        history: [], updatedAt: i === 39 ? '2020-01-01T00:00:00.000Z' : sale.updatedAt}))];
+    for (const batch of [records.slice(0, 8), records.slice(8)]) {
+      await save(...batch);
+      await memory.crmWrite(batch.map(write));
+    }
+  }
+  const legacy = new Map(rows);
+  for (const id of ids) embedSales(legacy, id);
+  const run = async (data: Map<string, unknown>, search: string) => {
+    const {dynamo, reads} = equityDynamo(new Map([['TENANT#A', data]]), 10);
+    const result = await dynamo.forTenant('A').equityMining({now, search});
+    assert.deepEqual(result, await memory.equityMining({now, search}));
+    assert.equal(result.summary.soldDeals, 480);
+    return reads;
+  };
+  for (const [search, matches] of [['', 40], ['west', 30], ['west buyer-29', 1], ['miss', 0]] as const) {
+    const reads = await run(rows, search);
+    const embedded = await run(legacy, search);
+    assert.equal(embedded.saleRows, 0);
+    assert.equal(reads.saleRows, 12 * matches);
+    const saleQueries = reads.queries.filter(key => key.startsWith('EQUITY-PROJECTION-SALE#'));
+    assert.equal(saleQueries.length, matches * 2);
+    if (matches === 1) assert.deepEqual(saleQueries, Array(2).fill('EQUITY-PROJECTION-SALE#buyer-29#'));
+    assert.equal(reads.gets.filter(key => key.startsWith('DEAL#')).length, 12 * matches);
+    assert.equal(reads.queries.filter(key => key.startsWith('EQUITY-BY-CUSTOMER#')).length, matches === 1 ? 3 : 0);
+    for (const prefix of ['LEAD#', 'REPAIR-ORDER#', 'SERVICE-APPOINTMENT#']) {
+      assert.equal(reads.queries.filter(q => q === prefix).length, matches > 1 ? 4 : 0);
+      assert.equal(reads.gets.filter(q => q.startsWith(prefix)).length, matches === 1 ? 1 : 0);
+    }
+    assert.equal(reads.items, 42 + 24 * matches + (matches > 1 ? 120 : matches * 6));
+    assert.ok(reads.bytes < embedded.bytes * 0.90, `${search}: ${reads.bytes} vs ${embedded.bytes}`);
+  }
+});
+
+test('240 sales keep a small summary and a failed legacy conversion retries without losing sales', async () => {
+  const {customer, sale, save, write, rows, projection, mine, reads} = await projectedFixture();
+  const memory = new MemoryRepositories().forTenant('A');
+  await save(customer);
+  await memory.crmWrite([write(customer)]);
+  for (let i = 0; i < 240; i += 10) {
+    const batch = Array.from({length: 10}, (_, j) => ({...sale, id: 's' + String(i + j).padStart(3, '0')}));
+    await save(...batch);
+    await memory.crmWrite(batch.map(write));
+  }
+  const expected = await memory.equityMining({now, search: 'jamie'});
+  assert.equal(expected.data.length, 240);
+  assert.equal(projection().soldCount, 240);
+  assert.ok(Buffer.byteLength(JSON.stringify({PK: reads.pk, SK: 'EQUITY-PROJECTION#one', data: projection()})) < 512);
+  assert.deepEqual(await mine('jamie'), expected);
+  assert.equal(reads.saleRows, 240);
+  embedSales(rows, 'one');
+  assert.deepEqual(await mine('jamie'), expected);
+  reads.failWrite = 'EQUITY-PROJECTION-SALE#one#s120';
+  await assert.rejects(save({...customer, version: 2}), /index write failed/);
+  assert.ok('sold' in projection());
+  assert.deepEqual(await mine('jamie'), expected);
+  assert.equal(reads.saleRows, 240);
+  reads.failWrite = '';
+  await save({...customer, version: 2});
+  assert.ok(!('sold' in projection()));
+  assert.deepEqual(await mine('jamie'), expected);
+  assert.equal(reads.saleRows, 480);
+});
+
+test('a legacy deal edit publishes sibling sales and recomputes extrema across pages', async () => {
+  const {customer, sale, save, rows, projection, mine, reads} = await projectedFixture();
+  const dated = (year: number) => ({...sale, id: 'd' + year, updatedAt: year + '-01-01T00:00:00.000Z', history: []});
+  await save(customer, ...[2019, 2020, 2021, 2022, 2023].map(dated));
+  embedSales(rows, 'one');
+  reads.failWrite = 'EQUITY-PROJECTION#one';
+  await assert.rejects(save({...dated(2019), version: 2, status: 'working'}), /index write failed/);
+  assert.ok(!rows.has('EQUITY-PROJECTION-SALE#one#d2020'));
+  assert.equal((await mine()).summary.soldDeals, 5);
+  reads.failWrite = '';
+  await save({...dated(2019), version: 2, status: 'working'});
+  assert.equal(projection().oldestSaleDate, dated(2020).updatedAt);
+  await save({...dated(2023), version: 2, status: 'working'}, {...dated(2020), version: 2, status: 'working'});
+  assert.equal(projection().oldestSaleDate, dated(2021).updatedAt);
+  assert.equal(projection().latestSaleDate, dated(2022).updatedAt);
+  assert.deepEqual((await mine()).data.map(entry => entry.dealId), ['d2021', 'd2022']);
+});
+
+test('declined work keeps the first deal by key when sale dates tie across pages', async () => {
+  const {customer, sale, save, rows, mine} = await projectedFixture();
+  const base = {tenantId: 'A', version: 1, customerId: customer.id, createdAt: sale.updatedAt, updatedAt: sale.updatedAt};
+  const order = {...base, id: 'ro', kind: 'repair-order', vehicleId: null, vehicleDescription: 'Civic',
+    recommendations: [{id: 'rec', description: 'Service', status: 'pending', estimatedPriceCents: 12345}]} as RepairOrder;
+  await save(customer, order, ...['z', 'b', 'a'].flatMap(id => [
+    {...base, kind: 'lead', id: 'lead-' + id} as Lead,
+    {...sale, id, leadId: 'lead-' + id}
+  ]));
+  const result = await mine();
+  assert.equal(result.declinedWork[0].leadId, 'lead-a');
+  embedSales(rows, customer.id);
+  assert.deepEqual(await mine(), result);
 });
