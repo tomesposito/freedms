@@ -44,8 +44,8 @@ async function references(repo: TenantRepository, vehicle: unknown, assignee: un
   return {vehicleId, assigneeId};
 }
 export async function createLead(repo: TenantRepository, principal: Principal, b: Record<string, unknown>, now: Date,
-  {agent = false, adfBodyCapture = false, adfLegacyCaptureId, adfVehicle}: {
-    agent?: boolean; adfBodyCapture?: boolean; adfLegacyCaptureId?: string; adfVehicle?: () => Promise<string | null>} = {}) {
+  {agent = false, adfBodyCapture = false, adfLegacyCaptureIds = [], adfVehicle}: {
+    agent?: boolean; adfBodyCapture?: boolean; adfLegacyCaptureIds?: string[]; adfVehicle?: () => Promise<string | null>} = {}) {
   onlyKeys(b, ['customerId', 'customer', 'vehicleId', 'vehicleDescription', 'source', 'sourceDetail', 'assigneeId', 'captureId', 'captureOwner', 'capturedAt']);
   captureOwner(b, principal);
   const captureId = b.captureId === undefined ? undefined : captureUuid(b.captureId);
@@ -64,10 +64,9 @@ export async function createLead(repo: TenantRepository, principal: Principal, b
       id = hash(`adf-repeat:${existing.id}`);
       existing = await repo.crmGet('lead', id);
     }
-    // Pre-namespace submission IDs never expire, just like current provider IDs.
-    if (adfLegacyCaptureId) {
-      const legacy = await repo.crmGet('lead', captureKey(principal, adfLegacyCaptureId));
-      if (legacy?.captureId === adfLegacyCaptureId) return result(legacy, legacy.captureDuplicateCustomerIds ?? []);
+    for (const legacyId of adfLegacyCaptureIds) {
+      const legacy = await repo.crmGet('lead', captureKey(principal, legacyId));
+      if (legacy?.captureId === legacyId) return result(legacy, legacy.captureDuplicateCustomerIds ?? []);
     }
   }
   if (!!b.customerId === !!b.customer) throw invalid('Choose an existing customer or supply a new customer.');
@@ -117,10 +116,18 @@ export async function intake(request: ApiRequest, repositories: RepositoryFactor
   const body = request.body ?? '';
   const parsed = parseAdf(body);
   const captureId = adfCaptureId(body, parsed.submissionId, parsed.providerIdentity);
+  const adfLegacyCaptureIds: string[] = [];
+  if (parsed.submissionId) {
+    // Try the pre-#354 submission ID first, then the exact body used before #337.
+    if (parsed.providerIdentity) adfLegacyCaptureIds.push(adfCaptureId(body, parsed.submissionId));
+    adfLegacyCaptureIds.push(adfCaptureId(body));
+  }
   // Defer inventory reads until createLead has resolved the entire replay chain.
   const data = await createLead(repo, {tenantId, userId: 'intake', role: 'staff'}, {...parsed.input, captureId}, now, {
+    // Without a submission ID, old and new captures are indistinguishable.
+    // Keep the 30-day window for both so a later inquiry can start a new lead.
     adfBodyCapture: !parsed.submissionId,
-    adfLegacyCaptureId: parsed.submissionId && parsed.providerIdentity ? adfCaptureId(body, parsed.submissionId) : undefined,
+    adfLegacyCaptureIds,
     adfVehicle: async () => {
       if (parsed.vin) return repo.uniqueVehicleId('vin', parsed.vin);
       return parsed.stockNumber ? repo.uniqueVehicleId('stockNumber', parsed.stockNumber) : null;

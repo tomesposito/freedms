@@ -1,3 +1,8 @@
+## December 28, 2026
+
+### Fixed
+- When a provider resends an identical lead with a reference number from before the update, your pipeline now shows just the original lead.
+
 ## December 27, 2026
 
 ### Fixed
