@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DynamoDBDocumentClient, GetCommand, QueryCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
-import { migrationEntities, type MigrationImport, type MigrationPreview } from '@freedms/shared';
+import { migrationBatchLimit, migrationEntities, migrationEntityRowLimits, type MigrationImport, type MigrationPreview } from '@freedms/shared';
 import { LocalTokens } from '../src/auth.js';
 import { DynamoRepositories } from '../src/dynamo.js';
 import { createHandler } from '../src/handler.js';
 import { MemoryRepositories } from '../src/memory.js';
-import type { MigrationCommit, TenantRepository } from '../src/repository.js';
+import { migrationItemCount, type MigrationCommit, type MigrationRecord, type TenantRepository } from '../src/repository.js';
 import { bodyLimit } from '../src/quick-entry.js';
 
 const now = new Date('2026-11-25T12:00:00.000Z');
@@ -277,4 +277,32 @@ test('migration approval names the sale and rejects any vehicle change after the
     assert.deepEqual(await repo.crmList('deal'), []);
     assert.equal((await repo.migrationHistory()).length, 3);
   }
+});
+
+test('published per-entity row limits fit the approval transaction and one more row does not (#365)', () => {
+  // The help article and the in-app guidance quote migrationEntityRowLimits.
+  // Pin each number against migrationItemCount, the same count the approval
+  // path enforces (101 items unguarded, 100 with deal guards), so a future
+  // limit change fails here instead of leaving the docs stale.
+  const records = (entity: keyof typeof migrationEntityRowLimits, count: number): MigrationRecord[] =>
+    Array.from({length: count}, (_, i) => (entity === 'inventory'
+      ? {status: 'available'}
+      : entity === 'customers' ? {kind: 'customer', id: 'c' + i}
+      : entity === 'leads' ? {kind: 'lead', id: 'l' + i}
+      : {kind: 'deal', id: 'd' + i, customerId: 'c' + i, status: 'working'}) as unknown as MigrationRecord);
+  assert.equal(migrationEntityRowLimits.inventory, migrationBatchLimit);
+  for (const entity of migrationEntities) {
+    const limit = migrationEntityRowLimits[entity];
+    const guards = (count: number) => entity === 'deals' ? count : 0;
+    const cap = entity === 'deals' ? 100 : 101;
+    assert.ok(migrationItemCount(records(entity, limit), guards(limit)) <= cap,
+      `${entity}: ${limit} rows must fit one approval transaction`);
+    if (entity !== 'inventory') assert.ok(migrationItemCount(records(entity, limit + 1), guards(limit + 1)) > cap,
+      `${entity}: ${limit + 1} rows must not fit`);
+  }
+  // Sold deals charge a projection and two index rows each, so a file of
+  // sold deals hits the cap well before the open-deal limit.
+  const sold = (count: number): MigrationRecord[] => Array.from({length: count}, (_, i) =>
+    ({kind: 'deal', id: 's' + i, customerId: 'c' + i, status: 'sold'}) as unknown as MigrationRecord);
+  assert.ok(migrationItemCount(sold(migrationEntityRowLimits.deals), 0) > 100);
 });

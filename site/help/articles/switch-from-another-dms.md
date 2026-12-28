@@ -8,7 +8,14 @@ related: add-inventory, work-a-lead, pencil-a-deal
 ---
 ## Prepare your exports
 
-Export one type of record per CSV file, with column headings and up to 47 data rows. Keep the old system’s record count and any dollar totals for each file.
+Export one type of record per CSV file, with column headings. How many data rows fit in one file depends on the record type:
+
+- Inventory: up to 47 rows per file.
+- Customers: up to 32 rows per file.
+- Leads: up to 32 rows per file.
+- Open deals: up to 32 rows per file. Deals already marked sold take more room, so keep those files smaller.
+
+Split a larger export into files under these sizes, one type at a time. If a file is still too large, freeDMS says so at preview, before anything is imported. Keep the old system’s record count and any dollar totals for each file.
 
 Start with Inventory and Customers. Keep the old customer IDs so later files can link to those customers. Import Leads before Open deals that reference them. Include a customer reference and a VIN or stock number on each open deal.
 

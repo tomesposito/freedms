@@ -5,6 +5,7 @@
 - Equity mining searches run faster at stores with long customer histories.
 
 ### Fixed
+- The guide for switching from another DMS now gives the right file size for each kind of record: up to 47 inventory rows, or 32 customers, leads or open deals per file. The import screen shows the same limit for the file type you pick.
 - Website chat checks your AI credit balance quickly and accurately, even when many past chats are waiting for refunds.
 - When a provider resends an identical lead with a reference number from before the update, your pipeline now shows just the original lead.
 
