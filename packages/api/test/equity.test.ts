@@ -1,6 +1,6 @@
 import {readFileSync} from 'node:fs';
 import {GetCommand, QueryCommand, PutCommand, TransactWriteCommand, type DynamoDBDocumentClient} from '@aws-sdk/lib-dynamodb';
-import {DynamoRepositories} from '../src/dynamo.js';
+import {FOREGROUND_BACKFILL_BUDGET as budget, DynamoRepositories} from '../src/dynamo.js';
 import type {MigrationCommit} from '../src/repository.js';
 import {crm} from '../src/crm.js';
 import { test } from 'node:test';
@@ -289,7 +289,7 @@ test('indexed joins return the exact payload for repeat customers with several d
 });
 
 function equityDynamo(partitions: Map<string, Map<string, unknown>>, pageSize = 1) {
-  const reads = {primary: 0, items: 0, bytes: 0, saleRows: 0, pk: 'TENANT#A', failWrite: '', migrating: false, steps: [] as [string, string | undefined][], gets: [] as string[], queries: [] as string[]};
+  const reads = {transactions: 0, primary: 0, items: 0, bytes: 0, saleRows: 0, pk: 'TENANT#A', failWrite: '', migrating: false, steps: [] as [string, string | undefined][], gets: [] as string[], queries: [] as string[]};
   const count = (item: unknown) => {
     reads.items++;
     reads.bytes += Buffer.byteLength(JSON.stringify(item));
@@ -298,6 +298,7 @@ function equityDynamo(partitions: Map<string, Map<string, unknown>>, pageSize = 
   const dynamo = new DynamoRepositories('table', {send: async (command: GetCommand | QueryCommand | PutCommand | TransactWriteCommand) => {
     const rows = partitions.get(reads.pk)!;
     if (command instanceof TransactWriteCommand) {
+      reads.transactions++;
       const items = command.input.TransactItems!;
       assert.ok(items.length <= 100);
       assert.equal(new Set(items.map(i => (i.Put?.Item ?? i.Delete?.Key ?? i.ConditionCheck?.Key)?.SK)).size, items.length);
@@ -344,7 +345,9 @@ function equityDynamo(partitions: Map<string, Map<string, unknown>>, pageSize = 
     const {':pk': PK, ':lo': lo, ':hi': hi, ':prefix': prefix = 'EQUITY-PROJECTION#'} = input.ExpressionAttributeValues!;
     assert.equal(input.KeyConditionExpression, lo ? 'PK = :pk AND SK BETWEEN :lo AND :hi' : 'PK = :pk AND begins_with(SK, :prefix)');
     assert.equal(PK, reads.pk);
-    assert.equal(input.Limit, 100);
+    assert.equal(input.Limit, reads.migrating ? budget : 100);
+    const limit = Math.min(pageSize, input.Limit!);
+    if (prefix === 'CUSTOMER#') reads.migrating = false;
     assert.equal(input.FilterExpression, undefined);
     reads.queries.push(prefix);
     if (!prefix.startsWith('EQUITY-') && prefix !== 'CUSTOMER#') {
@@ -367,14 +370,14 @@ function equityDynamo(partitions: Map<string, Map<string, unknown>>, pageSize = 
     }
     const fields = input.ProjectionExpression?.split(', ').map(path => input.ExpressionAttributeNames![path.split('.')[1]]);
     if (prefix === 'CUSTOMER#' && !fields?.includes('version')) assert.deepEqual(fields, ['id', 'tenantId', 'name', 'consent']);
-    const Items = keys.slice(offset, offset + pageSize).map(SK => {
+    const Items = keys.slice(offset, offset + limit).map(SK => {
       const row = rows.get(SK) as Record<string, unknown>;
       return fields ? {data: Object.fromEntries(fields.map(field => [field, row[field]]))} : {PK, SK, data: row};
     });
     Items.forEach(count);
     if (prefix.startsWith('EQUITY-PROJECTION-SALE#')) reads.saleRows += Items.length;
     if (['CUSTOMER#', 'DEAL#', 'EQUITY-SOLD#', 'EQUITY-PROJECTION#'].includes(prefix)) reads.primary += Items.length;
-    return {Items, LastEvaluatedKey: offset + pageSize < keys.length ? {PK, SK: keys[offset + pageSize - 1]} : undefined};
+    return {Items, LastEvaluatedKey: offset + limit < keys.length ? {PK, SK: keys[offset + limit - 1]} : undefined};
   }} as unknown as DynamoDBDocumentClient);
   return {reads, dynamo};
 }
@@ -466,23 +469,24 @@ test('ready equity index reads details only for the match across 201 sold custom
   const repo = dynamo.forTenant('A');
   const warm = await repo.equityMining({search: 'jam', now});
   const count = () => [...rows.keys()].filter(k => k.startsWith('EQUITY-SOLD#') || k.startsWith('EQUITY-BY-CUSTOMER#')).length;
-  assert.equal(count(), 100);
+  const pages = Math.ceil(201 / budget);
+  assert.equal(count(), budget);
   assert.ok(!rows.has('EQUITY-INDEX#ready'));
   const steps = [...reads.steps];
-  for (let i = 1; i < 12; i++) {
+  for (let i = 1; i < 4 * pages; i++) {
     const fresh = equityDynamo(new Map([['TENANT#A', rows]]), 100);
     assert.deepEqual(await fresh.dynamo.forTenant('A').equityMining({search: 'jam', now}), warm);
-    assert.equal(rows.has('EQUITY-INDEX#ready'), i === 11);
-    assert.equal(count(), Math.floor(i / 3) * 201 + [100, 200, 201][i % 3]);
+    assert.equal(rows.has('EQUITY-INDEX#ready'), i === 4 * pages - 1);
+    assert.equal(count(), Math.floor(i / pages) * 201 + Math.min(201, (i % pages + 1) * budget));
     steps.push(...fresh.reads.steps);
   }
   for (const prefix of ['DEAL#', 'LEAD#', 'REPAIR-ORDER#', 'SERVICE-APPOINTMENT#']) {
     const keys = [...rows.keys()].filter(k => k.startsWith(prefix)).sort();
-    assert.deepEqual(steps.splice(0, 3), [[prefix, undefined], [prefix, keys[99]], [prefix, keys[199]]]);
+    assert.deepEqual(steps.splice(0, pages), Array.from({length: pages}, (_, i) => [prefix, keys[i * budget - 1]]));
   }
   assert.equal(steps.length, 0);
   reads.queries.length = reads.gets.length = 0;
-  for (let i = 0; i < 6; i++) assert.deepEqual(await repo.equityMining({search: 'jam', now}), warm);
+  for (let i = 0; i < 2 * pages; i++) assert.deepEqual(await repo.equityMining({search: 'jam', now}), warm);
   assert.equal(rows.get('EQUITY-PROJECTION#ready'), true);
   reads.queries.length = reads.gets.length = reads.primary = 0;
   const result = await repo.equityMining({search: 'jam', now});
@@ -875,6 +879,32 @@ test('empty and broad searches page activity once per kind and narrow searches r
     assert.equal(reads.items, 42 + 24 * matches + (matches > 1 ? 120 : matches * 6));
     assert.ok(reads.bytes < embedded.bytes * 0.90, `${search}: ${reads.bytes} vs ${embedded.bytes}`);
   }
+});
+
+test('a legacy sales conversion shares the foreground budget and resumes inside a customer', async () => {
+  const {customer, sale, save, rows, projection, mine} = await projectedFixture();
+  await save(customer, ...Array.from({length: budget - 1}, (_, i) => ({...customer, id: 'a' + i})));
+  for (let i = 0; i < 110; i += 10) {
+    await save(...Array.from({length: 10}, (_, j) => ({...sale, id: 's' + (i + j)})));
+  }
+  const expected = await mine();
+  embedSales(rows, 'one');
+  rows.delete(projectionMarker);
+  const step = async () => {
+    const {reads, dynamo} = equityDynamo(new Map([['TENANT#A', rows]]), 100);
+    assert.deepEqual(await dynamo.forTenant('A').equityMining({now, search: ''}), expected);
+    return reads.transactions;
+  };
+  assert.equal(await step(), budget);
+  assert.ok('sold' in projection());
+  const staged = () => [...rows.keys()].filter(k => k.startsWith('EQUITY-PROJECTION-SALE#one#')).length;
+  assert.equal(staged(), 99);
+  assert.equal(await step(), 2); // Remaining sales and summary, without replaying the first 99.
+  assert.equal(staged(), 110);
+  assert.ok(!('sold' in projection()));
+  for (let i = 0; i < 110; i += budget) assert.equal(await step(), Math.min(budget, 110 - i));
+  assert.equal(rows.get(projectionMarker), true);
+  assert.equal(await step(), 0);
 });
 
 test('240 sales keep a small summary and a failed legacy conversion retries without losing sales', async () => {

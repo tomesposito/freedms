@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
 import type { Invite, OutboxEvent, Vehicle } from '@freedms/shared';
-import { DynamoRepositories, PUBLIC_SEARCH_READ_BUDGET, VEHICLE_LOOKUP_METADATA_READS } from '../src/dynamo.js';
+import { FOREGROUND_BACKFILL_BUDGET as budget, DynamoRepositories, PUBLIC_SEARCH_READ_BUDGET, VEHICLE_LOOKUP_METADATA_READS } from '../src/dynamo.js';
 const vehicle: Vehicle = {id: 'v', tenantId: 'A', version: 1, mileage: null, stockNumber: 'test', vin: '1HGCM82633A004352', year: 2003, make: 'Test', model: 'Test', trim: '', status: 'available', listPrice: 0, cost: 0, reconCosts: [], dateStocked: '2026-10-19', location: '', notes: '', createdAt: '2026-10-19T00:00:00Z', updatedAt: '2026-10-19T00:00:00Z'};
 const event: OutboxEvent = {id: 'e', tenantId: 'A', actorId: 'user', aggregateId: 'v', aggregateVersion: 1, type: 'vehicle.created', occurredAt: vehicle.createdAt, deliveryStatus: 'pending'};
 test('Dynamo uses tenant partition keys for every read and follows all list pages', async () => {
@@ -437,6 +437,7 @@ function statusDynamo(pageSize = 2) {
   const store = (item: Item) => table.set(item.PK + '/' + item.SK, item);
   const queries: QueryCommand[] = [];
   const stats = {gets: 0, vehicleGets: 0, lookupMetadata: 0, lookupRows: 0, sourceRows: 0, projectionRows: 0, loseCursor: false};
+  const migration = {items: 0, bytes: 0}, fallback = {items: 0, bytes: 0};
   const transactions: TransactWriteCommand[] = [];
   const client = {send: async (command: GetCommand | QueryCommand | TransactWriteCommand | PutCommand) => {
     if (command instanceof GetCommand) {
@@ -468,7 +469,12 @@ function statusDynamo(pageSize = 2) {
       const rows = [...table.values()].filter(row => row.PK === values[':pk'] && row.SK.startsWith(values[':prefix'])
         && row.SK > (command.input.ExclusiveStartKey?.SK ?? '')).sort((a, b) => a.SK < b.SK ? -1 : 1);
       const items = rows.slice(0, Math.min(pageSize, command.input.Limit ?? Infinity));
-      if (values[':prefix'] === 'VEHICLE#') stats.sourceRows += items.length;
+      if (values[':prefix'] === 'VEHICLE#') {
+        stats.sourceRows += items.length;
+        const cost = command.input.Limit ? migration : fallback;
+        cost.items += items.length;
+        for (const item of items) cost.bytes += Buffer.byteLength(JSON.stringify(item));
+      }
       if (values[':prefix'].startsWith('VEHICLE-LOOKUP#')) stats.lookupRows += items.length;
       if (values[':prefix'] === 'PUBLIC-SEARCH#') stats.projectionRows += items.length;
       const last = items.at(-1);
@@ -492,7 +498,7 @@ function statusDynamo(pageSize = 2) {
     assert.ok(keys.size <= 100);
     return {};
   }} as unknown as DynamoDBDocumentClient;
-  return {client, stats, table, store, queries, transactions};
+  return {client, stats, table, store, queries, transactions, migration, fallback};
 }
 
 test('ADF reads only exact matches on a fresh tenant and skips inventory entirely on replay', async () => {
@@ -590,6 +596,52 @@ test('vehicle lookup resumes a page at a time and detects ambiguity beyond the c
   assert.equal(stats.sourceRows, 0);
 });
 
+test('bounded status and search steps match a full operator drain across restarts and account for fallback separately', async () => {
+  const PK = 'TENANT#A';
+  const source = Array.from({length: 100}, (_, i) => {
+    const id = String(i).padStart(3, '0');
+    return {PK, SK: 'VEHICLE#' + id, data: {...vehicle, id, stockNumber: String(999 - i), notes: 'café ' + id}};
+  });
+  const cost = (items: typeof source) => ({items: items.length,
+    bytes: items.reduce((sum, item) => sum + Buffer.byteLength(JSON.stringify(item)), 0)});
+  const bulk = statusDynamo(100), sliced = statusDynamo(100);
+  for (const item of source) {
+    bulk.store(item);
+    sliced.store(item);
+  }
+  const operator = new DynamoRepositories('table', bulk.client);
+  await operator.backfillAvailable('A');
+  assert.equal(bulk.transactions.length, 200);
+  assert.equal(bulk.migration.items, 200);
+  for (const marker of ['STATUS-INDEX#ready', 'PUBLIC-SEARCH-INDEX#ready']) {
+    const search = marker.startsWith('PUBLIC');
+    const read = (factory: DynamoRepositories) => search
+      ? factory.forTenant('A').searchAvailable('test', 10)
+      : factory.forTenant('A').listStatuses(['available']);
+    const expected = await read(operator);
+    assert.equal(expected.length, search ? 10 : 100);
+    for (let start = 0; start < source.length; start += budget) {
+      const end = Math.min(start + budget, source.length);
+      const ready = end === source.length;
+      const before = sliced.transactions.length;
+      for (const counter of [sliced.migration, sliced.fallback]) counter.items = counter.bytes = 0;
+      // Discard all runtime state between committed steps.
+      assert.deepEqual(await read(new DynamoRepositories('table', sliced.client)), expected);
+      assert.equal(sliced.transactions.length - before, end - start);
+      assert.deepEqual(sliced.migration, cost(source.slice(start, end)));
+      assert.deepEqual(sliced.fallback, cost(ready ? [] : source.slice(search ? end : 0)));
+      assert.equal(sliced.table.has(PK + '/' + marker), ready);
+      const cursor = sliced.table.get(PK + '/!BACKFILL#' + marker)?.cursor;
+      assert.deepEqual(ready ? cursor : JSON.parse(cursor), ready ? 'done' : {phase: 0, key: {PK, SK: source[end - 1].SK}});
+    }
+    const before = sliced.transactions.length;
+    assert.deepEqual(await read(new DynamoRepositories('table', sliced.client)), expected);
+    assert.equal(sliced.transactions.length, before);
+    assert.deepEqual(sliced.fallback, {items: 0, bytes: 0});
+  }
+  assert.deepEqual(sliced.table, bulk.table);
+});
+
 test('status reads resume a page at a time and match the completed index, including limited searches', async () => {
   const {client, table, store, queries, transactions} = statusDynamo(100);
   const fresh = () => new DynamoRepositories('table', client);
@@ -601,7 +653,7 @@ test('status reads resume a page at a time and match the completed index, includ
   for (const data of source) store({PK, SK: 'VEHICLE#' + data.id, data});
   const statuses = () => repo().listStatuses(['reserved', 'sold', 'in recon', 'available', 'reserved']);
   const listed = await statuses();
-  assert.equal(transactions.length, 80);
+  assert.equal(transactions.length, source.slice(0, budget).filter(v => v.status !== 'sold').length);
   assert.equal(listed.length, 501);
   const featured = await repo().featuredAvailable();
   const token = source.filter(v => v.status === 'available').reverse().slice(0, 4);
@@ -610,8 +662,10 @@ test('status reads resume a page at a time and match the completed index, includ
   assert.equal(table.get(PK + '/STATUS-INDEX#ready')?.data, true);
   const pages = queries.filter(q => q.input.ExpressionAttributeValues?.[':prefix'] === 'VEHICLE#' && q.input.Limit);
   const cursors = [undefined, ...[99,199,299,399,499].map(i => 'VEHICLE#' + source[i].id)];
-  assert.deepEqual(pages.map(q => q.input.ExclusiveStartKey?.SK), [...cursors, ...cursors]);
-  assert.ok(pages.every(q => q.input.Limit === 100));
+  const statusStarts = [undefined, 'VEHICLE#' + source[budget - 1].id];
+  for (let i = 2 * budget; i < source.length; i += 100) statusStarts.push('VEHICLE#' + source[i - 1].id);
+  assert.deepEqual(pages.map(q => q.input.ExclusiveStartKey?.SK), [...statusStarts, ...cursors]);
+  assert.deepEqual(pages.map(q => q.input.Limit), [budget, budget, ...pages.slice(2).map(() => 100)]);
   assert.deepEqual(await statuses(), listed);
   assert.deepEqual(await repo().featuredAvailable(), featured);
   assert.deepEqual(await repo().searchAvailable('test', 4), token);
@@ -663,11 +717,11 @@ test('public search resumes across cold starts and hydrates only stock-ranked ma
       id: 'edit-' + v.id + '-' + v.version, type: 'vehicle.updated', aggregateId: v.id, aggregateVersion: v.version});
   };
   await edit({...lot[0], version: 2, stockNumber: '001'});
-  for (let i = 0; i < 17; i++) await parity('  ');
+  for (let i = budget; i < lot.length; i += budget) await parity('  ');
   assert.equal(table.get(PK + '/PUBLIC-SEARCH-INDEX#ready')?.data, true);
   const steps = queries.filter(q => q.input.Limit && q.input.ExpressionAttributeValues?.[':prefix'] === 'VEHICLE#');
   assert.deepEqual(steps.map(q => q.input.ExclusiveStartKey?.SK),
-    [undefined, ...Array.from({length: 17}, (_, i) => 'VEHICLE#' + lot[(i + 1) * 17 - 1].id)]);
+    [undefined, ...Array.from({length: Math.ceil(lot.length / budget) - 1}, (_, i) => 'VEHICLE#' + lot[(i + 1) * budget - 1].id)]);
   for (const tenantId of ['A', 'B']) {
     const data = {...vehicle, tenantId, stockNumber: tenantId === 'A' ? 'zzz' : '000', model: 'Accord'};
     await repo(tenantId).create(data, {...event, tenantId});
@@ -765,7 +819,8 @@ test('live status indexes bound hosted reads as sold history grows and stays in 
   }));
   assert.ok(!table.has('TENANT#A/STATUS-INDEX#ready'));
   await dynamo.backfillAvailable('A');
-  assert.equal(queries.filter(q => q.input.ExpressionAttributeValues?.[':prefix'] === 'VEHICLE#' && q.input.Limit === 100).length, 4);
+  assert.deepEqual(queries.filter(q => q.input.ExpressionAttributeValues?.[':prefix'] === 'VEHICLE#' && q.input.Limit)
+    .map(q => q.input.Limit), [budget, 100, 100, 100]);
   assert.ok(table.has('TENANT#A/STATUS-INDEX#ready'));
   for (const soldCount of [0, 200]) {
     for (let i = 0; i < soldCount; i++) await repo.create({...make('sold' + i, 22), status: 'sold'},

@@ -35,6 +35,11 @@ const projectionKey = (id: string) => projectionPrefix + (requireId(id) === 'rea
 const equityMarker = 'EQUITY-INDEX#ready';
 const soldPrefix = 'EQUITY-SOLD#';
 const indexPageSize = 100;
+// At most eight transactional attempts per foreground step, leaving capacity
+// for the request itself. Limit the query so Dynamo supplies the exact resume
+// key even for projected rows. The operator still drains full source pages.
+export const FOREGROUND_BACKFILL_BUDGET = 8;
+const reconAttempts = 3;
 // Beyond 16 customers, page through each activity kind once to avoid a
 // separate round trip for every customer, including those with no activity.
 const equityPointerThreshold = 16;
@@ -61,7 +66,9 @@ const lookupPuts = (TableName: string, PK: string, v: LookupRef) => lookupKeys(v
   ({Put: {TableName, Item: {PK, SK, data: {id: v.id}}}}));
 type MigrationEpoch = {version: number; search?: PublicSearchRef[]; lookup?: LookupRef[]};
 type IndexMarker = typeof lookupMarker | typeof searchMarker | typeof equityMarker | typeof projectionMarker | typeof statusMarker | typeof reconMarker;
-type IndexCursor = {phase: number; key?: Record<string, unknown>};
+type StagedSales = {customerId: string; version: number; offset: number};
+type IndexCursor = {phase: number; key?: Record<string, unknown>; staged?: StagedSales};
+type ProjectionBudget = {remaining: number; staged?: StagedSales};
 const dealFields: (keyof EquityDeal)[] = ['id', 'tenantId', 'version', 'status', 'customerId', 'leadId', 'vehicleId', 'updatedAt', 'history'];
 const projectionPhases = ['customer', 'deal'] as const;
 type ProjectionSource = (EquityCustomer & {kind: 'customer'; version: number}) | (EquityDeal & {kind: 'deal'});
@@ -112,7 +119,7 @@ export class DynamoRepositories implements RepositoryFactory {
   // Opt in at hosted entrypoints; legacy repository consumers retain their row layout.
   constructor(private table: string, private client = DynamoDBDocumentClient.from(new DynamoDBClient({})), private subjectBindings = false) {}
   private backfills = new Map<string, Promise<boolean | 'built'>>();
-  private sourcePage(PK: string, prefix: string, cursor?: Record<string, unknown>, fields: string[] = []) {
+  private sourcePage(PK: string, prefix: string, cursor?: Record<string, unknown>, fields: string[] = [], limit = indexPageSize) {
     const names: Record<string, string> = {'#data': 'data'};
     const projection = fields.map((field, i) => {
       names[`#field${i}`] = field;
@@ -122,7 +129,7 @@ export class DynamoRepositories implements RepositoryFactory {
       KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
       ExpressionAttributeValues: {':pk': PK, ':prefix': prefix},
       ...(projection ? {ProjectionExpression: projection, ExpressionAttributeNames: names} : {}),
-      Limit: indexPageSize, ConsistentRead: true, ExclusiveStartKey: cursor}));
+      Limit: limit, ConsistentRead: true, ExclusiveStartKey: cursor}));
   }
   private async *indexRows<T>(PK: string, prefix: string, fields: (keyof T & string)[] = []) {
     let cursor: Record<string, unknown> | undefined;
@@ -132,7 +139,7 @@ export class DynamoRepositories implements RepositoryFactory {
       cursor = page.LastEvaluatedKey;
     } while (cursor);
   }
-  // Share only the current step, even when the operator is draining all pages.
+  // Foreground callers never wait on a full operator page.
   private indexReady(tenantId: string, PK: string, marker: IndexMarker) {
     const id = PK + '/' + marker;
     let pending = this.backfills.get(id);
@@ -142,7 +149,7 @@ export class DynamoRepositories implements RepositoryFactory {
     }
     return pending;
   }
-  private async advanceIndex(tenantId: string, PK: string, marker: IndexMarker) {
+  private async advanceIndex(tenantId: string, PK: string, marker: IndexMarker, limit = FOREGROUND_BACKFILL_BUDGET) {
     const TableName = this.table;
     const ready = await this.client.send(new GetCommand({TableName, Key: {PK, SK: marker}, ConsistentRead: true}));
     if (ready.Item?.data) return true;
@@ -154,17 +161,27 @@ export class DynamoRepositories implements RepositoryFactory {
     // A terminal cursor lets another runtime finish publishing the marker
     // after a crash, without replaying a page or allowing a stale writer to win.
     if (expected !== 'done') {
-      const {phase, key}: IndexCursor = expected === undefined ? {phase: 0} : JSON.parse(expected);
+      const {phase, key, staged}: IndexCursor = expected === undefined ? {phase: 0} : JSON.parse(expected);
       const phases = marker === equityMarker ? equityPhases : marker === projectionMarker ? projectionPhases : undefined;
       const kind = phases?.[phase];
       const prefix = kind ? kind.toUpperCase() + '#' : 'VEHICLE#';
       const fields = kind === 'customer' ? ['id', 'tenantId', 'version', 'name', 'consent']
         : kind === 'deal' ? dealFields : kind ? ['id', 'tenantId', 'version', 'customerId'] : [];
-      const page = await this.sourcePage(PK, prefix, key, fields);
+      // Reserve all possible retries for each recon row.
+      const size = marker === reconMarker ? Math.floor(limit / reconAttempts) : limit;
+      const page = await this.sourcePage(PK, prefix, key, fields, size);
+      const budget: ProjectionBudget = {remaining: limit, staged};
+      let previousKey = key;
       for (const {SK, data, availableGroup} of page.Items ?? []) {
         assertScope(tenantId, data);
-        if (marker === projectionMarker) await this.backfillProjection(tenantId, PK, {...data, kind});
-        else if (kind && kind !== 'customer') await this.backfillEquityRow(PK, {...data, kind});
+        if (marker === projectionMarker) {
+          if (!budget.remaining || !await this.backfillProjection(tenantId, PK, {...data, kind}, budget)) {
+            await this.writeCursor(Key, expected, JSON.stringify({phase, key: previousKey, staged: budget.staged}));
+            return false;
+          }
+          previousKey = {PK, SK: prefix + data.id};
+          budget.staged = undefined;
+        } else if (kind && kind !== 'customer') await this.backfillEquityRow(PK, {...data, kind});
         else if (marker === lookupMarker) {
           if (!await this.backfillVehicleRefs(PK, SK, data, lookupPuts(TableName, PK, data))) return false;
         } else if (marker === searchMarker) {
@@ -186,7 +203,7 @@ export class DynamoRepositories implements RepositoryFactory {
   async backfillAvailable(tenantId: string): Promise<void> {
     const PK = `TENANT#${requireId(tenantId)}`;
     for (const marker of [statusMarker, searchMarker] as const) {
-      while (!await this.indexReady(tenantId, PK, marker)) {
+      while (!await this.advanceIndex(tenantId, PK, marker, indexPageSize)) {
         // Operator CLI only. Reload durable progress after each page or lost race.
       }
     }
@@ -226,7 +243,7 @@ export class DynamoRepositories implements RepositoryFactory {
   }
   // Fold a batch into one conditional write per affected customer. A stale
   // read of a sibling sale must never overwrite another transaction's change.
-  private async projectionWrites(tenantId: string, PK: string, records: ProjectionSource[], previous: EquityDeal[] = [], reserved = 0, backfill = false) {
+  private async projectionWrites(tenantId: string, PK: string, records: ProjectionSource[], previous: EquityDeal[] = [], reserved = 0, backfill?: ProjectionBudget) {
     const changes = new Map<string, {customer?: EquityCustomer; sales: Map<string, ProjectedSale | null>}>();
     const change = (id: string) => {
       if (!changes.has(id)) changes.set(id, {sales: new Map()});
@@ -246,7 +263,7 @@ export class DynamoRepositories implements RepositoryFactory {
       }
     }
     const items: Transaction = [];
-    const legacy: {guard: Transaction[number]; puts: Transaction}[] = [];
+    const legacy: {customerId: string; version: number; guard: Transaction[number]; puts: Transaction}[] = [];
     const TableName = this.table;
     for (const [id, delta] of changes) {
       const Key = {PK, SK: projectionKey(id)};
@@ -282,7 +299,7 @@ export class DynamoRepositories implements RepositoryFactory {
         data.soldCount = 0;
         data.latestSaleDate = data.oldestSaleDate = null;
         for (const sale of siblings) include(sale);
-        legacy.push({guard: {ConditionCheck: {TableName, Key, ...condition}},
+        legacy.push({customerId: id, version: current.version, guard: {ConditionCheck: {TableName, Key, ...condition}},
           puts: siblings.map(sale => ({Put: {TableName, Item: {...saleKey(sale.dealId), data: sale}}}))});
       } else if (data.soldCount) {
         // Inserts need no sibling reads. An update or replay may replace a
@@ -313,7 +330,7 @@ export class DynamoRepositories implements RepositoryFactory {
           : {Delete: {TableName, Key: saleKey(dealId)}});
       }
     }
-    for (const {guard, puts} of legacy) {
+    for (const {customerId, version, guard, puts} of legacy) {
       if (reserved + items.length + puts.length <= 100) {
         items.push(...puts);
         continue;
@@ -322,9 +339,17 @@ export class DynamoRepositories implements RepositoryFactory {
       // transaction. Every page checks the same version. A failed page is
       // invisible and retryable since readers prefer the embedded history
       // until the final summary switch commits with all actual changes.
-      for (let offset = 0; offset < puts.length; offset += 99) {
+      // A legacy customer can span several transactions. Resume only under
+      // the same summary guard, leaving the source cursor before this row.
+      const staged = backfill?.staged;
+      const start = staged?.customerId === customerId && staged.version === version ? staged.offset : 0;
+      for (let offset = start; offset < puts.length; offset += 99) {
         try {
           await this.client.send(new TransactWriteCommand({TransactItems: [guard, ...puts.slice(offset, offset + 99)]}));
+          if (backfill && --backfill.remaining === 0) {
+            backfill.staged = {customerId, version, offset: offset + 99};
+            return [];
+          }
         } catch (error) {
           if (error instanceof Error && error.name === 'TransactionCanceledException') throw conflict();
           throw error;
@@ -333,10 +358,12 @@ export class DynamoRepositories implements RepositoryFactory {
     }
     return items;
   }
-  private async backfillProjection(tenantId: string, PK: string, record: ProjectionSource) {
-    if (record.kind === 'deal' && record.status !== 'sold') return;
-    const writes = await this.projectionWrites(tenantId, PK, [record], [], 1, true);
-    if (!writes[0].Put) return; // customer phase complete, orphan deal
+  private async backfillProjection(tenantId: string, PK: string, record: ProjectionSource, budget: ProjectionBudget) {
+    if (record.kind === 'deal' && record.status !== 'sold') return true;
+    const writes = await this.projectionWrites(tenantId, PK, [record], [], 1, budget);
+    if (!writes.length) return false;
+    if (!writes[0].Put) return true; // customer phase complete, orphan deal
+    budget.remaining--;
     try {
       await this.client.send(new TransactWriteCommand({TransactItems: [
         {ConditionCheck: {TableName: this.table, Key: {PK, SK: record.kind.toUpperCase() + '#' + record.id},
@@ -349,6 +376,7 @@ export class DynamoRepositories implements RepositoryFactory {
       if (!(error instanceof Error && error.name === 'TransactionCanceledException' &&
         (error as {CancellationReasons?: {Code?: string}[]}).CancellationReasons?.[0]?.Code === 'ConditionalCheckFailed')) throw error;
     }
+    return true;
   }
   private async *projectionRows(PK: string) {
     // Exclude the marker itself from evaluated rows. IDs use [a-zA-Z0-9_-],
@@ -387,7 +415,7 @@ export class DynamoRepositories implements RepositoryFactory {
     // completion — but a version bump that keeps readyAt (a sale, say)
     // must not lose the row either: re-read and retry against the
     // current record before giving up on this vehicle.
-    for (let attempt = 0; attempt < 3 && data.readyAt; attempt++) {
+    for (let attempt = 0; attempt < reconAttempts && data.readyAt; attempt++) {
       try {
         await this.client.send(new TransactWriteCommand({TransactItems: [
           {ConditionCheck: {TableName: this.table, Key: {PK, SK: `VEHICLE#${requireId(data.id)}`},
@@ -399,7 +427,7 @@ export class DynamoRepositories implements RepositoryFactory {
       } catch (error) {
         if (!(error instanceof Error && error.name === 'TransactionCanceledException' &&
           (error as {CancellationReasons?: {Code?: string}[]}).CancellationReasons?.[0]?.Code === 'ConditionalCheckFailed')) throw error;
-        if (attempt === 2) break;
+        if (attempt + 1 === reconAttempts) break;
         const fresh = await this.client.send(new GetCommand({TableName: this.table,
           Key: {PK, SK: `VEHICLE#${requireId(data.id)}`}, ConsistentRead: true}));
         if (!fresh.Item?.data) break;
@@ -667,6 +695,7 @@ export class DynamoRepositories implements RepositoryFactory {
       const unique = [...new Set(statuses)];
       const migrating = unique.some(status => status !== 'sold') && !await this.indexReady(tenantId, PK, statusMarker);
       const groups = new Map<string, string>();
+      // Unbounded until ready. Any vehicle can affect list membership and import ordering.
       const source = migrating ? await history({status: unique.length === 1 ? unique[0] : undefined}, groups) : undefined;
       const rows = new Map<string, Vehicle>();
       for (const status of unique) {
@@ -1522,6 +1551,7 @@ export class DynamoRepositories implements RepositoryFactory {
       },
       reconCompletionRows: async (since: string) => {
         if (!await this.indexReady(tenantId, PK, reconMarker)) {
+          // Unbounded until ready. Completions in the window can occur anywhere in ID order.
           const rows = new Map<string, Vehicle>();
           for await (const {data} of vehicleRows()) {
             if (data.readyAt && data.readyAt >= since) rows.set(data.id, data);
@@ -1660,7 +1690,7 @@ export class DynamoRepositories implements RepositoryFactory {
       },
       equityMining: async query => {
         const ready = await this.indexReady(tenantId, PK, equityMarker);
-        // A call that finished the pointer index already spent its one backfill page.
+        // A call that finished the pointer index already spent its foreground budget.
         const projected = ready === true && await this.indexReady(tenantId, PK, projectionMarker);
         const projections = this.projectionRows(PK);
         const rows = this.indexRows.bind(this);
@@ -1675,6 +1705,7 @@ export class DynamoRepositories implements RepositoryFactory {
         async function* saleIds(customerId: string) {
           for await (const {data} of rows<ProjectedSale>(PK, salePrefix(customerId), ['dealId'])) yield data.dealId;
         }
+        // Without full projections, exact totals require an unbounded customer and sale pass.
         async function* customers() {
           for await (const {data} of rows<EquityCustomer>(PK, 'CUSTOMER#', ['id', 'tenantId', 'name', 'consent'])) {
             assertScope(tenantId, data);
@@ -1683,6 +1714,7 @@ export class DynamoRepositories implements RepositoryFactory {
         }
         async function* sold(): AsyncGenerator<[string, SoldCandidate]> {
           if (!ready) {
+            // Unbounded until ready. Any deal may contribute a sale.
             for await (const {data} of rows<EquityDeal>(PK, 'DEAL#', dealFields)) {
               assertScope(tenantId, data);
               if (data.status === 'sold') yield [data.id, soldCandidate(data)];
@@ -1699,6 +1731,7 @@ export class DynamoRepositories implements RepositoryFactory {
         async function* details<K extends EquityPointerKind>(kind: K, ids: Iterable<string>) {
           type Detail = Extract<CrmEntity, {kind: EquityPointerKind}> & {kind: K};
           const requested = new Set(ids);
+          // Missing pointers force an unbounded kind scan to find every matching activity.
           if (!ready || requested.size > equityPointerThreshold) {
             if (!requested.size) return;
             for await (const {data} of rows<Detail>(PK, kind.toUpperCase() + '#')) {
@@ -1834,6 +1867,7 @@ export class DynamoRepositories implements RepositoryFactory {
         if (Buffer.byteLength(prefix) >= 1024) return null;
         const ids = new Set<string>();
         if (!await this.indexReady(tenantId, PK, lookupMarker)) {
+          // Unbounded until ready. Only a second match can rule out uniqueness early.
           for await (const {data} of vehicleRows()) {
             if (data[field] === value) ids.add(data.id);
             if (ids.size > 1) return null;
@@ -1868,7 +1902,7 @@ export class DynamoRepositories implements RepositoryFactory {
         if (!await this.indexReady(tenantId, PK, searchMarker)) {
           // Until readiness, only the indexed prefix is safe to skip. Legacy
           // status refs have neither stock nor text, so exact results still
-          // require examining the unindexed tail, which can exceed the budget.
+          // require examining the entire unindexed tail, unbounded by design.
           const progress = await this.client.send(new GetCommand({TableName: this.table,
             Key: key('!BACKFILL#' + searchMarker), ConsistentRead: true}));
           const cursor = progress.Item?.cursor;
@@ -1886,6 +1920,7 @@ export class DynamoRepositories implements RepositoryFactory {
       },
       featuredAvailable: async () => {
         if (await this.indexReady(tenantId, PK, statusMarker)) return indexed('available', 3);
+        // Unbounded until ready. The newest vehicles may be anywhere in ID order.
         return (await history({status: 'available'})).sort(compareRefs).slice(0, 3);
       },
       listPage: async query => vehiclePage(await list(query), query),
