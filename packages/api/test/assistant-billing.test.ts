@@ -15,7 +15,7 @@ import { LocalAssistantProvider } from '../src/local-assistant.js';
 import { BedrockAssistantProvider, type AssistantProvider, type AssistantMessage } from '../src/assistant-provider.js';
 const reply: AssistantMessage = {role: 'assistant', content: [{text: 'Done'}]};
 function calls(...names: string[]): AssistantMessage {
-  return {role: 'assistant', content: names.map((name, i): NonNullable<AssistantMessage['content']>[number] => ({toolUse: {name, toolUseId: `call-${i}`, input: name === 'create_customer' ? {name: 'Test', phone: '', email: '', address: '', notes: '', consent: {status: 'unknown', timestamp: null, source: ''}} : {}}}))};
+  return {role: 'assistant', content: names.map((name, i): NonNullable<AssistantMessage['content']>[number] => ({toolUse: {name, toolUseId: `call-${i}`, input: name === 'search_help' ? {query: 'scan VIN'} : name === 'create_customer' ? {name: 'Test', phone: '', email: '', address: '', notes: '', consent: {status: 'unknown', timestamp: null, source: ''}} : {}}}))};
 }
 class Fake implements AssistantProvider {
   configured = true;
@@ -337,9 +337,24 @@ test('concurrent site chat meters admit exactly one turn for the last credit', a
 });
 
 test('assistant billing prices derive from registry methods and reserve photo pricing', () => {
-  for (const tool of tools) assert.deepEqual(priceForTool(tool.name), {actionClass: tool.method === 'GET' ? 'read' : 'write', credits: tool.method === 'GET' ? 1 : 2});
+  for (const tool of tools) assert.deepEqual(priceForTool(tool.name), tool.name === 'search_help' ? {actionClass: 'help', credits: 0} : {actionClass: tool.method === 'GET' ? 'read' : 'write', credits: tool.method === 'GET' ? 1 : 2});
   assert.equal(priceForTool('unknown'), undefined); assert.deepEqual(PHOTO_PRICE, {actionClass: 'photo', credits: 3});
 });
+for (const [extra, expected] of [[[], 0], [['search_vehicles'], 1], [['create_customer'], 2]] as const) {
+  test(`help with ${extra[0] ?? 'no record action'} settles ${expected} credits and records both rounds`, async () => {
+    const s = await setup(new Fake([calls('search_help', ...extra), reply]));
+    await s.plan();
+    const result = await s.chat();
+    assert.equal(result.data.creditsUsed, expected);
+    assert.equal((await s.get('/assistant/pool')).data.usedCredits, expected);
+    const rows = await s.repo.assistantLedger('2026-01-01');
+    assert.deepEqual(rows.map(row => row.action), ['search_help', ...extra, 'provider-usage']);
+    assert.equal(rows[0].actionClass, 'help');
+    assert.equal(rows[0].credits, 0);
+    assert.deepEqual(rows.map(row => row.inputTokens), [10, ...extra.map(() => 0), 10]);
+    assert.equal(rows.reduce((sum, row) => sum + row.outputTokens, 0), 10);
+  });
+}
 test('assistant billing debits read and write exactly; the answer after charged actions is free (D-16)', async () => {
   const s = await setup(new Fake([calls('search_vehicles', 'create_customer', 'search_vehicles'), reply])); await s.plan();
   const result = await s.chat(); assert.equal(result.status, 200); assert.equal(result.data.creditsUsed, 4);

@@ -37,5 +37,5 @@ export interface AssistantLedgerEntry extends AssistantTokenUsage {
   originalCycleStart?: string;
   photoBackgroundUsage?: PhotoBackgroundUsage;
   id: string; tenantId: string; actorId: string; action: string;
-  actionClass: 'read' | 'write' | 'photo' | 'answer' | 'usage' | 'refund'; credits: number; cycleStart: string; createdAt: string;
+  actionClass: 'help' | 'read' | 'write' | 'photo' | 'answer' | 'usage' | 'refund'; credits: number; cycleStart: string; createdAt: string;
 }

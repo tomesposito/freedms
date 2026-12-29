@@ -578,7 +578,7 @@ export function assertAssistantLedger(tenantId: string, record: AssistantLedgerE
   assertScope(tenantId, record);
   if (record.action === 'website-chat-answer-delivered' &&
       (record.actionClass !== 'usage' || !record.id.endsWith('-delivered'))) throw new Error('Invalid assistant delivery');
-  const prices = {read: 1, write: 2, photo: 3, answer: 1, usage: 0};
+  const prices = {help: 0, read: 1, write: 2, photo: 3, answer: 1, usage: 0};
   const validCredits = record.actionClass === 'refund'
     ? Number.isSafeInteger(record.credits) && record.credits < 0
     : prices[record.actionClass] === record.credits;

@@ -89,6 +89,7 @@ function tool(name: string, path: string, properties: Record<string, unknown> = 
   return {name, path, method, description, inputSchema: {type: 'object', properties, required, additionalProperties: false}};
 }
 export const tools = [
+  tool('search_help', '/help', {query: string}, ['query'], 'GET', 'Find up to three public freeDMS help articles and matching sections for a how-to question.'),
 
   tool('search_documents', '/documents', {name: string, type: documentType, buyer: string, ...range}),
   tool('list_past_retention_documents', '/documents/past-retention'),

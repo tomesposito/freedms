@@ -904,10 +904,9 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
         // the answer charge below. Charges for actions that did execute
         // (reads, real writes) stand — that work was done.
         if (unsupportedMutationClaim(reply, transcript, evidence)) return finish(successfulWrites(transcript).length ? unsupportedClaimPartial : unsupportedClaim);
-        // D-16 (2026-11-13): per-action pricing only. The final answer is charged
-        // as a no-tool answer (1 credit) only when no action charge settled this
-        // turn; after charged actions it is free. Never expose an answer that
-        // cannot be paid for: return the stop note instead.
+        // Count settled actions, including zero-credit help, independently of
+        // credits spent. Only a turn without one pays for the final answer.
+        // Return the stop note if the answer cannot be paid for.
         if (!settledActions) {
           const stop = await beforeWrite(ANSWER_PRICE);
           if (stop) return finish(stop);

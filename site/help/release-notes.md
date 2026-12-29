@@ -1,5 +1,8 @@
 ## December 29, 2026
 
+### New
+- Ask the AI assistant how to use freeDMS. It gives you steps from a help article and a link to read more. Help answers are free.
+
 ### Improved
 - Inventory search stays quick as your store’s stock grows.
 

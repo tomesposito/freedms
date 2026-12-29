@@ -91,8 +91,12 @@ function markdown(body, images, slug) {
   return html.join('\n');
 }
 
+export function readHelpArticles(root) {
+  return readdirSync(`${root}/articles`).sort().filter(f => f.endsWith('.md')).map(f => article(root, f));
+}
+
 export function buildHelp(root, siteHome) {
-  const articles = readdirSync(`${root}/articles`).sort().filter(f => f.endsWith('.md')).map(f => article(root, f));
+  const articles = readHelpArticles(root);
   const images = new Set();
   const search = [];
   const pages = {};

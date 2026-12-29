@@ -94,6 +94,7 @@ import '../packages/web/test/ai-connections.test.js';
 
 import '../packages/api/test/assistant.test.js';
 import '../packages/api/test/assistant-eval.test.js';
+import '../packages/api/test/help-search.test.js';
 
 import "../packages/api/test/assistant-billing.test.js";
 

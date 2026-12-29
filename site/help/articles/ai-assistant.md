@@ -15,6 +15,10 @@ related: ai-credits, work-a-lead, pencil-a-deal
 
 You can also type a question in the search bar at the top of the page and choose Ask the assistant from the results.
 
+## Ask how to use freeDMS
+
+Try “How do I invite a teammate?” The assistant looks up the help article, gives you the steps and ends with a link to the article. Help answers are free. If there’s no article yet, you can request one in Ideas.
+
 ## Give the assistant a specific job
 
 The assistant works with your permissions and can change records when you ask. If you’re unsure which record to change, ask it to find the record first.
