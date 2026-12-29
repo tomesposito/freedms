@@ -596,6 +596,30 @@ test('photo descriptions keep OCR readings and unrelated image text out of listi
   assert.deepEqual((await s.req('/vehicles/' + v.id)).data, v);
 });
 
+test('photo prep description draft rejects fragment and leaked-markup replies before charging (#373)', async () => {
+  const s = await setup();
+  const v = await s.addVehicle({photoUrls: ['https://example.test/one.jpg']});
+  const body = {skill: PHOTO_PREP_SKILL, surface: 'vehicle', id: v.id, version: v.version, images: [], descriptionOnly: true};
+  const balance = (await s.req('/assistant/pool')).data.balanceCredits;
+  for (const bad of ['I', '</parameter></function></tool_call>']) {
+    s.provider.converse = async () => ({role: 'assistant', content: [{text: bad}]});
+    const result = await s.req('/assistant/skills/run', body);
+    assert.equal(result.status, 200);
+    assert.equal(result.data.creditsUsed, 0);
+    assert.deepEqual(result.data.prep.suggestions, []);
+    assert.deepEqual(result.data.transcript, [{tool: 'Draft listing description', ok: false}]);
+  }
+  assert.equal((await s.req('/assistant/pool')).data.balanceCredits, balance);
+  assert.equal((await s.repo.assistantLedger('2026-11-04')).filter(row => row.action === 'photo prep description').length, 0);
+  // A valid draft still becomes a suggestion and settles the description charge.
+  s.provider.converse = async () => ({role: 'assistant', content: [{text: 'Silver Honda Accord, ready for its next owner.'}]});
+  const good = await s.req('/assistant/skills/run', body);
+  assert.equal(good.status, 200);
+  assert.equal(good.data.creditsUsed, 3);
+  assert.deepEqual(good.data.prep.suggestions, [{kind: 'description', text: 'Silver Honda Accord, ready for its next owner.'}]);
+  assert.equal((await s.req('/assistant/pool')).data.balanceCredits, balance - 3);
+});
+
 test('photo prep uses the shared cap and never calls the provider when disabled', async () => {
   const s = await setup();
   const v = await s.addVehicle({photoUrls: ['https://example.test/photo.jpg']});
