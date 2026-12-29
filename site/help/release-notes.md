@@ -4,6 +4,7 @@
 - Inventory search stays quick as your store’s stock grows.
 
 ### Fixed
+- Website chat can no longer state your store's opening or closing time backwards, or give one closing time for a whole week when a day in between closes earlier. An hours answer it cannot stand behind is withheld instead.
 - Website chat answers and website copy drafts now get the same protection as assistant replies: if one comes back garbled instead of a real answer, it is not shown or saved, and you are not charged for it.
 - Listing description drafts from photo prep get the same protection: a garbled draft is not suggested, and you are not charged for it.
 

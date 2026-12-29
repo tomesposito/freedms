@@ -379,6 +379,33 @@ test('#327: times stay with their own days, including shared subjects and traili
   assert.equal(hoursGrounded('Monday at 4pm, Saturday at 6pm.'), false);
 });
 
+test('#363: a role binds across an intervening day expression', () => {
+  assert.equal(hoursGrounded('We close Saturday at 9am.'), false);
+  assert.equal(hoursGrounded('Saturday we open 4pm.'), false);
+  assert.equal(hoursGrounded('We close Saturday at 4pm.'), true);
+  assert.equal(hoursGrounded('Saturday we open 9am.'), true);
+  assert.equal(hoursGrounded('We close on Saturday at 9am.'), false);
+  assert.equal(hoursGrounded('On Saturday we open at 9am.'), true);
+});
+
+test('#363: claimed weekday ranges validate against every day in the range', () => {
+  const splitWeek = 'Mon–Tue 9–6, Wed 9–4, Thu–Fri 9–6';
+  assert.equal(hoursGrounded('We close at 6pm Monday-Friday.', splitWeek), false);
+  assert.equal(hoursGrounded('We close at 6pm Monday-Tuesday.', splitWeek), true);
+  assert.equal(hoursGrounded('We close at 6pm Monday-Friday.'), true);
+  assert.equal(hoursGrounded('We open at 9am Monday-Friday.'), true);
+  // A wrapped range is checked against its mid-range days too.
+  const wrapped = 'Fri 9–5, Sat 9–8, Sun–Mon 9–5';
+  assert.equal(hoursGrounded('We close at 5pm Friday-Monday.', wrapped), false);
+  assert.equal(hoursGrounded('We close at 5pm Friday-Monday.', 'Fri–Mon 9–5, Tue–Thu 9–6'), true);
+});
+
+test('#363: a role word that cannot bind to its time fails conservatively', () => {
+  assert.equal(hoursGrounded('Saturday 9am is our closing time.'), false);
+  assert.equal(hoursGrounded('9am is when we close on Saturday.'), false);
+  assert.equal(hoursGrounded('Saturday at 9am.'), true);
+});
+
 test('#327: ambiguous hours retain plain time evidence only', () => {
   for (const hours of ['Sat 9–12, 1–5', 'Sat 9am, noon, 1pm, 5pm', 'Sat 9–12, Sat 1–5']) {
     assert.equal(hoursGrounded('We open at 9am Saturday.', hours), false);

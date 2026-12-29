@@ -219,10 +219,40 @@ function hoursClauses(sentence: string): string[] {
   return clauses;
 }
 
+/** #363: the days a clause claims, with a claimed day range expanded to
+ * every day it spans — the same expansion parseStoreSchedule applies to
+ * the schedule side — so a range claim is checked against the mid-range
+ * days too, not only its named endpoints. */
+function claimDays(clause: string): number[] {
+  const mentions = [...clause.matchAll(DAY_RE)];
+  const days: number[] = [];
+  for (const [index, mention] of mentions.entries()) {
+    const day = dayIndex(mention[0]);
+    const previous = mentions[index - 1];
+    if (previous && /^\s*(?:[-–—]|to|through|thru)\s*$/i.test(clause.slice(previous.index + previous[0].length, mention.index))) {
+      // A range wraps the week end (Fri–Mon) as readily as it runs forward.
+      let current = days.at(-1)!;
+      for (let step = 0; step < 7 && current !== day; step++) { current = (current + 1) % 7; days.push(current); }
+    } else days.push(day);
+  }
+  return days;
+}
+const ROLE_RE = /\b(?:until|til|till|clos(?:e|es|ing)|open(?:s|ing)?)\b/gi;
+/** #363: the open/close role a text segment assigns to the time that
+ * follows it. The last role word in the segment wins, so a role still
+ * binds when a day expression intervenes ("We close Saturday at 9am",
+ * "Saturday we open 4pm") and a later role overrides an earlier one
+ * ("We are open until 4pm" closes at 4). */
+function segmentRole(segment: string): TimeClaim['role'] {
+  let role: TimeClaim['role'];
+  for (const match of segment.matchAll(ROLE_RE)) role = match[0].toLowerCase().startsWith('o') ? 'open' : 'close';
+  return role;
+}
+
 function timeClaims(sentence: string): TimeClaim[] {
   const claims: TimeClaim[] = [];
   for (const clause of hoursClauses(sentence)) {
-    const days = [...clause.matchAll(DAY_RE)].map(match => dayIndex(match[0]));
+    const days = claimDays(clause);
     const tokens = [...clause.matchAll(TIME_TOKEN_RE)];
     // Avoid treating unrelated numbers (e.g. vehicle stock numbers) as hours.
     const rangeContext = days.length || /\b(?:hours|open|opens|opening)\b|\d:|[ap]\.?m\b/i.test(clause)
@@ -238,8 +268,14 @@ function timeClaims(sentence: string): TimeClaim[] {
       else if (rangeContext && i > 0 && RANGE_SEPARATOR.test(before)) role = 'close';
       else if (/\b(?:until|til|till|clos(?:e|es|ing)\s+at)\s*$/i.test(before)) role = 'close';
       else if (/\bopen(?:s|ing)?\s+at\s*$/i.test(before)) role = 'open';
+      else if (rangeContext) role = segmentRole(before);
       if (!role && /^\d+$/.test(raw)) continue;
-      const minutes = role === 'close' ? timeTokenMinutes(raw).at(-1) : clockMinutes(raw);
+      // #363: a role word that trails this time ("9am is our closing
+      // time") cannot be bound to it with confidence, so the claim fails
+      // conservatively instead of passing as a plain time claim.
+      const trailingRole = !role && /\b(?:until|til|till|clos(?:e|es|ing|ed)|open(?:s|ing|ed)?)\b/i
+        .test(clause.slice(end, next?.index ?? clause.length));
+      const minutes = trailingRole ? undefined : role === 'close' ? timeTokenMinutes(raw).at(-1) : clockMinutes(raw);
       claims.push({kind: 'store', sub: 'time', raw, minutes, role, days});
     }
   }
