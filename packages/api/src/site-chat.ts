@@ -333,31 +333,446 @@ export function extractSiteChatClaims(reply: string): SiteChatClaim[] {
     claims.push({kind: 'any', raw: match[0]});
   return claims;
 }
-function vehicleClaimsGrounded(sentence: string, claims: SiteChatClaim[], vehicles: PublicVehicleRecord[]): boolean {
-  const facts = claims.filter(claim => claim.kind === 'vehicle');
-  const bound = vehicles.filter(v => facts.some(claim => claim.binds && claim.vehicle(v)));
-  // #287: use only structured predicates, never stale listing text.
-  if (bound.length <= 1 || facts.every(claim => claim.binds)) {
-    const pool = bound.length ? bound : vehicles;
-    return facts.every(claim => pool.some(v => claim.vehicle(v)));
-  }
+/** The vehicle a stretch of text is about: one vehicle, a set of them
+ * (for a plural follow-on: "they both have …" must hold for every one),
+ * or undefined when the text singles none out. */
+type ActiveVehicle = PublicVehicleRecord | PublicVehicleRecord[] | undefined;
+const PRONOUN_RE = /\b(?:it|its|they|them|their|theirs|both|each)\b|\b(?:this|that)\s+(?:car|vehicle|one)\b/i;
+const PLURAL_PRONOUN_RE = /\b(?:they|them|their|theirs|both|each)\b/i;
+const EXISTENTIAL_RE = /\bone of them\b/i;
 
-  // #326: split only between claims so commas in prices and mileage stay intact.
-  // Require a complete pairing in each clause. Otherwise a shared subject
-  // ("stock A1 and stock B2 are $30,000") could look like a price for B2.
-  const clauses: VehicleClaim[][] = [];
+/** #326/#364: group a sentence's vehicle facts by explicit subject.
+ * Facts are split into segments only between claims, so commas inside
+ * prices and mileage stay intact. A segment that names a vehicle owns
+ * its facts — including facts written before the subject ("$20,000 for
+ * VIN …") — and a segment with no subject of its own stays with the
+ * active vehicle, so coordinated facts ("and has 42,000 miles") keep
+ * the vehicle they started with instead of failing in a nameless
+ * clause. Subject claims with no facts between them accumulate as a
+ * joint subject, commas included ("stock A1, stock B2"), and a fact
+ * claimed for a joint subject fails conservatively: a shared subject
+ * ("stock A1 and stock B2 are $30,000") must not look like a price for
+ * either one alone. Facts that arrive before any subject is known are
+ * held and checked against the first subject the sentence singles out,
+ * so a leading fact cannot borrow another vehicle's figures from the
+ * pool. Returns the sentence's last subject so a pronoun follow-on
+ * sentence can be checked against it. */
+function vehicleClaimsGrounded(sentence: string, claims: SiteChatClaim[], vehicles: PublicVehicleRecord[], incoming: ActiveVehicle, mentioned: PublicVehicleRecord[] = []): {grounded: boolean; active: ActiveVehicle} {
+  const facts = claims.filter(claim => claim.kind === 'vehicle').sort((a, b) => a.index - b.index);
+  // #287: use only structured predicates, never stale listing text.
+  // Each segment also keeps the text that leads into its first fact, so a
+  // fronted phrase ("at $20,000, stock B2 …") can be told apart from a
+  // verb continuation of the current subject ("and has 42,000 miles").
+  const segments: {facts: VehicleClaim[]; before: string; span: string}[] = [];
   let end = 0;
-  for (const fact of facts.sort((a, b) => a.index - b.index)) {
-    if (!clauses.length || /[,;\n]|\b(?:and|or|but|while|whereas)\b/i.test(sentence.slice(end, fact.index))) clauses.push([]);
-    clauses.at(-1)!.push(fact);
+  for (const fact of facts) {
+    const before = sentence.slice(end, fact.index);
+    if (!segments.length || /[,;\n]|\b(?:and|or|but|while|whereas)\b/i.test(before)) segments.push({facts: [], before, span: ''});
+    segments.at(-1)!.facts.push(fact);
     end = fact.index + fact.raw.length;
   }
-  return clauses.every(clause => {
-    const names = clause.filter(claim => claim.binds);
-    if (!names.length || names.length === clause.length) return false;
-    const named = bound.filter(v => names.every(name => name.vehicle(v)));
-    return named.length === 1 && clause.every(claim => claim.vehicle(named[0]));
-  });
+  for (const [index, segment] of segments.entries()) {
+    const start = segment.facts[0].index - segment.before.length;
+    const next = segments[index + 1];
+    segment.span = sentence.slice(start, next ? next.facts[0].index - next.before.length : sentence.length);
+  }
+  let active: PublicVehicleRecord | undefined;
+  let sentenceActive: ActiveVehicle = incoming;
+  const committed: PublicVehicleRecord[] = [];
+  let pending: PublicVehicleRecord[] = [];
+  // Facts with no subject yet, grouped by the unnamed car they describe:
+  // "another" opens a new group, so each group must jointly match one
+  // vehicle instead of borrowing figures fact by fact.
+  let heldGroups: {facts: VehicleClaim[]; ownSubject: boolean; range?: boolean}[] = [];
+  let held: VehicleClaim[] = [];
+  let heldRange = false;
+  let heldFronted = false;
+  let pluralHeld: VehicleClaim[] = [];
+  let ownAssigned: PublicVehicleRecord[] = [];
+  let pluralMode = false;
+  let existentialSet: PublicVehicleRecord[] | undefined;
+  let heldOwnSubject = false;
+  let heldLastEnd = 0;
+  let heldFirstStart = 0;
+  let holding = false;
+  // A subject-less stretch whose facts jointly match exactly one vehicle
+  // singles that vehicle out ("another car costs $30,000"), so a later
+  // pronoun refers to it — not to a vehicle named sentences earlier.
+  let implied: ActiveVehicle;
+  const fail = {grounded: false, active: sentenceActive};
+  const checkAgainst = (subject: PublicVehicleRecord, list: VehicleClaim[]) => list.every(claim => claim.vehicle(subject));
+  const allHeld = () => [...heldGroups.flatMap(group => group.facts), ...held];
+  const flushHeld = () => {
+    if (held.length) heldGroups.push({facts: held, ownSubject: heldOwnSubject, range: heldRange});
+    held = [];
+    heldOwnSubject = false;
+    heldRange = false;
+  };
+  for (const segment of segments) {
+    // A subject claim led by a comparison word inside a segment ("has
+    // 10,000 miles like stock B2", "just as stock B2 does") is a
+    // mention, not the segment's subject: it must match a real vehicle,
+    // but it claims none of the segment's facts.
+    const binds: VehicleClaim[] = [];
+    const others: VehicleClaim[] = [];
+    let prevEnd = segment.facts[0].index - segment.before.length;
+    for (const fact of segment.facts) {
+      const between = sentence.slice(prevEnd, fact.index);
+      prevEnd = fact.index + fact.raw.length;
+      if (!fact.binds) { others.push(fact); continue; }
+      if (!vehicles.some(v => fact.vehicle(v))) return fail;
+      // A comparison lead only makes a mention of a subject claim that
+      // follows facts of its own segment; a segment-leading subject
+      // ("if you like stock A1, it costs …") is a real subject.
+      if (!others.length || (!/\b(?:like|than)(?:\s+(?:our|the|a|an))?\s*$/i.test(between) && !/\b(?:same|such|just|exactly)(?:\s+\w+)?\s+as(?:\s+(?:our|the|a|an))?\s*$/i.test(between) && !/\bas\s+(?:does|did)\s*$/i.test(between) && !(/\bas\s*$/i.test(between) && /^\s*(?:does|did)\b/i.test(sentence.slice(fact.index + fact.raw.length))) && !/\bcompared\s+(?:with|to)(?:\s+(?:our|the|a|an))?\s*$/i.test(between))) binds.push(fact);
+    }
+    // A contrast ("stock A1 is available, but stock B2 …") ends the
+    // pending subject instead of joining it — but only when this
+    // segment names the new subject; a contrast continuation of the
+    // pending subject's own facts ("but has 42,000 miles") keeps it.
+    // "And", "or" and list commas join subjects sharing one predicate.
+    const contrast = binds.length && /\b(?:but|while|whereas)\b/i.test(segment.before);
+    const named: PublicVehicleRecord[] = contrast ? [] : [...pending];
+    // A contrast ends the joint subject, but the displaced subject was
+    // still singled out by this sentence and stays in its subject set.
+    if (contrast) for (const v of pending) if (!committed.includes(v)) committed.push(v);
+    for (const bind of binds) {
+      const matched = vehicles.filter(v => bind.vehicle(v));
+      for (const v of matched) if (!named.includes(v)) named.push(v);
+    }
+    // A pronoun between the held facts and an arriving subject ("at
+    // 10,000 miles it is barely used, while stock B2 …") hands the held
+    // facts back to the vehicle they were continuing, not to the
+    // subject that happens to arrive next.
+    if ((binds.length || pending.length) && (held.length || heldGroups.length)) {
+      const prior = active ?? (incoming && !Array.isArray(incoming) ? incoming : undefined);
+      const intervening = sentence.slice(heldFirstStart, binds[0]?.index ?? segment.facts[0].index);
+      // A verb continuation right after the held facts ("at 10,000
+      // miles is barely used, and stock B2 …") predicates the subject
+      // the facts were continuing, just as a pronoun there does.
+      const continuation = sentence.slice(heldLastEnd, binds[0]?.index ?? segment.facts[0].index);
+      const verbContinuation = /^[\s,;]*(?:is|was|has|have|had|looks|seems|feels|drives|runs|sits|shows)\b/i.test(continuation);
+      if (PRONOUN_RE.test(intervening) || verbContinuation || (prior && holding && /\b(?:but|while|whereas)\b/i.test(segment.before))) {
+        // A pronoun over an ambiguous subject set resolves to nothing:
+        // the facts it carries fail rather than borrowing the subject
+        // that arrives next. With no prior subject at all, the pronoun
+        // can only point forward to the arriving one, and the held
+        // facts stay with it. A contrast subject arriving after a
+        // fronted stack ("at 10,000 miles looks almost new, while
+        // stock B2 …") likewise leaves the stack with the subject it
+        // was describing.
+        if (!prior && Array.isArray(incoming)) return fail;
+        if (prior) {
+          if (!checkAgainst(prior, allHeld())) return fail;
+          heldGroups = [];
+          held = [];
+          heldOwnSubject = false;
+          holding = false;
+        }
+      }
+    }
+    if (binds.length && !others.length) {
+      // A trailing VIN-only claim after another subject's facts is an
+      // identity claim about that subject ("stock A1 … has VIN <B2's>")
+      // and must be that subject's own VIN.
+      if (active && binds.every(bind => /[A-HJ-NPR-Z0-9]{17}/i.test(bind.raw)) && !named.includes(active)) return fail;
+      // A possessive identity claim ("its stock number is B2", "Its
+      // VIN is …") names the subject it possesses, in this sentence or
+      // the one before, and must be that subject's own identifier.
+      const possessor = active ?? (incoming && !Array.isArray(incoming) ? incoming : undefined);
+      const identityClaim = /(?:\b(?:its|his|her|their)\s+(?:stock\s+number|vin)\b|\b(?:has|have|is)\s+(?:the\s+|a\s+)?(?:stock\s+number|vin)\b|\b(?:listed|registered|titled)\s+as\s+stock\b)/i.test(segment.span);
+      if (identityClaim && possessor && !named.includes(possessor)) return fail;
+      // A possessive identity claim over a set of subjects ("A1 and
+      // B2 are available. Its VIN is …") names no single car.
+      if (identityClaim && !possessor && (Array.isArray(incoming) || committed.length > 1)) return fail;
+      // No facts yet: the subject stays pending, so a following subject
+      // claim joins it ("stock A1, as well as stock B2, costs …"). A
+      // subject named inside a contrast adjunct ("unlike stock B2, it
+      // has …") is a mention, not the clause's subject, and stays out.
+      // A subject named inside a comparison adjunct ("unlike stock
+      // B2, …", "… just like our stock B2") is a mention, not the
+      // clause's subject. The looser anywhere-in-the-lead test applies
+      // only once the sentence already has a subject in play, so a
+      // sentence-leading "if you like stock A1, it costs …" still
+      // takes A1 as its subject.
+      const adjunctLead = /^[\s,;]*(?:unlike|like|compared|versus|vs\.?|besides|except|including)\b/i.test(segment.before)
+        || ((active || committed.length || held.length || heldGroups.length) && /(?:^|[\s,;])(?:unlike|like|compared|versus|vs\.?|besides|except|including)\b/i.test(segment.before));
+      if (!adjunctLead) pending = named;
+      continue;
+    }
+    if (binds.length || pending.length) {
+      // A plural segment over every subject in play so far ("stock B2
+      // is available, and they both have 10,000 miles") must hold for
+      // all of them, not just the one this segment names.
+      if (!held.length && !heldGroups.length && PLURAL_PRONOUN_RE.test(segment.span)) {
+        const set: PublicVehicleRecord[] = [...committed];
+        // A conjoined pronoun subject ("it and stock B2 both have …")
+        // brings its referent into the plural set; a bare adverbial
+        // "both" ("stock B2 both costs … and has …") does not.
+        if (/^\s*(?:it|they)\s+and\s*$/i.test(segment.before) && incoming) for (const v of (Array.isArray(incoming) ? incoming : [incoming])) if (!set.includes(v)) set.push(v);
+        if (/^\s*(?:it|they)\s+and\s*$/i.test(segment.before) && !incoming && committed.length === 1 && !set.includes(committed[0])) set.push(committed[0]);
+        for (const v of named) if (!set.includes(v)) set.push(v);
+        // A plural lead ("… and they both have …") ranges over every
+        // subject singled out so far in the reply, including the
+        // previous sentences' — a plural marker buried after a single
+        // subject ("stock B2 both costs …") does not widen the set.
+        if (PLURAL_PRONOUN_RE.test(segment.before)) {
+          for (const v of mentioned) if (!set.includes(v)) set.push(v);
+          if (incoming) for (const v of (Array.isArray(incoming) ? incoming : [incoming])) if (!set.includes(v)) set.push(v);
+        }
+        if (set.length > 1) {
+          if (!set.every(v => checkAgainst(v, others))) return fail;
+          for (const v of set) if (!committed.includes(v)) committed.push(v);
+          pending = [];
+          pluralMode = true;
+          continue;
+        }
+      }
+      // A conjoined pronoun subject ("it and stock B2 have …") brings
+      // its referent into the segment's subject set: the one vehicle
+      // in play — from the previous sentence or this one — that the
+      // segment does not already name.
+      if (/^\s*(?:it|they)\s+and\s*$/i.test(segment.before)) {
+        const pool = incoming ? (Array.isArray(incoming) ? incoming : [incoming]) : committed;
+        const rest = pool.filter(v => !named.includes(v));
+        if (rest.length === 1) named.push(rest[0]);
+        else if (rest.length > 1) return fail;
+      }
+      // An identity predicate in a mixed segment ("Its VIN is <…>
+      // (10,000 miles)") binds its identifier to the subject it
+      // possesses, exactly as in an identifier-only segment.
+      const mixedPossessor = active ?? (incoming && !Array.isArray(incoming) ? incoming : undefined);
+      const mixedIdentity = /(?:\b(?:its|his|her|their)\s+(?:stock\s+number|vin)\b|\b(?:has|have|is)\s+(?:the\s+|a\s+)?(?:stock\s+number|vin)\b|\b(?:listed|registered|titled)\s+as\s+stock\b)/i.test(segment.span);
+      if (mixedIdentity && mixedPossessor && !named.includes(mixedPossessor)) return fail;
+      if (mixedIdentity && !mixedPossessor && (Array.isArray(incoming) || committed.length > 1)) return fail;
+      if (named.length > 1) {
+        // A fact claimed for a joint subject must hold for every
+        // member; held facts, which belong to one subject, cannot be
+        // claimed jointly.
+        if (allHeld().length) return fail;
+        if (!named.every(v => checkAgainst(v, others))) return fail;
+        for (const v of named) if (!committed.includes(v)) committed.push(v);
+        pending = [];
+        holding = false;
+        pluralMode = true;
+        active = named.at(-1);
+        sentenceActive = active;
+        continue;
+      }
+      if (named.length !== 1) return fail;
+      if (!checkAgainst(named[0], allHeld()) || !checkAgainst(named[0], others)) return fail;
+      heldGroups = [];
+      held = [];
+      heldOwnSubject = false;
+      pending = [];
+      holding = false;
+      active = named[0];
+      if (!committed.includes(active)) committed.push(active);
+      sentenceActive = active;
+    } else if (others.length) {
+      // A fronted price phrase ("at $20,000, stock B2 …") opens a stack
+      // of facts held for the subject that follows — every subject-less
+      // segment until that subject arrives is part of the stack. Any
+      // other facts that arrive before the sentence has a subject are
+      // held the same way. A plain continuation ("and has 42,000
+      // miles", ", with 10,000 miles") belongs to the active vehicle.
+      // A pronoun segment with nothing held yet and no in-sentence
+      // subject is checked against the previous sentence's subject: a
+      // single vehicle directly, a set only through a plural pronoun
+      // whose facts must hold for every vehicle in it.
+      const fronted = /^[\s,;]*(?:(?:and|or|but)\s+)?at\b/i.test(segment.before)
+        || (/^[\s,;]*(?:(?:and|or|but)\s+)?for\b/i.test(segment.before) && segment.facts[0].raw.startsWith('$'))
+        || /^[\s,;]*(?:and|or|but)\s+(?:with|at|for)\b/i.test(segment.before);
+      if (fronted) holding = true;
+      const ownOpen = heldOwnSubject || heldGroups.some(group => group.ownSubject);
+      let handled = false;
+      if (!holding && existentialSet) {
+        // An existential scope ("one of them has …") stays open across
+        // the sentence's subject-less facts, narrowing its candidates
+        // until one car is left.
+        existentialSet = existentialSet.filter(v => checkAgainst(v, others));
+        if (!existentialSet.length) return fail;
+        if (existentialSet.length === 1) {
+          active = existentialSet[0];
+          if (!committed.includes(active)) committed.push(active);
+          existentialSet = undefined;
+        }
+        handled = true;
+      }
+      if (!handled && !holding && EXISTENTIAL_RE.test(segment.before) && (committed.length > 1 || mentioned.length > 1 || (!active && Array.isArray(incoming)))) {
+        // "One of them costs $20,000" is existential: the facts must
+        // hold for at least one subject in play, and a unique match
+        // becomes the active one.
+        const set = committed.length > 1 ? committed : mentioned.length > 1 ? mentioned : (incoming as PublicVehicleRecord[]);
+        const matches = set.filter(v => checkAgainst(v, others));
+        if (!matches.length) return fail;
+        if (matches.length === 1) {
+          active = matches[0];
+          if (!committed.includes(active)) committed.push(active);
+        } else existentialSet = matches;
+        handled = true;
+      }
+      if (!handled && !holding && pluralMode && ownOpen) {
+        // Plural scope opened earlier in the sentence still covers
+        // subject-less facts while an unnamed car is being described.
+        pluralHeld.push(...others);
+        handled = true;
+      }
+      if (!handled && !holding && pluralMode && committed.length > 1) {
+        // Once a plural segment opens ("they both have …"), the
+        // sentence's remaining subject-less facts stay plural.
+        if (!committed.every(v => checkAgainst(v, others))) return fail;
+        handled = true;
+      }
+      if (!handled && !holding && committed.length > 1 && PRONOUN_RE.test(segment.before) && !PLURAL_PRONOUN_RE.test(segment.before)) {
+        // A singular pronoun after several committed subjects is
+        // ambiguous in the same way as over a carried-in set.
+        return fail;
+      }
+      if (!handled && !holding && PLURAL_PRONOUN_RE.test(segment.before) && ownOpen) {
+        // A plural segment while an unnamed car is being described
+        // ("another car costs $30,000 and they both have …") is checked
+        // at the end, once that car is resolved, against every subject
+        // in play.
+        pluralHeld.push(...others);
+        pluralMode = true;
+        handled = true;
+      }
+      if (!handled && !holding && PLURAL_PRONOUN_RE.test(segment.before) && committed.length > 1) {
+        // "… and they both have 10,000 miles": the claim must hold for
+        // every subject the sentence has committed to.
+        if (!committed.every(v => checkAgainst(v, others))) return fail;
+        pluralMode = true;
+        handled = true;
+      }
+      const inPlay = [...mentioned];
+      for (const v of [...committed, ...pending]) if (!inPlay.includes(v)) inPlay.push(v);
+      if (!handled && !holding && PLURAL_PRONOUN_RE.test(segment.before) && !EXISTENTIAL_RE.test(segment.before) && inPlay.length > 1 && inPlay.length > committed.length && !held.length && !heldGroups.length) {
+        // A plural follow-on over every car singled out so far in the
+        // reply ("stock B2 costs $30,000 and both have …") must hold
+        // for all of them, not just this sentence's subjects.
+        if (!inPlay.every(v => checkAgainst(v, others))) return fail;
+        pluralMode = true;
+        for (const v of inPlay) if (!committed.includes(v)) committed.push(v);
+        handled = true;
+      }
+      if (!handled && active && !holding && !heldOwnSubject && !/\banother\b/i.test(segment.before)) {
+        if (!checkAgainst(active, others)) return fail;
+        handled = true;
+      }
+      if (!handled && !active && !holding && PRONOUN_RE.test(segment.before) && !held.length && !heldGroups.length && !pending.length && incoming) {
+        if (Array.isArray(incoming)) {
+          if (!PLURAL_PRONOUN_RE.test(segment.before)) return fail;
+          if (!incoming.every(v => checkAgainst(v, others))) return fail;
+          pluralMode = true;
+          for (const v of incoming) if (!committed.includes(v)) committed.push(v);
+        } else {
+          if (!checkAgainst(incoming, others)) return fail;
+          active = incoming;
+          if (!committed.includes(incoming)) committed.push(incoming);
+        }
+        handled = true;
+      }
+      if (!handled) {
+        // "Another …" and each "one at $…" introduce a car of their
+        // own, so the facts held so far close into their own group. A
+        // closing car noun ("a $20,000 car and a $30,000 car") does
+        // the same: each price phrase is a car of its own.
+        const carNoun = /^\s*(?:car|vehicle)\b/i.test(segment.before);
+        if (carNoun) heldOwnSubject = true;
+        if (/\banother\b/i.test(segment.before) || /\bone\s+(?:at|for|with)\b/i.test(segment.before) || carNoun) flushHeld();
+        if (carNoun) heldOwnSubject = true;
+        // A held segment that introduces its own car ("another car
+        // costs …") describes the sentence's subject itself, so a later
+        // pronoun belongs to that car, not the previous sentence's.
+        if (/\b(?:another|a|an)\s+(?:car|vehicle|one)\b/i.test(segment.before) || /\bone\s+(?:at|for|with)\b/i.test(segment.before)) heldOwnSubject = true;
+        // Range endpoints ("prices range from $20,000 to $30,000") and
+        // pool listings ("cars priced at $20,000 and $30,000") are not
+        // claims about one car; they resolve against the pool.
+        if (/\b(?:range|from|between)\b/i.test(segment.before) || /\b(?:cars|vehicles|prices|options|inventory|selection)\b/i.test(segment.before)) heldRange = true;
+        if (holding) heldFronted = true;
+        if (!held.length && !heldGroups.length) heldFirstStart = others[0].index;
+        held.push(...others);
+        heldLastEnd = others.at(-1)!.index + others.at(-1)!.raw.length;
+      }
+    }
+  }
+  flushHeld();
+  if (heldGroups.length || pluralHeld.length) {
+    // Groups that introduce their own car ("another car costs …") are
+    // grounded on their own: jointly against one vehicle, and never
+    // the vehicle an explicit subject in this sentence already claimed.
+    const ownGroups = heldGroups.filter(group => group.ownSubject);
+    const plainGroups = heldGroups.filter(group => !group.ownSubject);
+    const explicit: PublicVehicleRecord[] = [...committed, ...pending, ...(active ? [active] : [])];
+    const ownMatches: PublicVehicleRecord[] = [];
+    for (const group of ownGroups) {
+      const joint = vehicles.filter(v => checkAgainst(v, group.facts) && !explicit.includes(v) && !ownAssigned.includes(v));
+      if (!joint.length) return fail;
+      if (joint.length === 1) ownAssigned.push(joint[0]);
+      for (const v of joint) if (!ownMatches.includes(v)) ownMatches.push(v);
+    }
+    if (ownMatches.length && !explicit.length) implied = ownMatches.length === 1 ? ownMatches[0] : ownMatches;
+    if (pluralHeld.length) {
+      const set = [...explicit];
+      for (const v of [...ownAssigned, ...ownMatches]) if (!set.includes(v)) set.push(v);
+      if (!set.length || !set.every(v => checkAgainst(v, pluralHeld))) return fail;
+    }
+    if (plainGroups.length) {
+      // A subject that arrived later in the sentence owns the plain
+      // held facts; a joint one fails them. A sentence whose only
+      // subject is a pronoun ("at 10,000 miles, it is barely used")
+      // hands them to the previous sentence's vehicle. With no subject
+      // at all, each group must jointly match a retrieved vehicle —
+      // matching different vehicles fact by fact is not grounding —
+      // and the matches become the subject a later pronoun refers to.
+      const owner = pending.length === 1 ? pending[0] : pending.length ? 'joint' as const : active;
+      if (owner === 'joint') return fail;
+      // A fronted stack closed by a bare pronoun ("at $30,000 it is a
+      // bargain") over several committed subjects is ambiguous: the
+      // pronoun cannot be assigned to the last one by default.
+      if (owner && heldFronted && committed.length > 1 && PRONOUN_RE.test(sentence.slice(end))) return fail;
+      if (owner) {
+        if (!plainGroups.every(group => group.range
+          ? group.facts.every(claim => vehicles.some(v => claim.vehicle(v)))
+          : checkAgainst(owner, group.facts))) return fail;
+      } else if (plainGroups.length === 1 && incoming
+        && (segments.some(segment => PRONOUN_RE.test(segment.before)) || PRONOUN_RE.test(sentence.slice(end)))) {
+        if (Array.isArray(incoming)) {
+          // A plural reference over the set must hold for every member;
+          // a singular one over a set resolves to nothing.
+          const plural = segments.some(segment => PLURAL_PRONOUN_RE.test(segment.before)) || PLURAL_PRONOUN_RE.test(sentence.slice(end));
+          if (!plural) return fail;
+          if (!incoming.every(v => checkAgainst(v, plainGroups[0].facts))) return fail;
+        } else if (!checkAgainst(incoming, plainGroups[0].facts)) return fail;
+      } else {
+        const matches: PublicVehicleRecord[] = [];
+        const assigned: PublicVehicleRecord[] = [];
+        for (const group of plainGroups) {
+          if (group.range) {
+            if (!group.facts.every(claim => vehicles.some(v => claim.vehicle(v)))) return fail;
+            continue;
+          }
+          // "Another" car is a different car: a group cannot be
+          // grounded by a vehicle an earlier group already claimed.
+          const joint = vehicles.filter(v => checkAgainst(v, group.facts) && !assigned.includes(v));
+          if (!joint.length) return fail;
+          if (joint.length === 1) assigned.push(joint[0]);
+          for (const v of joint) if (!matches.includes(v)) matches.push(v);
+        }
+        if (matches.length) implied = matches.length === 1 ? matches[0] : matches;
+      }
+    }
+  }
+  // The sentence's subject for a follow-on is everything it singled
+  // out: subjects it committed facts to, any trailing pending one, and
+  // an unnamed car it resolved uniquely from its facts.
+  const singled = [...committed];
+  for (const v of [...pending, ...ownAssigned]) if (!singled.includes(v)) singled.push(v);
+  if (singled.length > 1) sentenceActive = singled;
+  else if (singled.length === 1) sentenceActive = singled[0];
+  else if (implied !== undefined) sentenceActive = implied;
+  return {grounded: true, active: sentenceActive};
 }
 export function siteChatClaimsGrounded(reply: string, vehicles: PublicVehicleRecord[], info: SiteInfo, usedStoreInfo: boolean): boolean {
   // Sentence by sentence: a sentence that names one vehicle (stock or VIN)
@@ -367,9 +782,18 @@ export function siteChatClaimsGrounded(reply: string, vehicles: PublicVehicleRec
   // shopper's choice, not a claim about the store.
   const schedule = parseStoreSchedule(info);
   const sentences = reply.split(/(?<=[.!?])\s+/).map(part => part.trim()).filter(Boolean);
+  // #364: the vehicle a sentence singles out stays active for a pronoun
+  // follow-on sentence ("Stock A1 has 42,000 miles. It has …"), and
+  // every vehicle singled out so far stays available to a plural
+  // follow-on ("Both have …").
+  let activeVehicle: ActiveVehicle;
+  const mentioned: PublicVehicleRecord[] = [];
   return (sentences.length ? sentences : [reply]).every(sentence => {
     const claims = extractSiteChatClaims(sentence);
-    if (!vehicleClaimsGrounded(sentence, claims, vehicles)) return false;
+    const vehicleResult = vehicleClaimsGrounded(sentence, claims, vehicles, activeVehicle, mentioned);
+    activeVehicle = vehicleResult.active;
+    if (activeVehicle) for (const v of (Array.isArray(activeVehicle) ? activeVehicle : [activeVehicle])) if (!mentioned.includes(v)) mentioned.push(v);
+    if (!vehicleResult.grounded) return false;
     const preference = /\b(callback|call you|call back|reach you|works for you)\b/i.test(sentence);
     const closed = /\bclosed\b/i.test(sentence);
     const times = claims.filter((claim): claim is TimeClaim => claim.kind === 'store' && claim.sub === 'time');
