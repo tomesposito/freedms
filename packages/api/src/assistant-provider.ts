@@ -34,13 +34,31 @@ export const assistantFailure = () => new ApiError(502, 'ASSISTANT_PROVIDER_FAIL
 // ">", "/") or end the reply, so lookalike words in prose — "<function-test>",
 // "<parameter:name>" — are not rejected.
 const leakedToolMarkup = /<\/?(?:tool_call|function|parameter|invoke)(?=[\s=>/]|$)|<\|tool_call\|>/;
+// A reply that is one lone fragment word is a sentence the model stopped
+// mid-thought, not an answer (issue #371: Nemotron returned the standalone
+// text "I" with end_turn and the loop settled an answer credit for it). The
+// set is deliberately narrow — pronouns, the definite article, demonstratives
+// and conjunctions — words with no plausible standalone meaning as a
+// dealership answer. Ambiguous words stay out: "May" is a month, "Will" a
+// name, "A" an option letter, and all-caps tokens longer than one letter
+// are codes ("IN", "US"), never fragments. Lone content words and anything
+// numeric ("3", "$10,000", a stock number) are real short answers and pass,
+// as do "Yes" / "No" / "None".
+const fragmentWords = new Set(['i', 'we', 'you', 'he', 'she', 'they', 'it', 'me', 'him', 'her', 'them',
+  'the', 'this', 'that', 'there', 'here', 'and', 'but', 'or', 'so']);
+const loneFragment = (text: string) => {
+  const word = text.trim().replace(/[.!?…]+$/, '');
+  if (word.length > 1 && word === word.toUpperCase() && word !== word.toLowerCase()) return false;
+  return fragmentWords.has(word.toLowerCase());
+};
 /** The user-facing text of a no-tool-call assistant message, or undefined when
- * the message carries none: whitespace-only text, no text blocks, or leaked
- * tool-call markup. Callers must reject an undefined final answer before
- * delivering or charging for it; token telemetry is unaffected. */
+ * the message carries none: whitespace-only text, no text blocks, leaked
+ * tool-call markup, or one lone fragment word. Callers must reject an
+ * undefined final answer before delivering or charging for it; token
+ * telemetry is unaffected. */
 export function assistantFinalText(message: AssistantMessage): string | undefined {
   const text = message.content?.map(block => block.text ?? '').join('\n') ?? '';
-  return text.trim() && !leakedToolMarkup.test(text) ? text : undefined;
+  return text.trim() && !leakedToolMarkup.test(text) && !loneFragment(text) ? text : undefined;
 }
 export const assistantConfiguredForTask = (provider: AssistantProvider | undefined, task?: AssistantConverseOptions['task']): provider is AssistantProvider =>
   provider?.configuredForTask ? provider.configuredForTask(task) : !!provider?.configured;
@@ -100,9 +118,10 @@ export class BedrockAssistantProvider implements AssistantProvider {
         cacheReadTokens: result.usage?.cacheReadInputTokens ?? 0, cacheWriteTokens: result.usage?.cacheWriteInputTokens ?? 0};
       options?.onUsage?.(this.lastUsage);
       if (message?.role !== 'assistant' || !message.content?.length) throw assistantFailure();
-      // A nonempty content array is not a usable answer: whitespace-only text
-      // and leaked tool-call markup pass the shape check above but are not
-      // user-facing (#257). Tool-call messages are mid-turn work, not final
+      // A nonempty content array is not a usable answer: whitespace-only text,
+      // leaked tool-call markup and lone fragment words pass the shape check
+      // above but are not user-facing (#257, #371). Tool-call messages are
+      // mid-turn work, not final
       // answers, and pass untouched. Usage was already recorded above, so
       // rejecting here keeps the turn's token telemetry.
       if (!message.content.some(block => block.toolUse) && assistantFinalText(message) === undefined) throw assistantFailure();

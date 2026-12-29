@@ -890,7 +890,8 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
       if (remainingWork() <= 0) return finish(timeLimit);
       const calls = answer.content?.flatMap(block => block.toolUse ? [block.toolUse] : []) ?? [];
       if (!calls.length) {
-        // #257: an empty or tool-markup final answer is not an answer. Reject
+        // #257/#371: an empty, tool-markup or lone-fragment final answer is
+        // not an answer. Reject
         // it before any answer charge — the same retryable provider failure as
         // a transport error. Token usage was captured above and the finally
         // block still records it; charges for actions already settled stand.
