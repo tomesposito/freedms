@@ -618,6 +618,29 @@ test('photo prep description draft rejects fragment and leaked-markup replies be
   assert.equal(good.data.creditsUsed, 3);
   assert.deepEqual(good.data.prep.suggestions, [{kind: 'description', text: 'Silver Honda Accord, ready for its next owner.'}]);
   assert.equal((await s.req('/assistant/pool')).data.balanceCredits, balance - 3);
+  assert.equal((await s.repo.assistantLedger('2026-11-04')).filter(row => row.action === 'photo prep description').length, 1);
+});
+
+test('photo prep observations still parse when JSON is split across blocks or fenced with padding (#373)', async () => {
+  const s = await setup();
+  const v = await s.addVehicle({photoUrls: ['https://example.test/one.jpg', 'https://example.test/two.jpg']});
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
+  const replies: AssistantMessage[] = [
+    {role: 'assistant', content: [{text: '{"label":"ex'}, {text: 'terior","coverScore":80}'}]},
+    {role: 'assistant', content: [{text: 'Draft listing.'}]},
+    {role: 'assistant', content: [{text: '  ```json\n{"label":"exterior","coverScore":70}\n```  '}]},
+    {role: 'assistant', content: [{text: 'Draft listing.'}]},
+  ];
+  s.provider.converse = async () => replies.shift()!;
+  const body = {skill: PHOTO_PREP_SKILL, surface: 'vehicle', id: v.id, version: v.version, images: [{index: 0, jpeg}]};
+  const first = await s.req('/assistant/skills/run', body);
+  assert.equal(first.status, 200);
+  assert.equal(first.data.creditsUsed, 3);
+  assert.deepEqual(first.data.transcript[0], {tool: 'Photo 1', ok: true});
+  const second = await s.req('/assistant/skills/run', {...body, images: [{index: 1, jpeg}]});
+  assert.equal(second.status, 200);
+  assert.equal(second.data.creditsUsed, 3);
+  assert.deepEqual(second.data.transcript[0], {tool: 'Photo 2', ok: true});
 });
 
 test('photo prep uses the shared cap and never calls the provider when disabled', async () => {

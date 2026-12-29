@@ -125,8 +125,11 @@ export async function runPhotoPrep(input: Record<string, unknown>, vehicle: Vehi
     // closed on those via parsePhotoObservation; the description draft did
     // not, and in descriptionOnly mode it settled its charge on any nonempty
     // reply. Reject here, before any suggestion is built or charge settles.
-    const value = assistantFinalText(answer);
-    if (value === undefined) throw new Error('Empty assistant result');
+    // The returned text keeps this path's original join-and-trim:
+    // assistantFinalText joins blocks with newlines, which would break
+    // observation JSON split across blocks mid-string.
+    const value = answer.content?.map(block => block.text ?? '').join('').trim();
+    if (!value || assistantFinalText(answer) === undefined) throw new Error('Empty assistant result');
     return value;
   };
   for (const image of images.sort((a, b) => b.quality - a.quality)) {
