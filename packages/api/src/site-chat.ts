@@ -2,7 +2,7 @@ import type { Vehicle } from '@freedms/shared';
 import { ASSISTANT_SETTLEMENT_RESERVE_MS, expired, withinAssistantBudget } from './assistant.js';
 import { ANSWER_PRICE, AssistantBilling, zeroUsage, type AssistantMeter } from './assistant-billing.js';
 import type { AssistantMessage, AssistantProvider, AssistantToolSpec } from './assistant-provider.js';
-import { assistantFailure } from './assistant-provider.js';
+import { assistantFailure, assistantFinalText } from './assistant-provider.js';
 import { createLead } from './crm.js';
 import { ApiError } from './errors.js';
 import { parseBody, response, type ApiRequest, type ApiResponse } from './handler.js';
@@ -429,8 +429,16 @@ export async function runSiteChat(args: {
       if (remainingWork() <= 0) throw assistantFailure();
       const calls = answer.content?.flatMap(block => block.toolUse ? [block.toolUse] : []) ?? [];
       if (!calls.length) {
-        let reply = answer.content?.map(block => block.text ?? '').join('\n').trim() ?? '';
-        if (!reply) throw assistantFailure();
+        // #372: the same final-response validation as the in-app assistant
+        // (#257/#371): whitespace-only text, leaked tool-call markup and a
+        // lone fragment word are not an answer. Reject before delivery, so
+        // the finally block releases the reserved credit; the round's usage
+        // was captured above. The fallback below is only for well-formed
+        // replies the evidence does not support — a fragment is malformed,
+        // not ungrounded.
+        const finalText = assistantFinalText(answer);
+        if (finalText === undefined) throw assistantFailure();
+        let reply = finalText.trim();
         // Grounding is enforced server-side, not just requested in the
         // prompt: a reply with no retrieved evidence this turn — no tool
         // result, no vehicle in context — or one that follows an empty

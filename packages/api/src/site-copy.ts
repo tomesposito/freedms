@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { effectiveVehiclePhotos, type CopyDraft, type Principal, type SiteCopyFacts, type SiteCopySlot, type SiteCopySlotName, type Vehicle, type VehicleCopyFacts } from '@freedms/shared';
 import { AssistantBilling, zeroUsage, type AssistantMeter } from './assistant-billing.js';
-import { assistantUnavailable, type AssistantProvider } from './assistant-provider.js';
+import { assistantFinalText, assistantUnavailable, type AssistantProvider } from './assistant-provider.js';
 import { descriptionBatch, latestBatch } from './description-batch.js';
 import { websiteDefaults } from './dealer-site.js';
 import { ApiError, conflict, missing } from './errors.js';
@@ -408,7 +408,14 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     let generated: string;
     try {
       const answer = await deps.provider.converse([{role: 'user', content: [{text: vehicleDraftPrompt(facts)}]}], [], {system: DRAFT_SYSTEM, onUsage: value => { usage = value; }});
+      // #372: whitespace-only text, leaked tool-call markup and a lone
+      // fragment word are a failed generation, not a draft — the same
+      // final-response validation as the in-app assistant (#257/#371),
+      // applied as a gate: the saved text keeps the extraction below
+      // exactly as before, and a rejected reply becomes the empty string
+      // the check after this block refuses with no charge (D-W4).
       generated = (answer.content?.map(block => block.text ?? '').join('') ?? '').trim();
+      if (assistantFinalText(answer) === undefined) generated = '';
     } catch (error) {
       if (usage !== zeroUsage) await meter.recordUsage?.(usage);
       throw error;
@@ -602,6 +609,8 @@ export async function siteCopy(request: ApiRequest, principal: Principal, repo: 
     try {
       const answer = await deps.provider.converse([{role: 'user', content: [{text: draftPrompt(slot, facts)}]}], [], {system: DRAFT_SYSTEM, onUsage: value => { usage = value; }});
       generated = (answer.content?.map(block => block.text ?? '').join('') ?? '').trim();
+      // #372: same final-response validation gate as the vehicle path above.
+      if (assistantFinalText(answer) === undefined) generated = '';
     } catch (error) {
       if (usage !== zeroUsage) await meter.recordUsage?.(usage);
       throw error;

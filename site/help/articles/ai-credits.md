@@ -19,7 +19,7 @@ related: getting-started, invite-your-team, add-inventory
 - An answer on its own costs 1 credit. When you pay for actions, the final answer adds no extra charge.
 - AI photo preparation costs 3 credits per successful photo. Drafting a listing description costs 3 credits per vehicle.
 
-You are never charged for a reply that fails, or for one that comes back empty or garbled instead of an answer. Ask again, and only the completed reply counts.
+You are never charged for a reply that fails, or for one that comes back empty or garbled instead of an answer. Ask again, and only the completed reply counts. The same rule covers answers in the sales chat on your website and drafts of website copy and listing descriptions: a garbled draft is never saved and never charged.
 
 ## Review the dealership balance
 

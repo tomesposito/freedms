@@ -20,9 +20,10 @@ class FakeProvider implements AssistantProvider {
   configured = true;
   lastUsage = {inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0};
   seenToolResults: string[] = [];
-  constructor(private mode: 'grounded' | 'direct' | 'fail' | 'contradict' | 'financing' | 'wrongstore' = 'grounded') {}
+  constructor(private mode: 'grounded' | 'direct' | 'fail' | 'contradict' | 'financing' | 'wrongstore' | 'fragment' = 'grounded') {}
   async converse(messages: AssistantMessage[]): Promise<AssistantMessage> {
     if (this.mode === 'fail') throw new Error('provider down');
+    if (this.mode === 'fragment') return {role: 'assistant', content: [{text: 'I'}]};
     if (this.mode === 'financing') return {role: 'assistant', content: [{text: 'You can finance it at 5.9% APR, $399 a month for 60 months.'}]};
     const last = messages.at(-1)?.content ?? [];
     const result = last.find(block => block.toolResult)?.toolResult;
@@ -189,6 +190,24 @@ test('store info answers come from website settings; failed turns are free', asy
   assert.ok(data.reply.includes('Mon–Sat 9–6'), data.reply);
   assert.equal(data.source, 'From the store\'s website settings.');
   assert.equal((await pool()).usedCredits, 1);
+});
+
+test('#372: a lone fragment reply is a failed turn — never delivered, never charged', async () => {
+  // A non-Bedrock provider can return a fragment the Bedrock adapter would
+  // have rejected inside converse (#371). The chat path applies the same
+  // final-response validation itself: the turn fails like a provider
+  // failure, the reserved credit is refunded, and usage is still recorded.
+  const {repositories, add, chat, enableChat, pool} = await setup(new FakeProvider('fragment'));
+  await add(); await enableChat();
+  const r = await chat({message: 'Is the F-150 available?'});
+  assert.equal(r.statusCode, 502, r.body);
+  assert.equal(JSON.parse(r.body).error.code, 'ASSISTANT_PROVIDER_FAILED');
+  const after = await pool();
+  assert.equal(after.usedCredits, 0);
+  const rows = await repositories.forTenant('A').assistantLedger(after.cycleStart);
+  assert.ok(rows.some(row => row.action === 'website-chat-answer-refund'), JSON.stringify(rows.map(row => row.action)));
+  assert.ok(rows.some(row => row.action === 'provider-usage'), 'the failed turn usage is still recorded');
+  assert.deepEqual(await repositories.forTenant('A').pendingAssistantReservations(), []);
 });
 
 test('chat lead lands in the right tenant with the vehicle and transcript attached', async () => {

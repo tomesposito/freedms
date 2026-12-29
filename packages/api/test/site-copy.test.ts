@@ -92,6 +92,47 @@ test('failed generations never charge and save no draft', async () => {
   assert.equal((await copy()).tiles.draftsWaiting, 0);
 });
 
+test('#372: a lone fragment draft is a failed generation in both draft paths — no draft, no charge', async () => {
+  // A non-Bedrock provider can return a fragment the Bedrock adapter would
+  // have rejected inside converse (#371). Both draft paths apply the same
+  // final-response validation as the in-app assistant before settling.
+  const {repositories, add, admin, copy, pool} = await setup(provider('I'));
+  const v = await add();
+  const slot = await admin('/settings/website-copy/draft', 'POST', {slot: 'home-hero'});
+  assert.equal(slot.statusCode, 502, slot.body);
+  assert.equal(JSON.parse(slot.body).error.code, 'ASSISTANT_PROVIDER_FAILED');
+  const vehicle = await admin('/settings/website-copy/draft', 'POST', {vehicleId: v.id});
+  assert.equal(vehicle.statusCode, 502, vehicle.body);
+  assert.equal(JSON.parse(vehicle.body).error.code, 'ASSISTANT_PROVIDER_FAILED');
+  assert.equal((await pool()).usedCredits, 0);
+  const state = await copy();
+  assert.equal(state.tiles.draftsWaiting, 0);
+  assert.equal(state.draftsWaiting.length, 0);
+  assert.deepEqual(await repositories.forTenant('A').crmList('copy-draft'), [], 'no draft record is persisted at all');
+
+  // Leaked tool-call markup is rejected the same way.
+  const markup = await setup(provider('</tool_call>'));
+  await markup.add();
+  const marked = await markup.admin('/settings/website-copy/draft', 'POST', {slot: 'home-hero'});
+  assert.equal(marked.statusCode, 502, marked.body);
+  assert.equal((await markup.pool()).usedCredits, 0);
+  assert.deepEqual(await markup.repositories.forTenant('A').crmList('copy-draft'), []);
+});
+
+test('#372: a valid multi-block draft keeps its exact text and still charges', async () => {
+  // The validation is a gate, not a re-extraction: text blocks concatenate
+  // exactly as they did before #372, with no separator inserted.
+  const multi: AssistantProvider = {configured: true, converse: async () => ({role: 'assistant', content: [{text: 'Used cars in Rockford.'}, {text: '\nWe have 1 vehicles on the lot today.'}]})};
+  const {add, admin, pool} = await setup(multi);
+  await add();
+  const drafted = await admin('/settings/website-copy/draft', 'POST', {slot: 'home-hero'});
+  assert.equal(drafted.statusCode, 201, drafted.body);
+  const draft = JSON.parse(drafted.body).data;
+  assert.equal(draft.text, 'Used cars in Rockford.\nWe have 1 vehicles on the lot today.');
+  assert.equal(draft.creditsCharged, 1);
+  assert.equal((await pool()).usedCredits, 1);
+});
+
 test('tenant isolation: drafts, slots and approvals never cross tenants', async () => {
   const {add, admin, get} = await setup(provider('Used cars in Rockford.\nWe have 1 vehicles on the lot today.'));
   await add({}, 'A'); await add({}, 'B');
