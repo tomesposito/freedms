@@ -1,6 +1,7 @@
 ---
 title: How to find a document from a deal
 audience: public
+route: #/documents
 group: Documents
 who: For office staff who need to pull up a file from a deal, such as an ID, an insurance card, or a signed form.
 deploy: 2026-12

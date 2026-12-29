@@ -1,3 +1,4 @@
+import {readHelpArticles} from './help.mjs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {cpSync, writeFileSync, mkdtempSync, readFileSync, readdirSync, rmSync} from 'node:fs';
@@ -481,4 +482,17 @@ test('only public help documents route on the marketing host', () => {
   for (const path of ['/help/articles/private.md', '/help/private.html', '/help/release-notes.md']) {
     assert.equal(route('freedms.co', path).statusCode, 404);
   }
+});
+
+test('help metadata rejects malformed screen routes', () => {
+  const root = mkdtempSync(`${tmpdir()}/freedms-help-route-`);
+  try {
+    cpSync('site/help/articles', root + '/articles', {recursive: true});
+    const file = root + '/articles/reconditioning.md';
+    const source = readFileSync(file, 'utf8');
+    for (const route of ['recon', '#/Recon', '#/recon?x', '#/recon/', '#//recon', 'https://example.com']) {
+      writeFileSync(file, source.replace('#/recon', route));
+      assert.throws(() => readHelpArticles(root), /Invalid article metadata in reconditioning.md/);
+    }
+  } finally { rmSync(root, {recursive: true, force: true}); }
 });

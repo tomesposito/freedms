@@ -1,6 +1,7 @@
 ---
 title: How to invite a teammate and join a dealership
 audience: public
+route: #/users
 group: Invite your team
 who: For administrators sharing a local workspace and teammates opening their invitation link.
 deploy: 2026-11

@@ -1,6 +1,7 @@
 ---
 title: How to find past customers who may be ready to trade
 audience: public
+route: #/equity
 group: Work a lead
 who: For sales staff who want to find past buyers whose contract, car, or service history says it may be time to talk again.
 deploy: 2026-12

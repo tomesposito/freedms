@@ -7,6 +7,7 @@ import { ApiError } from './errors.js';
 import { parseBody, response, type ApiRequest, type ApiResponse } from './handler.js';
 import { invalid, object, onlyKeys } from './validation.js';
 import { tools } from './mcp/tools.js';
+import { HELP_RESULT_LIMIT, type searchHelp } from './help-search.js';
 import { executeTool } from './mcp/execute.js';
 export interface AssistantEntitlement { check(principal: Principal): Promise<boolean> }
 export class DenyAssistantEntitlement implements AssistantEntitlement {
@@ -836,6 +837,8 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
   const controller = new AbortController();
   const workTimer = setTimeout(() => controller.abort(), Math.max(0, remainingWork()));
   const totalRemaining = () => deadline - now();
+  const linkedSlugs = new Set<string>();
+  const links: ({kind: 'read'; title: string; url: string} | {kind: 'open'; route: string})[] = [];
   let settledCredits = 0;
   let usage = zeroUsage;
   const recordUsage = async () => {
@@ -867,7 +870,7 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
     const pending = meter?.finish();
     if (pending) void pending.catch(() => {});
     const credits = pending ? await withinAssistantBudget(() => pending, totalRemaining()) : 0;
-    return {reply, transcript, creditsUsed: credits === expired ? settledCredits : credits};
+    return {reply, transcript, ...(links.length && {links}), creditsUsed: credits === expired ? settledCredits : credits};
   };
   try {
     let settledActions = 0;
@@ -933,6 +936,16 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
         if (result === expired || remainingWork() < 0) { controller.abort(); return finish(timeLimit); }
         transcript.push({tool: call.name!, ok: !result.isError});
         if (!result.isError) {
+          if (call.name === 'search_help' && 'structuredContent' in result) {
+            const {data} = result.structuredContent as {data: ReturnType<typeof searchHelp>};
+            for (const {slug, title, url, route} of data) {
+              if (linkedSlugs.size >= HELP_RESULT_LIMIT) break;
+              if (linkedSlugs.has(slug)) continue;
+              linkedSlugs.add(slug);
+              links.push({kind: 'read', title, url});
+              if (route) links.push({kind: 'open', route});
+            }
+          }
           const resultText = result.content.map(block => block.text).join('\n');
           // Evidence is computed against prices known before this call;
           // the call's own result then becomes the known state.

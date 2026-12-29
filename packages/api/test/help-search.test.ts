@@ -65,3 +65,20 @@ test('offline help eval exercises the production loop for every published group 
     assert.equal(evaluateReply(spec, 'offline', {...stubReply(spec), reply: wrong}).passed, false);
   }
 });
+
+test('packaged help exposes only explicit routes in search results', () => {
+  for (const [slug, route] of [['reconditioning', '#/recon'], ['equity-mining', '#/equity'], ['deal-jacket', undefined]]) {
+    const source = articles.find(a => a.slug === slug)!;
+    const [hit] = searchHelp(source.title, [source]);
+    for (const item of [source, hit]) {
+      assert.equal(item.route, route);
+      assert.equal('route' in item, !!route);
+    }
+  }
+});
+
+test('dealer help offers work only for a later request and leaves human steps with the dealer', () => {
+  assert.match(assistantSystemPrompt, /offer to do it in one line.*Do not do the work in the same turn.*dealer asks in a later turn.*existing tools/);
+  assert.match(assistantSystemPrompt, /signatures, attestations, accepting terms, MFA and credit decisions.*article steps.*state plainly that the dealer must/);
+  assert.doesNotMatch(SITE_CHAT_SYSTEM, /offer to do it in one line/);
+});

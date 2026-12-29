@@ -16,7 +16,7 @@ export function searchHelp(query: string, source = articles) {
   const terms = [...words(query)];
   const hits = (tokens: Set<string>) => terms.filter(term => tokens.has(term)).length;
   const matches = [];
-  for (const {slug, title, url, body} of source.slice(0, HELP_ARTICLE_LIMIT)) {
+  for (const {slug, title, url, body, route} of source.slice(0, HELP_ARTICLE_LIMIT)) {
     const titleWords = words(title);
     let best;
     for (const section of body.split(/^## /m).map(part => part.trim()).filter(Boolean)) {
@@ -31,12 +31,12 @@ export function searchHelp(query: string, source = articles) {
       if (!best || score > best.score || (score === best.score && detail > best.detail))
         best = {score, detail, section};
     }
-    if (best) matches.push({slug, title, url, ...best});
+    if (best) matches.push({slug, title, url, route, ...best});
   }
   matches.sort((a, b) => b.score - a.score || b.detail - a.detail);
   const data = [];
-  for (const {slug, title, url, section} of matches.slice(0, HELP_RESULT_LIMIT)) {
-    const result = {slug, title, url, section: section.slice(0, HELP_SECTION_CHARS)};
+  for (const {slug, title, url, route, section} of matches.slice(0, HELP_RESULT_LIMIT)) {
+    const result = {slug, title, url, ...(route && {route}), section: section.slice(0, HELP_SECTION_CHARS)};
     if (JSON.stringify({data: [...data, result]}).length <= HELP_RESPONSE_CHARS) data.push(result);
   }
   return data;

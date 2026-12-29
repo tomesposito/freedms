@@ -4,6 +4,7 @@
 - Ask the AI assistant how to use freeDMS. It gives you steps from a help article and a link to read more. Help answers are free.
 
 ### Improved
+- Choose Read below an assistant answer for the full help article, or Open to go to the screen it covers. If the assistant offers to help with your records, you only pay credits for work you ask it to do.
 - Inventory search stays quick as your store’s stock grows.
 
 ### Fixed

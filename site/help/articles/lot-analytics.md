@@ -1,6 +1,7 @@
 ---
 title: How to use Lot Analytics to review prices, sales by make and time to ready
 audience: public
+route: #/analytics
 group: Morning review
 who: For owners, buyers and sales managers deciding when to change a price, follow up on recon or buy more of a make.
 deploy: 2026-12

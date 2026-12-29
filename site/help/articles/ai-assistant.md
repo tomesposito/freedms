@@ -17,7 +17,9 @@ You can also type a question in the search bar at the top of the page and choose
 
 ## Ask how to use freeDMS
 
-Try “How do I invite a teammate?” The assistant looks up the help article, gives you the steps and ends with a link to the article. Help answers are free. If there’s no article yet, you can request one in Ideas.
+Try “How do I invite a teammate?” Below the steps, choose Read to see the full article. When the article covers one screen, choose Open to go there. If you’re already there, you’ll only see Read.
+
+Help answers are free. The assistant may offer to do the task for you, like drafting a message to a past customer. It waits for you to ask, then charges only for the work it does with your records. If there’s no article yet, you can request one in Ideas.
 
 ## Give the assistant a specific job
 

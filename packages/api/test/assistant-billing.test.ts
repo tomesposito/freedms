@@ -1637,3 +1637,33 @@ test('step and time limits retain usage from every returned round', async () => 
       assert.equal(rows.reduce((sum, row) => sum + row[key], 0), fake.lastUsage[key] * fake.count);
   }
 });
+
+test('help links follow article order across searches, deduplicate and stop at three articles', async () => {
+  const search = (query: string): AssistantMessage => ({role: 'assistant', content: [{toolUse: {name: 'search_help', toolUseId: query, input: {query}}}]});
+  const recon = search('How do I record a reconditioning cost?');
+  const s = await setup(new Fake([recon, reply, recon, search('record a reconditioning cost'), search('equity mining'), search('scan VIN'), reply]));
+  await s.plan();
+  const pair = [
+    {kind: 'read', title: 'How to track reconditioning steps and costs before a car goes on sale', url: 'https://freedms.co/help/reconditioning'},
+    {kind: 'open', route: '#/recon'},
+    {kind: 'read', title: 'How to check AI credits, review charges and join the waiting list', url: 'https://freedms.co/help/ai-credits'},
+  ];
+  assert.deepEqual((await s.chat()).data.links, pair);
+  assert.deepEqual((await s.chat()).data.links, [...pair,
+    {kind: 'read', title: 'How to find past customers who may be ready to trade', url: 'https://freedms.co/help/equity-mining'},
+    {kind: 'open', route: '#/equity'},
+  ]);
+});
+
+test('a free help turn leaves no links or charges on the next turn beyond the requested write', async () => {
+  const s = await setup(new Fake([calls('search_help'), reply, calls('create_customer'), reply]));
+  await s.plan();
+  const help = (await s.chat()).data;
+  assert.equal(help.creditsUsed, 0);
+  assert.equal(help.links.length, 1);
+  const work = (await s.chat()).data;
+  assert.equal('links' in work, false);
+  assert.deepEqual(work.transcript, [{tool: 'create_customer', ok: true}]);
+  assert.equal(work.creditsUsed, 2);
+  assert.equal((await s.get('/assistant/pool')).data.usedCredits, 2);
+});

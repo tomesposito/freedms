@@ -46,11 +46,12 @@ function article(root, file) {
     meta.set(field[1], field[2].trim());
   }
   if (meta.get('audience') !== 'public') throw Error(`Cannot publish ${file}: audience ${meta.get('audience')} is not public`);
-  const {title, who, group, deploy, related} = Object.fromEntries(meta);
+  const {title, who, group, deploy, related, route} = Object.fromEntries(meta);
   const siblings = related?.split(/,\s*/) ?? [];
-  if (!title || !who || !groups.has(group) || ![2, 3].includes(siblings.length) ||
+  if ((route !== undefined && !/^#(?:\/[a-z0-9]+(?:-[a-z0-9]+)*)+$/.test(route)) ||
+      !title || !who || !groups.has(group) || ![2, 3].includes(siblings.length) ||
       new Set([slug, ...siblings]).size !== siblings.length + 1) throw Error(`Invalid article metadata in ${file}`);
-  return {slug, title, who, group, updated: date(deploy), siblings, body: parts[2], href: `/help/${slug}.html`};
+  return {slug, title, who, group, ...(route && {route}), updated: date(deploy), siblings, body: parts[2], href: `/help/${slug}.html`};
 }
 
 // One block per line. Indented screenshots belong to the preceding step.

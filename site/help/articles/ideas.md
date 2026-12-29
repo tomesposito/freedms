@@ -1,6 +1,7 @@
 ---
 title: How to submit an idea and check its status
 audience: public
+route: #/ideas
 group: Ideas
 who: For anyone who wants to suggest a change to freeDMS and follow the response.
 deploy: 2026-12

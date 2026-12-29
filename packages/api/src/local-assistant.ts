@@ -1,10 +1,12 @@
 /** LOCAL TEST DOUBLE ONLY. Used by local development and offline evals, never by Lambda or provider selection. */
 import type { AssistantMessage, AssistantProvider, PhotoPrepImageEditor } from './assistant-provider.js';
-export function localHelpReply([article]: {section: string; url: string}[]) {
+export function localHelpReply([article]: {slug?: string; section: string; url: string}[]) {
   if (!article) return 'No help article covers that yet. Would you like help drafting a request for an article in Ideas?';
   // Quote ordered steps without the surrounding examples or receipt text.
   const steps = article.section.match(/^\d+\. .+$/gm);
-  return (steps ? steps.join('\n') : article.section) + '\n\n' + article.url;
+  const offer = article.slug === 'equity-mining' && /Draft outreach/i.test(article.section)
+    ? 'I can draft outreach for you. Tell me which customer.\n\n' : '';
+  return (steps ? steps.join('\n') : article.section) + '\n\n' + offer + article.url;
 }
 export class LocalAssistantProvider implements AssistantProvider {
   configured = true;
