@@ -1,3 +1,8 @@
+## December 29, 2026
+
+### Improved
+- Inventory search stays quick as your store’s stock grows.
+
 ## December 28, 2026
 
 ### Improved

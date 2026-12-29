@@ -47,14 +47,20 @@ const equityPointerThreshold = 16;
 const salePrefix = (id: string) => `EQUITY-PROJECTION-SALE#${requireId(id)}#`;
 const searchMarker = 'PUBLIC-SEARCH-INDEX#ready';
 const searchPrefix = 'PUBLIC-SEARCH#';
-// A ready search reads two metadata items, at most one item per bucket,
-// and only the winning vehicles. Sparse matches can require every bucket.
+// Base ready budget before splits: two metadata reads, roots and winners.
+// Each child adds one item. Sparse matches can require the entire index.
 export const PUBLIC_SEARCH_BUCKETS = 64;
 export const PUBLIC_SEARCH_READ_BUDGET = 2 + PUBLIC_SEARCH_BUCKETS + PUBLIC_SEARCH_MAX_RESULTS;
+// Cap the full UTF-8 JSON item at 64 KiB, leaving ample room under
+// Dynamo's 400 KiB limit and bounding the cost of a leaf rewrite.
+export const PUBLIC_SEARCH_ITEM_BYTES = 64 * 1024;
+const itemBytes = (item: unknown) => Buffer.byteLength(JSON.stringify(item));
+const searchOrder = (id: string) => createHash('sha256').update(id).digest('hex');
 const searchKey = (id: string) => searchPrefix + (createHash('sha256').update(id).digest()[0] % PUBLIC_SEARCH_BUCKETS);
 const searchRef = ({id, stockNumber, vin, year, make, model, trim}: Vehicle): PublicSearchRef =>
   ({id, stockNumber, vin, year, make, model, trim});
-type SearchBucket = {version: number; refs: PublicSearchRef[]};
+type SearchBucket = {version: number; refs: PublicSearchRef[]; separators?: string[]};
+type SearchChanges = Map<string, PublicSearchRef | undefined>;
 const lookupMarker = 'VEHICLE-LOOKUP-INDEX#ready';
 // Ready reads check the marker and the current import, then query only exact matches.
 export const VEHICLE_LOOKUP_METADATA_READS = 2;
@@ -118,6 +124,13 @@ export class DynamoRepositories implements RepositoryFactory {
   private leadPageCache = new Map<string, LeadPage>();
   // Opt in at hosted entrypoints; legacy repository consumers retain their row layout.
   constructor(private table: string, private client = DynamoDBDocumentClient.from(new DynamoDBClient({})), private subjectBindings = false) {}
+  // Cumulative projection costs for this repository instance. Capacity for
+  // atomic writes includes the vehicle, event and other transaction members.
+  readonly searchCosts = {
+    query: {items: 0, bytes: 0, capacity: 0},
+    get: {items: 0, bytes: 0, capacity: 0},
+    write: {items: 0, bytes: 0, transactionCapacity: 0}
+  };
   private backfills = new Map<string, Promise<boolean | 'built'>>();
   private sourcePage(PK: string, prefix: string, cursor?: Record<string, unknown>, fields: string[] = [], limit = indexPageSize) {
     const names: Record<string, string> = {'#data': 'data'};
@@ -129,12 +142,21 @@ export class DynamoRepositories implements RepositoryFactory {
       KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
       ExpressionAttributeValues: {':pk': PK, ':prefix': prefix},
       ...(projection ? {ProjectionExpression: projection, ExpressionAttributeNames: names} : {}),
+      ...(prefix === searchPrefix ? {ReturnConsumedCapacity: 'TOTAL'} : {}),
       Limit: limit, ConsistentRead: true, ExclusiveStartKey: cursor}));
   }
   private async *indexRows<T>(PK: string, prefix: string, fields: (keyof T & string)[] = []) {
     let cursor: Record<string, unknown> | undefined;
     do {
       const page = await this.sourcePage(PK, prefix, cursor, fields);
+      if (prefix === searchPrefix) {
+        const cost = this.searchCosts.query;
+        cost.capacity += page.ConsumedCapacity?.CapacityUnits ?? 0;
+        for (const item of page.Items ?? []) {
+          cost.items++;
+          cost.bytes += itemBytes(item);
+        }
+      }
       for (const item of page.Items ?? []) yield {SK: item.SK as string, data: item.data as T};
       cursor = page.LastEvaluatedKey;
     } while (cursor);
@@ -186,8 +208,8 @@ export class DynamoRepositories implements RepositoryFactory {
           if (!await this.backfillVehicleRefs(PK, SK, data, lookupPuts(TableName, PK, data))) return false;
         } else if (marker === searchMarker) {
           if (data.status === 'available') {
-            const put = await this.searchPut(PK, searchKey(data.id), new Map([[data.id, searchRef(data)]]));
-            if (!await this.backfillVehicleRefs(PK, SK, data, [put])) return false;
+            const puts = await this.searchPuts(PK, searchKey(data.id), new Map([[data.id, searchRef(data)]]));
+            if (!await this.backfillVehicleRefs(PK, SK, data, puts)) return false;
           }
         } else if (marker === reconMarker) await this.backfillReconRow(tenantId, PK, data);
         else if (data.status !== 'sold' && !availableGroup) await this.backfillStatusRow(PK, SK, data);
@@ -208,28 +230,89 @@ export class DynamoRepositories implements RepositoryFactory {
       }
     }
   }
-  // Each bucket is a stock-ordered run. Hash by immutable id so stock edits
-  // touch one row. The bucket version serializes edits to different vehicles.
-  private async searchPut(PK: string, SK: string, changes: Map<string, PublicSearchRef | undefined>) {
+  // A split permanently replaces a leaf with an immutable routing row.
+  // Children sort after their parent, so a paged query crossing a split
+  // can see duplicate refs (deduped by id), but cannot skip moved refs.
+  private async searchPuts(PK: string, SK: string, changes: SearchChanges): Promise<Transaction> {
     const TableName = this.table;
-    const result = await this.client.send(new GetCommand({TableName, Key: {PK, SK}, ConsistentRead: true}));
+    const result = await this.client.send(new GetCommand({TableName, Key: {PK, SK},
+      ConsistentRead: true, ReturnConsumedCapacity: 'TOTAL'}));
+    const cost = this.searchCosts.get;
+    cost.capacity += result.ConsumedCapacity?.CapacityUnits ?? 0;
+    if (result.Item) {
+      cost.items++;
+      cost.bytes += itemBytes(result.Item);
+    }
     const old = result.Item?.data as SearchBucket | undefined;
+    if (old?.separators) {
+      const groups = new Map<number, SearchChanges>();
+      for (const [id, ref] of changes) {
+        const hash = searchOrder(id);
+        let index = 0;
+        while (index < old.separators.length && hash >= old.separators[index]) index++;
+        if (!groups.has(index)) groups.set(index, new Map());
+        groups.get(index)!.set(id, ref);
+      }
+      return (await Promise.all([...groups].map(([i, group]) => this.searchPuts(PK, SK + '/' + i, group)))).flat();
+    }
+
     const refs = (old?.refs ?? []).filter(ref => !changes.has(ref.id));
     for (const ref of changes.values()) if (ref) refs.push(ref);
-    const data = {version: (old?.version ?? 0) + 1, refs: refs.sort(compareStock)};
-    return {Put: {TableName, Item: {PK, SK, data}, ...(old ? {
-      ConditionExpression: '#d.#v = :v', ExpressionAttributeNames: {'#d': 'data', '#v': 'version'},
-      ExpressionAttributeValues: {':v': old.version}
-    } : {ConditionExpression: 'attribute_not_exists(PK)'})}};
+    const version = (old?.version ?? 0) + 1;
+    const leaf: SearchBucket = {version, refs: refs.sort(compareStock)};
+    const puts: Transaction = [];
+    const add = (key: string, data: SearchBucket) => {
+      const Item = {PK, SK: key, data};
+      if (itemBytes(Item) > PUBLIC_SEARCH_ITEM_BYTES) return false;
+      puts.push({Put: {TableName, Item, ...(key === SK && old ? {
+        ConditionExpression: '#d.#v = :v', ExpressionAttributeNames: {'#d': 'data', '#v': 'version'},
+        ExpressionAttributeValues: {':v': old.version}
+      } : {ConditionExpression: 'attribute_not_exists(PK)'})}});
+      return true;
+    };
+    if (add(SK, leaf)) return puts;
+
+    // Pack by immutable id hash, leaving half a leaf free for growth. A
+    // legacy oversized row may need several children in the same transaction.
+    const ordered = refs.map(ref => ({ref, hash: searchOrder(ref.id)})).sort((a, b) => a.hash < b.hash ? -1 : Number(a.hash > b.hash));
+    const separators: string[] = [];
+    const children: PublicSearchRef[][] = [[]];
+    let bytes = 0;
+    for (const {ref, hash} of ordered) {
+      const size = itemBytes(ref) + 1;
+      if (bytes && bytes + size > PUBLIC_SEARCH_ITEM_BYTES / 2) {
+        separators.push(hash);
+        children.push([]);
+        bytes = 0;
+      }
+      children[children.length - 1].push(ref);
+      bytes += size;
+    }
+    if (!add(SK, {version, refs: [], separators}) ||
+        !children.every((group, i) => add(SK + '/' + i, {version: 1, refs: group.sort(compareStock)}))) {
+      throw new Error('Oversized public search item');
+    }
+    return puts;
+  }
+  private async sendTransaction(items: Transaction) {
+    const projections = items.flatMap(({Put}) => Put?.Item?.SK?.startsWith(searchPrefix) ? [Put.Item] : []);
+    const result = await this.client.send(new TransactWriteCommand({TransactItems: items,
+      ...(projections.length ? {ReturnConsumedCapacity: 'TOTAL'} : {})}));
+    if (projections.length) {
+      const cost = this.searchCosts.write;
+      cost.items += projections.length;
+      for (const item of projections) cost.bytes += itemBytes(item);
+      for (const entry of result?.ConsumedCapacity ?? []) cost.transactionCapacity += entry.CapacityUnits ?? 0;
+    }
   }
   private async backfillVehicleRefs(PK: string, SK: string, vehicle: Vehicle,
     puts: NonNullable<TransactWriteCommandInput['TransactItems']>) {
     try {
-      await this.client.send(new TransactWriteCommand({TransactItems: [
+      await this.sendTransaction([
         {ConditionCheck: {TableName: this.table, Key: {PK, SK}, ConditionExpression: '#d = :vehicle',
           ExpressionAttributeNames: {'#d': 'data'}, ExpressionAttributeValues: {':vehicle': vehicle}}},
         ...puts
-      ]}));
+      ]);
       return true;
     } catch (error) {
       // A concurrent vehicle write maintained its own projection. A bucket
@@ -237,7 +320,7 @@ export class DynamoRepositories implements RepositoryFactory {
       if (!(error instanceof Error && error.name === 'TransactionCanceledException')) throw error;
       const reasons = (error as {CancellationReasons?: {Code?: string}[]}).CancellationReasons;
       if (reasons?.[0]?.Code === 'ConditionalCheckFailed') return true;
-      if (reasons?.[1]?.Code === 'ConditionalCheckFailed' || reasons?.some(r => r.Code === 'TransactionConflict')) return false;
+      if (reasons?.some(r => r.Code === 'ConditionalCheckFailed' || r.Code === 'TransactionConflict')) return false;
       throw error;
     }
   }
@@ -731,22 +814,28 @@ export class DynamoRepositories implements RepositoryFactory {
         await transfer(lookup.flatMap(v => lookupPuts(this.table, PK, v)), rest);
       }
       if (!epoch.search) return;
-      const buckets = new Map<string, Map<string, PublicSearchRef>>();
-      for (const ref of epoch.search) {
-        const sk = searchKey(ref.id);
-        if (!buckets.has(sk)) buckets.set(sk, new Map());
-        buckets.get(sk)!.set(ref.id, ref);
-      }
-      // Eight 400 KiB items plus the epoch fit below the 4 MiB limit.
-      while (buckets.size) {
-        const batch = [...buckets].slice(0, 8);
-        const puts = await Promise.all(batch.map(([sk, changes]) => this.searchPut(PK, sk, changes)));
-        for (const [sk] of batch) buckets.delete(sk);
-        const remaining = epoch.search.filter(ref => buckets.has(searchKey(ref.id)));
+      // Limit by refs, since one root can now touch many leaves. Keep
+      // changes to each leaf together and reserve a slot for the epoch.
+      let remaining = epoch.search;
+      let limit = 8;
+      while (remaining.length) {
+        const buckets = new Map<string, SearchChanges>();
+        for (const ref of remaining.slice(0, limit)) {
+          const sk = searchKey(ref.id);
+          if (!buckets.has(sk)) buckets.set(sk, new Map());
+          buckets.get(sk)!.set(ref.id, ref);
+        }
+        const puts = (await Promise.all([...buckets].map(([sk, changes]) => this.searchPuts(PK, sk, changes)))).flat();
+        // Multiple oversized legacy roots can split in the same batch.
+        if (limit > 1 && (puts.length > 99 || puts.reduce((n, p) => n + itemBytes(p.Put!.Item), 0) > 3 * 1024 * 1024)) {
+          limit /= 2;
+          continue;
+        }
+        remaining = remaining.slice(limit);
         await transfer(puts, {version: epoch.version, ...(remaining.length ? {search: remaining} : {})});
       }
     };
-    const searchChange = (id: string, next?: Vehicle) => this.searchPut(PK, searchKey(id),
+    const searchChange = (id: string, next?: Vehicle) => this.searchPuts(PK, searchKey(id),
       new Map([[id, next?.status === 'available' ? searchRef(next) : undefined]]));
     const indexChange = async (id: string, expectedVersion: number, next?: Vehicle) => {
       const old = (await this.client.send(new GetCommand({TableName: this.table,
@@ -759,7 +848,7 @@ export class DynamoRepositories implements RepositoryFactory {
       // Refresh unchanged keys too in case a concurrent backfill loses its condition.
       if (next) changes.push(...lookupPuts(this.table, PK, next));
       if (old.data.status === 'available' || next?.status === 'available') {
-        changes.push(await searchChange(id, next));
+        changes.push(...await searchChange(id, next));
       }
       if (old.data.readyAt && old.data.readyAt !== next?.readyAt) changes.push(remove(reconKey(old.data.readyAt, id)));
       // Put on every write of a ready vehicle, not only on a date change: if
@@ -798,8 +887,8 @@ export class DynamoRepositories implements RepositoryFactory {
       ConditionExpression: 'attribute_not_exists(PK) OR #d.#t = :tenant',
       ExpressionAttributeNames: {'#d': 'data', '#t': 'tenantId'}, ExpressionAttributeValues: {':tenant': tenantId}}});
     const eventPut = (event: OutboxEvent) => { assertScope(tenantId, event); return put(`EVENT#${event.id}`, event); };
-    const transact = async (items: TransactWriteCommandInput['TransactItems']) => {
-      try { await this.client.send(new TransactWriteCommand({TransactItems: items})); }
+    const transact = async (items: Transaction) => {
+      try { await this.sendTransaction(items); }
       catch (error) {
         // A concurrent write to the same item (TransactionConflict) is the
         // same client-visible outcome as a failed version condition: the
@@ -1927,7 +2016,7 @@ export class DynamoRepositories implements RepositoryFactory {
       create: async (v, event) => {
         assertScope(tenantId, v); assertEvent(v.id, v.version, event, 'vehicle.created');
         await transact([put(`VEHICLE#${requireId(v.id)}`, v), eventPut(event), ...lookupPuts(this.table, PK, v), ...(v.status !== 'sold' ? [refPut(v)] : []),
-          ...(v.status === 'available' ? [await searchChange(v.id, v)] : []),
+          ...(v.status === 'available' ? await searchChange(v.id, v) : []),
           ...(v.readyAt ? [{Put: {TableName: this.table, Item: {...key(reconKey(v.readyAt, v.id)), data: {id: requireId(v.id)}}}}] : [])]);
       },
       update: async (v, version, event) => {
