@@ -13,14 +13,17 @@ import { tools, vehicleFields } from './tools.js';
 export interface ToolResult { isError: boolean; content: {type: string; text: string}[]; structuredContent?: unknown }
 /** Shared in-process adapter; every dealership operation rechecks the user's live membership. */
 export async function executeTool(tool: typeof tools[number], arguments_: unknown, claims: AuthClaims,
-  execute: (request: ApiRequest) => Promise<ApiResponse>, options: {signal?: AbortSignal} = {}): Promise<ToolResult> {
+  execute: (request: ApiRequest) => Promise<ApiResponse>, options: {
+    signal?: AbortSignal;
+    helpRequest?: {questions: string[]; slugs: string[]; surface?: string};
+  } = {}): Promise<ToolResult> {
   const dispatch = (request: ApiRequest) => {
     if (options.signal?.aborted) throw invalid('Tool execution was aborted.');
     return execute(request);
   };
   try {
     if (options.signal?.aborted) throw invalid('Tool execution was aborted.');
-    const args = object(arguments_ ?? {}); onlyKeys(args, Object.keys(tool.inputSchema.properties));
+    let args = object(arguments_ ?? {}); onlyKeys(args, Object.keys(tool.inputSchema.properties));
     // Name the missing arguments (#195): an agent can only self-correct when
     // the error says which arguments to supply.
     const missingArgs = tool.inputSchema.required.filter(key => args[key] === undefined);
@@ -29,6 +32,23 @@ export async function executeTool(tool: typeof tools[number], arguments_: unknow
     if (tool.name === 'search_help') {
       const structuredContent = {data: searchHelp(text(args.query, 'query', 500))};
       return {isError: false, content: [{type: 'text', text: JSON.stringify(structuredContent)}], structuredContent};
+    }
+    if (tool.name === 'submit_help_request') {
+      const turn = options.helpRequest;
+      if (!turn) throw invalid('Search help this turn first. If articles were found, the dealer must say the article did not answer them.');
+      const question = text(args.question, 'Question', 5000);
+      const phone = /(?:\d[\s().+-]*){6}\d/;
+      const vin = /\b[A-HJ-NPR-Z0-9]{17}\b/i;
+      const stock = /\b(?:stock|stk)(?:\s*(?:number|no\.?))?\s*(?:[-:#=]\s*[\w-]+|(?=[\w-]*\d)[\w-]+)|#(?=[\w-]*\d)[\w-]+/i;
+      // Also catch common unlabelled inventory codes such as DEMO-101 and A1234.
+      const inventoryCode = /\b[a-z]{1,12}-?\d{3,}[a-z]?\b/i;
+      if (phone.test(question) || vin.test(question) || stock.test(question) || inventoryCode.test(question))
+        throw invalid('Please restate the question without record details such as customer names, phone numbers, VINs or stock numbers.');
+      if (!turn.questions.includes(question)) throw invalid('Use the original question exactly as the dealer wrote it.');
+      const description = [question, '', 'Articles tried: ' + (turn.slugs.join(', ') || 'none')];
+      if (turn.surface) description.push('Screen: ' + turn.surface);
+      const title = question.slice(0, 160).replace(/[\uD800-\uDBFF]$/, '');
+      args = {title, description: description.join('\n'), surface: turn.surface};
     }
     const {id: entityId, taskId, documentId, pencilId, stepId, ...fields} = args;
     let path = tool.path.includes(':id') ? tool.path.replace(':id', namedId(entityId, 'id')) : tool.path;

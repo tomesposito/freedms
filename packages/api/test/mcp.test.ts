@@ -45,7 +45,7 @@ test('MCP initialize, ping, scoped tool discovery, metadata and adapter dispatch
   const initialized = await s.request('initialize', {protocolVersion: '2025-11-25', capabilities: {}, clientInfo: {name: 'offline', version: '1'}});
   assert.equal(initialized.result.protocolVersion, '2025-11-25'); assert.ok(initialized.result.capabilities.tools);
   assert.deepEqual((await s.request('ping')).result, {});
-  assert.equal((await s.request('tools/list')).result.tools.length, 136);
+  assert.equal((await s.request('tools/list')).result.tools.length, 137);
   const reads = (await s.request('tools/list', {}, token({scope: 'freedms/mcp.read'}))).result.tools;
   assert.equal(reads.length, 56); assert.ok(reads.every((t: {annotations: {readOnlyHint: boolean}}) => t.annotations.readOnlyHint));
   assert.equal((await s.request('tools/call', {name: 'create_vehicle', arguments: {}}, token({scope: 'freedms/mcp.read'}))).error.message, 'Tool unavailable.');
@@ -54,7 +54,7 @@ test('MCP initialize, ping, scoped tool discovery, metadata and adapter dispatch
   assert.deepEqual(JSON.parse(metadata.body).authorization_servers, [new URL(config.resource).origin]); assert.equal(JSON.parse(metadata.body).resource, config.resource);
   const gateway = gatewayHandler(s.handle, 'web-issuer', 'web-audience');
   const result = await gateway({rawPath: '/mcp', requestContext: {http: {method: 'POST'}}, headers: {Authorization: `Bearer ${token()}`}, body: JSON.stringify({jsonrpc: '2.0', id: 7, method: 'tools/list'})});
-  assert.equal(JSON.parse(result.body).result.tools.length, 136);
+  assert.equal(JSON.parse(result.body).result.tools.length, 137);
   assert.deepEqual(localAuth('/mcp', false, 'access-token', {verify: () => {throw Error('Must not verify as ID token');}}), {authorization: 'Bearer access-token'});
 });
 test('MCP read scope returns the same public help in both workspaces', async () => {
@@ -1156,7 +1156,7 @@ test('all parity MCP tools enforce scopes and membership; admin tools refuse sta
   const before = (await repo.events()).length;
   for (const [name, args] of cases) refused(await s.call(name, args, staff), 'FORBIDDEN');
   const reads = (await s.request('tools/list', {}, token({scope: 'freedms/mcp.read'}))).result.tools;
-  assert.equal(parityTools.length, 42); assert.equal(parityTools.filter(t => t.method === 'GET').length, 23);
+  assert.equal(parityTools.length, 43); assert.equal(parityTools.filter(t => t.method === 'GET').length, 23);
   for (const t of parityTools) {
     assert.equal(reads.some((r: any) => r.name === t.name), t.method === 'GET', t.name);
     if (t.method !== 'GET') assert.equal((await s.request('tools/call', {name: t.name}, token({scope: 'freedms/mcp.read'}))).error.message, 'Tool unavailable.');

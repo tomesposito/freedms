@@ -3,7 +3,7 @@ import type { UI } from './desking';
 import { escapeHtml as e } from './format';
 import { showLoadError } from './load-error';
 
-const detail = (idea: Idea) => `<h3>${e(idea.title)}</h3><span class="badge">${e(idea.status)}</span><p class="pilot-request-message">${e(idea.description)}</p>
+const detail = (idea: Idea) => `<h3>${e(idea.title)}</h3><span class="badge">${e(idea.status)}</span>${idea.kind ? ` <span class="badge">${e(idea.kind)}</span>` : ''}<p class="pilot-request-message">${e(idea.description)}</p>
   ${idea.status === 'Declined' ? `<p class="pilot-request-message"><strong>Reason:</strong> ${e(idea.declineReason)}</p>` : ''}
   ${idea.status === 'Shipped' && idea.shippedNote ? `<p class="pilot-request-message"><strong>Shipped:</strong> ${e(idea.shippedNote)}</p>` : ''}
   <p class="muted">Submitted ${e(new Date(idea.createdAt).toLocaleString())}</p>`;

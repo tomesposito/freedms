@@ -29,6 +29,7 @@ const data = (result: {body: string}) => JSON.parse(result.body).data;
 
 test('Ideas submit trims input, stamps identity/version and emits an atomic metadata-only outbox event', async () => {
   const s = await setup(), idea = await s.submit();
+  assert.ok(!('kind' in idea));
   assert.equal(idea.title, fields.title.trim()); assert.equal(idea.description, fields.description.trim());
   assert.equal(idea.submitter.id, 'one'); assert.equal(idea.submitter.email, 'one@example.test');
   assert.equal(idea.productVersion, PRODUCT_VERSION); assert.equal(idea.status, 'Received');
@@ -60,7 +61,7 @@ test('Ideas queue and status writes require exactly the configured active operat
 });
 test('Ideas validates required fields, caps, unexpected fields, query scope and supported methods', async () => {
   const s = await setup();
-  for (const body of [{...fields, title: ''}, {...fields, description: '  '}, {...fields, title: 'x'.repeat(161)}, {...fields, description: 'x'.repeat(5001)}, {...fields, surface: {}}, {...fields, tenantId: 'b'}, {...fields, status: 'Shipped'}, {...fields, submitter: {id: 'two'}}]) {
+  for (const body of [{...fields, kind: 'needs help article'}, {...fields, title: ''}, {...fields, description: '  '}, {...fields, title: 'x'.repeat(161)}, {...fields, description: 'x'.repeat(5001)}, {...fields, surface: {}}, {...fields, tenantId: 'b'}, {...fields, status: 'Shipped'}, {...fields, submitter: {id: 'two'}}]) {
     assert.equal((await s.call('/ideas', 'POST', body)).statusCode, 400);
   }
   assert.equal((await s.call('/ideas', 'DELETE')).statusCode, 405);
@@ -83,6 +84,7 @@ test('Ideas status changes require decline reasons, persist timestamps and notes
   assert.equal(declined.declineReason, 'Outside the product vision.'); assert.notEqual(declined.updatedAt, idea.updatedAt);
   assert.equal((await update({version: 1, status: 'Accepted'})).statusCode, 409);
   const shipped = data(await update({version: 2, status: 'Shipped', shippedNote: ' Release 0.2 '}));
+  assert.ok(!('kind' in shipped));
   assert.equal(shipped.shippedNote, 'Release 0.2'); assert.equal(shipped.declineReason, null);
   assert.deepEqual(data(await s.call()), [shipped]);
   assert.equal(data(await update({version: 3, status: 'Under review'})).shippedNote, null);

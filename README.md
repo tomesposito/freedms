@@ -205,7 +205,8 @@ suggestion text to agents or webhooks.
 ![Operator Ideas review queue](docs/screenshots/ideas-operator.png)
 
 These are real offline captures using the demo seed, a submission through the
-Ideas form, and a review through the operator form. Refresh them with
+Ideas form, a free help article request filed through the assistant, and a review
+through the operator form. Refresh them with
 `node --import tsx packages/web/test/ideas-tour.mjs` (the same `PLAYWRIGHT_ROOT`
 and `CHROMIUM_PATH` overrides as the other tours). The tour also checks the empty
 state, decline reason visibility, and both mobile layouts.

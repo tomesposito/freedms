@@ -31,7 +31,8 @@ export async function withinAssistantBudget<T>(operation: () => Promise<T>, mill
     })]);
   } finally { clearTimeout(timer); }
 }
-export interface AssistantTurnOptions { now?: () => number }
+export interface AssistantTurnOptions { now?: () => number; surface?: ReturnType<typeof parseAssistantContext>['surface'] }
+const articleDidNotAnswer = /\b(?:didn['’]t answer|doesn['’]t answer|did not answer|does not answer|not helpful|still don['’]t|that article didn['’]t)\b/i;
 export const timeLimit = 'The assistant ran out of time for this message. Work already done stands. Please send another message to continue.';
 const stepLimit = 'The assistant hit the step limit for this message. Please send another message to continue.';
 export const unsupportedClaim = 'No change was made. My draft answer claimed a completed change that no successful action in this conversation supports, so I withheld it. If you want the change, ask me directly and I will do it through the proper action.';
@@ -837,6 +838,11 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
   const controller = new AbortController();
   const workTimer = setTimeout(() => controller.abort(), Math.max(0, remainingWork()));
   const totalRemaining = () => deadline - now();
+  // The final block is dealer text. Never use the injected context block or a model assertion.
+  const questions = messages.filter(m => m.role === 'user').map(m => m.content?.at(-1)?.text?.trim() ?? '');
+  const dissatisfied = articleDidNotAnswer.test(questions.at(-1) ?? '');
+  const triedSlugs = new Set<string>();
+  let emptySearch = false, filed = false;
   const linkedSlugs = new Set<string>();
   const links: ({kind: 'read'; title: string; url: string} | {kind: 'open'; route: string})[] = [];
   let settledCredits = 0;
@@ -909,8 +915,8 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
         if (unsupportedMutationClaim(reply, transcript, evidence)) return finish(successfulWrites(transcript).length ? unsupportedClaimPartial : unsupportedClaim);
         // Count settled actions, including zero-credit help, independently of
         // credits spent. Only a turn without one pays for the final answer.
-        // Return the stop note if the answer cannot be paid for.
-        if (!settledActions) {
+        // A rejected help filing also gets a free explanation, even without a search.
+        if (!settledActions && !transcript.some(t => t.tool === 'submit_help_request')) {
           const stop = await beforeWrite(ANSWER_PRICE);
           if (stop) return finish(stop);
           const settlement = await charge('answer', ANSWER_PRICE, usage); usage = zeroUsage;
@@ -926,18 +932,25 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
         if (remainingWork() <= 0) return finish(timeLimit);
         const tool = tools.find(tool => tool.name === call.name);
         const price = priceForTool(call.name!);
-        const stop = price && (price.actionClass === 'write' ? await beforeWrite(price) : meter?.stop(price));
+        const stop = price && (tool?.method !== 'GET' ? await beforeWrite(price) : meter?.stop(price));
         if (stop) return finish(stop);
         if (remainingWork() <= 0) return finish(timeLimit);
-        const result = tool ? await withinAssistantBudget(() => executeTool(tool, call.input, claims, execute, {signal: controller.signal}), remainingWork(), () => controller.abort())
+        const result = tool ? await withinAssistantBudget(() => executeTool(tool, call.input, claims, execute, {
+          signal: controller.signal,
+          helpRequest: call.name === 'submit_help_request' && !filed && (emptySearch || (triedSlugs.size > 0 && dissatisfied))
+            ? {questions, slugs: [...triedSlugs], surface: options.surface} : undefined,
+        }), remainingWork(), () => controller.abort())
           : {isError: true, content: [{text: 'Tool unavailable.'}]};
         // A timed-out write may still land, but is never charged. The time-limit
         // reply tells the user work already done stands and to send another message.
         if (result === expired || remainingWork() < 0) { controller.abort(); return finish(timeLimit); }
         transcript.push({tool: call.name!, ok: !result.isError});
         if (!result.isError) {
+          if (call.name === 'submit_help_request') filed = true;
           if (call.name === 'search_help' && 'structuredContent' in result) {
             const {data} = result.structuredContent as {data: ReturnType<typeof searchHelp>};
+            if (!data.length) emptySearch = true;
+            for (const {slug} of data) triedSlugs.add(slug);
             for (const {slug, title, url, route} of data) {
               if (linkedSlugs.size >= HELP_RESULT_LIMIT) break;
               if (linkedSlugs.has(slug)) continue;
@@ -982,9 +995,9 @@ export async function assistantChat(request: ApiRequest, principal: Principal, p
     return {role: turn.role as 'user' | 'assistant', content: [{text: turn.text}]};
   });
   if (messages.at(-1)?.role !== 'user') throw invalid('The last turn must be from the user.');
-  if (input.context !== undefined) {
-    const context = parseAssistantContext(input.context);
+  const context = input.context === undefined ? undefined : parseAssistantContext(input.context);
+  if (context) {
     messages[0].content!.unshift({text: await assistantContextMessage(context, request.claims!, execute)});
   }
-  return response(200, {data: await runAssistant(messages, provider, request.claims!, execute, entitlement instanceof AssistantBilling ? await entitlement.meter(principal) : undefined)});
+  return response(200, {data: await runAssistant(messages, provider, request.claims!, execute, entitlement instanceof AssistantBilling ? await entitlement.meter(principal) : undefined, {surface: context?.surface})});
 }

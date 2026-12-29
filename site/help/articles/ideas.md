@@ -17,6 +17,10 @@ related: getting-started, workspace-settings
 
 You, your dealership administrators and the person reviewing ideas at freeDMS can see your suggestion. Leave customer details out of the example.
 
+## Request a help article
+
+If the AI assistant can’t find an article for your question, it can file a request for you at no charge. If a link didn’t help, tell the assistant and ask it to file. Leave out customer names, phone numbers, VINs and stock numbers. Choose Ideas under Workspace and look for your question marked “needs help article” under Your ideas.
+
 ## Check the response
 
 Return to Ideas and find your title under Your ideas. The badge below the title shows the current status.

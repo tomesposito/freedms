@@ -46,8 +46,12 @@ test('public help validates queries without a record dispatch and stays out of s
   const result = await call('scan VIN');
   assert.deepEqual(result.structuredContent, {data: searchHelp('scan VIN')});
   assert.match(assistantSystemPrompt, /call search_help first.*only from the returned article text.*article’s order.*Never invent steps.*article URL.*no article.*Ideas/);
-  assert.doesNotMatch(SITE_CHAT_SYSTEM, /search_help|help article|Ideas/);
-  assert.ok(!siteChatToolSpecs.some(t => t.toolSpec?.name === tool.name));
+  assert.doesNotMatch(SITE_CHAT_SYSTEM, /search_help|submit_help_request|help article|Ideas/);
+  const file = tools.find(t => t.name === 'submit_help_request')!;
+  assert.equal(file.method, 'POST');
+  for (const instruction of [assistantSystemPrompt, file.description]) assert.match(instruction, /customer names, phone numbers, VINs, stock numbers/);
+  assert.equal((await executeTool(file, {question: 'How?'}, EVAL_CLAIMS, async () => assert.fail('ungated filing'))).isError, true);
+  assert.ok(!siteChatToolSpecs.some(t => t.toolSpec?.name === tool.name || t.toolSpec?.name === file.name));
 });
 
 test('offline help eval exercises the production loop for every published group and two gaps', async () => {

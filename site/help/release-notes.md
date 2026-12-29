@@ -1,6 +1,7 @@
 ## December 29, 2026
 
 ### New
+- If help doesn’t answer your question, ask the AI assistant to request an article for free. Track your request in Ideas under Workspace.
 - Ask the AI assistant how to use freeDMS. It gives you steps from a help article and a link to read more. Help answers are free.
 
 ### Improved

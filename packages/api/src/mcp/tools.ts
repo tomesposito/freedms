@@ -91,6 +91,8 @@ function tool(name: string, path: string, properties: Record<string, unknown> = 
 export const tools = [
   tool('search_help', '/help', {query: string}, ['query'], 'GET', 'Find up to three public freeDMS help articles and matching sections for a how-to question.'),
 
+  tool('submit_help_request', '/ideas', {question: string}, ['question'], 'POST',
+    'After search_help finds no answer and the dealer agrees, file the original dealer question verbatim in Ideas. Never include customer names, phone numbers, VINs, stock numbers or deal details. Ask for a restatement instead.'),
   tool('search_documents', '/documents', {name: string, type: documentType, buyer: string, ...range}),
   tool('list_past_retention_documents', '/documents/past-retention'),
   tool('get_document_retention', '/documents/retention'),

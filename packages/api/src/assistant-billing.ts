@@ -15,7 +15,7 @@ export { SITE_CHAT_RESERVATION_EXPIRY_MS, ASSISTANT_RECOVERY_LIMIT } from './ass
 export const ANSWER_PRICE = {actionClass: 'answer', credits: 1} as const;
 export const zeroUsage: AssistantTokenUsage = {inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0};
 export function priceForTool(name: string) {
-  if (name === 'search_help') return {actionClass: 'help', credits: 0} as const;
+  if (name === 'search_help' || name === 'submit_help_request') return {actionClass: 'help', credits: 0} as const;
   const tool = tools.find(tool => tool.name === name);
   return tool ? {actionClass: tool.method === 'GET' ? 'read' as const : 'write' as const, credits: tool.method === 'GET' ? 1 : 2} : undefined;
 }

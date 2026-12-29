@@ -63,7 +63,7 @@ async function setup(provider: AssistantProvider = new Fake(), seed = false, hos
     const result = await handle({method: 'PUT', path: '/assistant/admin/settings', claims: auth(tenant, user), body: JSON.stringify(body)});
     return {status: result.statusCode, ...JSON.parse(result.body)};
   };
-  return {repositories, repo, billing, actor, plan, chat, get, balance, member, settings, date: (value: string) => {date = new Date(value);}};
+  return {handle, auth, repositories, repo, billing, actor, plan, chat, get, balance, member, settings, date: (value: string) => {date = new Date(value);}};
 }
 test('assistant waiting list joins, changes, leaves, grants nothing, and stays tenant-scoped', async () => {
   const s = await setup();
@@ -337,7 +337,7 @@ test('concurrent site chat meters admit exactly one turn for the last credit', a
 });
 
 test('assistant billing prices derive from registry methods and reserve photo pricing', () => {
-  for (const tool of tools) assert.deepEqual(priceForTool(tool.name), tool.name === 'search_help' ? {actionClass: 'help', credits: 0} : {actionClass: tool.method === 'GET' ? 'read' : 'write', credits: tool.method === 'GET' ? 1 : 2});
+  for (const tool of tools) assert.deepEqual(priceForTool(tool.name), ['search_help', 'submit_help_request'].includes(tool.name) ? {actionClass: 'help', credits: 0} : {actionClass: tool.method === 'GET' ? 'read' : 'write', credits: tool.method === 'GET' ? 1 : 2});
   assert.equal(priceForTool('unknown'), undefined); assert.deepEqual(PHOTO_PRICE, {actionClass: 'photo', credits: 3});
 });
 for (const [extra, expected] of [[[], 0], [['search_vehicles'], 1], [['create_customer'], 2]] as const) {
@@ -1666,4 +1666,100 @@ test('a free help turn leaves no links or charges on the next turn beyond the re
   assert.deepEqual(work.transcript, [{tool: 'create_customer', ok: true}]);
   assert.equal(work.creditsUsed, 2);
   assert.equal((await s.get('/assistant/pool')).data.usedCredits, 2);
+});
+
+const gap = 'How do I enable fingerprint authentication?';
+const helpCall = (name: string, input: Record<string, string>): AssistantMessage =>
+  ({role: 'assistant', content: [{toolUse: {name, input, toolUseId: name}}]});
+const searchGap = helpCall('search_help', {query: gap});
+const fileGap = (question = gap) => helpCall('submit_help_request', {question});
+async function helpChat(s: Awaited<ReturnType<typeof setup>>, turns: string[], surface?: string) {
+  const messages = turns.map((text, index) => ({role: index % 2 ? 'assistant' : 'user', text}));
+  const result = await s.handle({method: 'POST', path: '/assistant/chat', claims: s.auth(),
+    body: JSON.stringify({messages, context: surface ? {surface} : undefined})});
+  assert.equal(result.statusCode, 200, result.body);
+  return JSON.parse(result.body).data;
+}
+
+for (const extra of [false, true]) {
+  test(`help filing with ${extra ? 'one' : 'no'} record write settles only record credits and retains usage`, async () => {
+    const s = await setup(new Fake([searchGap, fileGap(), ...(extra ? [calls('create_customer')] : []), reply]));
+    await s.plan();
+    const result = await helpChat(s, [gap, 'Shall I file?', 'Yes'], 'vehicles');
+    assert.equal(result.creditsUsed, extra ? 2 : 0);
+    const rows = await s.repo.assistantLedger('2026-01-01');
+    assert.deepEqual(rows.map(r => r.action), ['search_help', 'submit_help_request', ...(extra ? ['create_customer'] : []), 'provider-usage']);
+    assert.equal(rows[1].credits, 0);
+    assert.ok(rows.every(r => r.inputTokens === 10 && r.outputTokens === 5));
+    const [idea] = (await s.get('/ideas')).data;
+    assert.equal(idea.kind, 'needs help article');
+    assert.equal(idea.title, gap);
+    assert.equal(idea.description, gap + '\n\nArticles tried: none\nScreen: vehicles');
+    assert.equal(idea.surface, 'vehicles');
+    assert.deepEqual((await s.get('/ideas/dealership', 'B')).data, []);
+    assert.deepEqual(await s.repositories.ideasQueue(), [idea]);
+    const events = (await s.repo.events()).filter(e => e.type === 'idea.submitted');
+    assert.equal(events.length, 1);
+    assert.equal(events[0].aggregateId, idea.id);
+    assert.equal(events[0].actorType, 'agent');
+  });
+}
+
+test('help filing requires a successful search this invocation and only the latest dealer can reject a match', async () => {
+  const question = 'How do I scan a VIN?';
+  for (const [search, latest, allowed] of [
+    [false, "That didn't answer my question", false], [true, 'Please file', false],
+    [true, "It didn't answer me", true], [true, 'That doesn’t answer it', true],
+    [true, 'Not helpful', true], [true, "I still don't understand", true], [true, "That article didn't help", true],
+  ] as const) {
+    const s = await setup(new Fake([calls('search_help'), reply, ...(search ? [calls('search_help')] : []), fileGap(question), reply]));
+    await s.plan();
+    await helpChat(s, [question]);
+    const result = await helpChat(s, ['Not helpful', 'Try again', question, "That didn't answer it", latest]);
+    assert.equal(result.transcript.at(-1).ok, allowed);
+    assert.equal(result.creditsUsed, 0);
+    const ideas = await s.repo.ideas();
+    assert.equal(ideas.length, Number(allowed));
+    if (allowed) {
+      assert.equal(ideas[0].surface, '');
+      assert.equal(ideas[0].description, question + '\n\nArticles tried: ' + result.links[0].url.split('/').at(-1));
+    }
+  }
+});
+
+test('record details and invented questions cannot enter Ideas or charge credits', async () => {
+  for (const detail of ['(555) 123-4567', '1HGCM82633A004352', 'stock #A123', 'STOCK-98', 'stock number B-22', 'DEMO-101', 'invented']) {
+    const question = gap + ' ' + detail;
+    const s = await setup(new Fake([searchGap, fileGap(question), reply]));
+    await s.plan();
+    const result = await helpChat(s, [detail === 'invented' ? gap : question]);
+    assert.equal(result.transcript.at(-1).ok, false);
+    assert.equal(result.creditsUsed, 0);
+    assert.deepEqual(await s.repo.ideas(), []);
+    assert.ok(!(await s.repo.events()).some(e => e.type === 'idea.submitted'));
+  }
+});
+
+test('demo assistant offers first, then searches again and confirms the filing and where to watch', async () => {
+  const s = await setup(new LocalAssistantProvider());
+  await s.plan();
+  const offer = await helpChat(s, [gap]);
+  assert.match(offer.reply, /file.*Ideas/);
+  assert.deepEqual(await s.repo.ideas(), []);
+  const result = await helpChat(s, [gap, offer.reply, 'Yes, please.']);
+  assert.ok(result.reply.includes(gap), result.reply);
+  assert.match(result.reply, /filed.*Ideas under Workspace/);
+  assert.equal(result.creditsUsed, 0);
+  assert.equal((await s.repo.ideas()).length, 1);
+});
+
+test('demo assistant asks for a clean restatement before filing a question with a stock number', async () => {
+  const s = await setup(new LocalAssistantProvider());
+  await s.plan();
+  const question = gap + ' Stock #A123';
+  const offer = await helpChat(s, [question]);
+  const result = await helpChat(s, [question, offer.reply, 'Yes']);
+  assert.match(result.reply, /restate the question without record details/i);
+  assert.equal(result.creditsUsed, 0);
+  assert.deepEqual(await s.repo.ideas(), []);
 });
