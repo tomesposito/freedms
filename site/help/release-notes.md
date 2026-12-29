@@ -5,6 +5,7 @@
 
 ### Fixed
 - Website chat answers and website copy drafts now get the same protection as assistant replies: if one comes back garbled instead of a real answer, it is not shown or saved, and you are not charged for it.
+- Listing description drafts from photo prep get the same protection: a garbled draft is not suggested, and you are not charged for it.
 
 ## December 28, 2026
 
