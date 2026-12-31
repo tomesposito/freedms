@@ -4,6 +4,8 @@ export const PRODUCT_VERSION = '0.1.0';
 export const ideaStatuses = ['Received', 'Under review', 'Accepted', 'Declined', 'Shipped'] as const;
 export type IdeaStatus = typeof ideaStatuses[number];
 export interface Idea extends CrmRecord {
+  /** Ordinary ideas, including older submissions, omit kind. */
+  kind?: 'needs help article';
   submitter: SessionUser;
   title: string;
   description: string;

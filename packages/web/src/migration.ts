@@ -1,5 +1,5 @@
 import {
-  migrationBatchLimit, migrationEntities, migrationLabels, type MigrationEntity,
+  migrationEntityRowLimits, migrationEntities, migrationLabels, type MigrationEntity,
   type MigrationHistory, type MigrationImport, type MigrationPreview, type MigrationRow, type MigrationTotals
 } from '@freedms/shared';
 import type { UI } from './desking';
@@ -74,7 +74,8 @@ export async function migrationRoute(ui: UI) {
       leads: 'Include the old customer ID, email or phone. VIN or stock number can link a vehicle.',
       deals: 'Include a customer reference, VIN or stock number, and the deal amount in USD. Use the amount you want on the working pencil.'
     };
-    document.querySelector('#migration-guidance')!.textContent = `${guidance[entity]} Up to ${migrationBatchLimit} rows per file. Enter totals for this file from the old DMS.`;
+    const soldNote = entity === 'deals' ? ' Deals already marked sold take more room, so keep those files smaller; the preview will tell you if a file is too large.' : '';
+    document.querySelector('#migration-guidance')!.textContent = `${guidance[entity]} Up to ${migrationEntityRowLimits[entity]} rows per file.${soldNote} Enter totals for this file from the old DMS.`;
   }
   updateForm();
   form.addEventListener('input', () => {

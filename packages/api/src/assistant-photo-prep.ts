@@ -1,6 +1,6 @@
 import { effectiveVehiclePhotos, PHOTO_PREP_IMAGE_BYTES, type PhotoPrepSuggestion, type PhotoBackgroundUsage, type Principal, type Vehicle } from '@freedms/shared';
 import { AssistantBilling, PHOTO_PRICE, zeroUsage } from './assistant-billing.js';
-import { assistantConfiguredForTask, assistantUnavailable, type AssistantMessage, type AssistantProvider, type PhotoPrepImageEditor } from './assistant-provider.js';
+import { assistantConfiguredForTask, assistantFinalText, assistantUnavailable, type AssistantMessage, type AssistantProvider, type PhotoPrepImageEditor } from './assistant-provider.js';
 import { ASSISTANT_SETTLEMENT_RESERVE_MS, ASSISTANT_TURN_BUDGET_MS, expired, timeLimit, withinAssistantBudget } from './assistant.js';
 import { conflict } from './errors.js';
 import { invalid, object, onlyKeys } from './validation.js';
@@ -120,8 +120,16 @@ export async function runPhotoPrep(input: Record<string, unknown>, vehicle: Vehi
     const answer = await withinAssistantBudget(() => provider.converse([{role: 'user', content}], [], {timeoutMs, task: 'photo-prep', onUsage: value => { usage = value; }}), timeoutMs);
     if (answer === expired) throw new Error(timeLimit);
     if (usage === zeroUsage && provider.lastUsage) usage = {...provider.lastUsage};
+    // Shared final-text validation (#373): a lone fragment word or leaked
+    // tool-call markup is not a result. The observation path already failed
+    // closed on those via parsePhotoObservation; the description draft did
+    // not, and in descriptionOnly mode it settled its charge on any nonempty
+    // reply. Reject here, before any suggestion is built or charge settles.
+    // The returned text keeps this path's original join-and-trim:
+    // assistantFinalText joins blocks with newlines, which would break
+    // observation JSON split across blocks mid-string.
     const value = answer.content?.map(block => block.text ?? '').join('').trim();
-    if (!value) throw new Error('Empty assistant result');
+    if (!value || assistantFinalText(answer) === undefined) throw new Error('Empty assistant result');
     return value;
   };
   for (const image of images.sort((a, b) => b.quality - a.quality)) {

@@ -58,10 +58,14 @@ export async function ideas(request: ApiRequest, principal: Principal, repositor
   const user = (await repo.users()).find(u => u.id === principal.userId);
   const timestamp = now.toISOString();
   const record: Idea = {id: randomUUID(), tenantId: principal.tenantId,
+    // Only the in-process tool adapter sets agent. Public bodies never accept kind.
+    ...(request.agent && {kind: 'needs help article' as const}),
     submitter: {id: principal.userId, name: user?.name ?? principal.userId, email: user?.email ?? null},
     title: text(body.title, 'Title', 160), description: text(body.description, 'Description', 5000),
     surface: text(body.surface ?? '', 'Surface', 200, true), productVersion: text(body.productVersion ?? PRODUCT_VERSION, 'Product version', 40),
     status: 'Received', declineReason: null, shippedNote: null, createdAt: timestamp, updatedAt: timestamp, version: 1};
-  await repo.saveIdea(record, 0, eventFor(record, principal.userId));
+  const event = eventFor(record, principal.userId);
+  if (request.agent) event.actorType = 'agent';
+  await repo.saveIdea(record, 0, event);
   return response(201, {data: record});
 }

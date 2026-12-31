@@ -416,6 +416,9 @@ export function createHandler(repositories: RepositoryFactory, decoder: VinDecod
           return response(200, {data: {id}});
         }
         const {version: _version, photos, photoPrep, ...fields} = body;
+        // An assistant editing unrelated fields does not receive the notes.
+        // Preserve the version-checked record even across separate chat turns.
+        if (request.agent && fields.notes === undefined) fields.notes = existing.notes;
         const prepared = photoPrep === undefined ? undefined : preparePhotoApproval(photoPrep, existing, date);
         if (prepared) {
           onlyKeys(body, ['version', 'photoPrep']);

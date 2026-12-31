@@ -23,10 +23,10 @@ const call=async(path,method='GET',body)=>{
   const r=await handle({path,method,body:body===undefined?undefined:JSON.stringify(body),claims});
   assert.ok(r.statusCode<400,`${path}: ${r.body}`); return JSON.parse(r.body).data;
 };
-async function setup(state, provider=new LocalAssistantProvider()) {
+async function setup(state, provider=new LocalAssistantProvider(), seedDate=now) {
   const repositories=new MemoryRepositories(); repo=repositories.forTenant('mobile-demo');
   await repo.provision({id:'mobile-demo',name:'Demo Motors',createdAt:now.toISOString()}, {id:'admin',name:'Demo Owner',email:'owner@example.test'}, {tenantId:'mobile-demo',userId:'admin',role:'admin',active:true}, {id:'created',tenantId:'mobile-demo',actorId:'admin',aggregateId:'mobile-demo',aggregateVersion:1,type:'tenant.created',occurredAt:now.toISOString(),deliveryStatus:'pending'});
-  await seedDemo(repositories,'mobile-demo','admin',now);
+  await seedDemo(repositories,'mobile-demo','admin',seedDate);
   handle=createHandler(repositories,{decode:async()=>{throw new Error('Offline tour');}},()=>now,new MemoryDocumentStore(),undefined,undefined,undefined,{assistantProvider:state==='unconfigured'?new UnconfiguredAssistantProvider():provider,photoPrepImageEditor:provider.photoPrepImageEditor,assistantSeedLocalPlan:state!=='paywall'});
   if(state!=='paywall') {
     const pool=await call('/assistant/pool');
@@ -51,7 +51,7 @@ try {
   const page=await browser.newPage({viewport:{width:1440,height:1000}});
   page.setDefaultTimeout(10000);
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
-  await page.addInitScript(()=>sessionStorage.setItem('freedms-token','offline'));
+  await page.addInitScript(data=>localStorage.setItem('freedms-token','offline.'+btoa(JSON.stringify(data))+'.offline'), claims);
   await page.route('**/*',async route=>{
     const url=new URL(route.request().url());
     if(url.pathname.startsWith('/api/')){
@@ -160,7 +160,7 @@ try {
   assert.ok(used>0);
   assert.equal(await page.locator('.assistant-receipt').textContent(),`This used ${used} ${used===1?'credit':'credits'}`);
   await page.locator('#assistant-credit').filter({hasText:`${initial-used} credits`}).waitFor({state:'attached'});
-  await shot('conversation'); await copyFile(`${out}/conversation.png`,'docs/screenshots/ai-assistant.png');
+  await shot('conversation');
   // A route render restores the open tray and its in-memory conversation.
   await page.evaluate(()=>{location.hash='#/leads';});
   await page.getByRole('heading',{name:'Leads',exact:true}).waitFor();
@@ -307,6 +307,38 @@ try {
   await page.locator('#join').waitFor();
   await page.setViewportSize({width:390,height:844});
   await page.waitForTimeout(100);
+  // Age the demo sale into the trade window for an explicit, priced follow-up.
+  await setup('ready', new LocalAssistantProvider(), new Date('2023-11-04T12:00:00Z'));
+  await page.setViewportSize({width:1440,height:1000});
+  await goto(); await open();
+  const ask = async (question, credits) => {
+    const receipts = page.locator('.assistant-receipt');
+    const index = await receipts.count();
+    await input.fill(question); await input.press('Enter');
+    await receipts.nth(index).waitFor();
+    assert.equal(await receipts.nth(index).textContent(), `This used ${credits} ${credits === 1 ? 'credit' : 'credits'}`);
+    await settle();
+  };
+  const cost = 'How do I record a reconditioning expense?';
+  await ask(cost, 0);
+  const read = page.locator('.assistant-links a[href="https://freedms.co/help/reconditioning"]');
+  const goRecon = page.getByRole('link', {name:'Open: Reconditioning'});
+  assert.equal(await read.count(), 1);
+  await shot('help-links'); await copyFile(`${out}/help-links.png`, 'docs/screenshots/ai-assistant.png');
+  await goRecon.click();
+  await page.waitForURL(url=>url.hash==='#/recon');
+  await goRecon.waitFor({state:'hidden'});
+  await ask(cost, 0);
+  assert.equal(await read.count(), 2);
+  assert.equal(await goRecon.count(), 0);
+  await shot('help-on-screen');
+  await goto(); await open();
+  await ask('How do I draft outreach to a past customer?', 0);
+  assert.match(await page.locator('.assistant-reply').textContent(), /I can draft outreach.*freedms.co\/help\/equity-mining$/s);
+  await ask('Draft an outreach message for Morgan Demo.', 1);
+  assert.match(await page.locator('.assistant-reply').last().textContent(), /Draft for Morgan Demo/);
+  assert.equal((await call('/assistant/pool')).usedCredits, 1);
+  await shot('help-outreach'); await copyFile(`${out}/help-outreach.png`, 'docs/screenshots/ai-assistant-outreach.png');
   assert.deepEqual(errors,[]);
   console.log('PASS: command palette, all assistant captures, real tool/receipt/balance, locked states, provider retry, route memory, reload reset, focus, slim sidebar and 390px open/closed layout.');
 } finally {await browser?.close();vite.kill();}

@@ -1,3 +1,4 @@
+import { sidebarLabels } from './sidebar';
 import { connectionNeeded } from './capture-queue';
 import { effectiveVehiclePhotos, PHOTO_PREP_SKILL, type VehicleView } from '@freedms/shared';
 import { approvalFields, prepareBackgroundMedia, preparePhotoInputs, reviewHtml, scopeHtml, type PhotoPrepScope, type PrepReview } from './assistant-photo-prep';
@@ -6,8 +7,9 @@ import { renderMarkdown } from './markdown';
 import { hydrateVehiclePhotos } from './vehicle-photos';
 
 export interface AssistantContext {surface: 'vehicle' | 'contact' | 'lead' | 'deal' | 'vehicles' | 'leads' | 'contacts' | 'analytics' | 'recon' | 'equity'; id?: string}
+const hashPath = (hash: string) => hash.split('?')[0].replace(/\/$/, '');
 export function assistantContextFromHash(hash: string): AssistantContext | null {
-  const path = hash.split('?')[0].replace(/\/$/, '');
+  const path = hashPath(hash);
   if (path === '#/analytics') return {surface: 'analytics'};
   if (path === '#/recon') return {surface: 'recon'};
   if (path === '#/equity') return {surface: 'equity'};
@@ -63,7 +65,8 @@ export function toolLabel(tool: string): string {
   return Object.hasOwn(names, tool) ? names[tool] : words.charAt(0).toUpperCase() + words.slice(1);
 }
 export function receipt(credits: number): string { return `This used ${credits} ${credits === 1 ? 'credit' : 'credits'}`; }
-interface Reply {reply: string; transcript: {tool: string; ok: boolean}[]; creditsUsed: number; proposals?: AssistantProposal[]}
+type HelpLink = {kind: 'read'; title: string; url: string} | {kind: 'open'; route: string};
+interface Reply {reply: string; links?: HelpLink[]; transcript: {tool: string; ok: boolean}[]; creditsUsed: number; proposals?: AssistantProposal[]}
 export interface AssistantTurn {text: string; result?: Reply; error?: string; skill?: string; context?: AssistantContext; applied?: boolean; prep?: PrepReview}
 const locked: Record<AssistantState, string> = {
   offline: connectionNeeded,
@@ -88,10 +91,20 @@ function stateBody(state: AssistantState, pool?: AssistantPool): string {
     default: return `<p role="status">${e(locked[state])}</p>`;
   }
 }
-export function trayHtml(state: AssistantState, turns: AssistantTurn[] = [], pool?: AssistantPool, busy = false, draft = '', skills: AssistantSkill[] = [], prepHtml = ''): string {
+function helpLinksHtml(links: HelpLink[] = [], hash: string): string {
+  const path = hashPath(hash);
+  const anchors = links.map(link => {
+    if (link.kind === 'read') return `<a href="${e(link.url)}" target="_blank" rel="noopener">Read: ${e(link.title)}</a>`;
+    const label = sidebarLabels.get(link.route);
+    return label && path !== link.route ? `<a href="${e(link.route)}">Open: ${e(label)}</a>` : '';
+  }).join('');
+  return anchors ? `<div class="assistant-links">${anchors}</div>` : '';
+}
+
+export function trayHtml(state: AssistantState, turns: AssistantTurn[] = [], pool?: AssistantPool, busy = false, draft = '', skills: AssistantSkill[] = [], prepHtml = '', hash = ''): string {
   // Disabled means absent: paint removes the panel and trigger entirely.
   if (state === 'disabled') return '';
-  return `<header class="assistant-header"><h2 id="assistant-title">AI assistant${(state === 'paywall' || state === 'past-due') ? '<span>PAID</span>' : ''}</h2><div class="assistant-header-actions">${pool ? `<span class="assistant-header-credit">${e(pool.balanceCredits.toLocaleString('en-US'))} credits</span>` : ''}<button type="button" id="assistant-close" aria-label="Close AI assistant">✕</button></div></header><div class="assistant-body" aria-live="polite">${state === 'ready' ? skillChipsHtml(skills, busy) : ''}${turns.map((turn, i) => `<div class="assistant-user" data-assistant-turn="${i}">${e(turn.text)}</div>${turn.result ? `${turn.result.transcript.map(row => `<div class="assistant-tool ${row.ok ? 'done' : 'failed'}"><i aria-hidden="true"></i>${e(toolLabel(row.tool))}<small>${row.ok ? 'done' : 'failed'}</small></div>`).join('')}<div class="assistant-reply">${renderMarkdown(turn.result.reply)}</div>${turn.prep ? reviewHtml(turn.prep, i, busy, !['ready', 'exhausted'].includes(state)) : ''}<div class="assistant-receipt">${e(receipt(turn.result.creditsUsed))}</div>${turn.result.proposals ? proposalsHtml(turn.result.proposals, i, busy || state !== 'ready' || !!turn.applied) : ''}` : ''}${turn.error ? `<div class="assistant-error" role="alert">${e(turn.error)}${state === 'ready' && !busy && !turn.skill ? `<button type="button" data-assistant-retry="${e(i)}">Retry</button>` : ''}</div>` : ''}`).join('')}${prepHtml}${busy ? '<div class="assistant-working" role="status">● ● ● <span>Working…</span></div>' : ''}${state !== 'ready' || (!turns.length && !prepHtml) ? stateBody(state, pool) : ''}</div><form class="assistant-composer"><textarea id="assistant-input" aria-label="Message AI assistant" rows="2" maxlength="16000" placeholder="${e(locked[state])}" ${state !== 'ready' || busy ? 'disabled' : ''}>${e(draft)}</textarea><button class="primary" type="submit" ${state !== 'ready' || busy ? 'disabled' : ''}>Send</button></form>`;
+  return `<header class="assistant-header"><h2 id="assistant-title">AI assistant${(state === 'paywall' || state === 'past-due') ? '<span>PAID</span>' : ''}</h2><div class="assistant-header-actions">${pool ? `<span class="assistant-header-credit">${e(pool.balanceCredits.toLocaleString('en-US'))} credits</span>` : ''}<button type="button" id="assistant-close" aria-label="Close AI assistant">✕</button></div></header><div class="assistant-body" aria-live="polite">${state === 'ready' ? skillChipsHtml(skills, busy) : ''}${turns.map((turn, i) => `<div class="assistant-user" data-assistant-turn="${i}">${e(turn.text)}</div>${turn.result ? `${turn.result.transcript.map(row => `<div class="assistant-tool ${row.ok ? 'done' : 'failed'}"><i aria-hidden="true"></i>${e(toolLabel(row.tool))}<small>${row.ok ? 'done' : 'failed'}</small></div>`).join('')}<div class="assistant-reply">${renderMarkdown(turn.result.reply)}</div>${helpLinksHtml(turn.result.links, hash)}${turn.prep ? reviewHtml(turn.prep, i, busy, !['ready', 'exhausted'].includes(state)) : ''}<div class="assistant-receipt">${e(receipt(turn.result.creditsUsed))}</div>${turn.result.proposals ? proposalsHtml(turn.result.proposals, i, busy || state !== 'ready' || !!turn.applied) : ''}` : ''}${turn.error ? `<div class="assistant-error" role="alert">${e(turn.error)}${state === 'ready' && !busy && !turn.skill ? `<button type="button" data-assistant-retry="${e(i)}">Retry</button>` : ''}</div>` : ''}`).join('')}${prepHtml}${busy ? '<div class="assistant-working" role="status">● ● ● <span>Working…</span></div>' : ''}${state !== 'ready' || (!turns.length && !prepHtml) ? stateBody(state, pool) : ''}</div><form class="assistant-composer"><textarea id="assistant-input" aria-label="Message AI assistant" rows="2" maxlength="16000" placeholder="${e(locked[state])}" ${state !== 'ready' || busy ? 'disabled' : ''}>${e(draft)}</textarea><button class="primary" type="submit" ${state !== 'ready' || busy ? 'disabled' : ''}>Send</button></form>`;
 }
 
 type Api = <T>(path: string, method?: string, body?: unknown) => Promise<T>;
@@ -166,7 +179,7 @@ function paint(focus = false, preserveScroll = false): void {
   const prep = state === 'ready' && photoScope && pool && price
     ? scopeHtml(photoScope, pool.balanceCredits, pool.perRequestCreditCap ?? 25, pool.overageEnabled ? pool.overageCapCredits ?? 500 : 0, price, busy)
     : '';
-  panel.innerHTML = trayHtml(state, turns, pool, busy, draft, skills, prep);
+  panel.innerHTML = trayHtml(state, turns, pool, busy, draft, skills, prep, window.location.hash);
   bindPhotoPrep(panel);
   hydrateVehiclePhotos(panel);
   if (skillsError) { const note = document.createElement('p'); note.className = 'assistant-error'; note.textContent = skillsError; panel.querySelector('.assistant-body')?.prepend(note); }

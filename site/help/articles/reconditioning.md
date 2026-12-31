@@ -1,6 +1,7 @@
 ---
 title: How to track reconditioning steps and costs before a car goes on sale
 audience: public
+route: #/recon
 group: Reconditioning
 who: For lot managers and shop staff assigning work, tracking costs and deciding when a vehicle is ready to sell.
 deploy: 2026-12

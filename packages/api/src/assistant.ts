@@ -7,6 +7,7 @@ import { ApiError } from './errors.js';
 import { parseBody, response, type ApiRequest, type ApiResponse } from './handler.js';
 import { invalid, object, onlyKeys } from './validation.js';
 import { tools } from './mcp/tools.js';
+import { HELP_RESULT_LIMIT, type searchHelp } from './help-search.js';
 import { executeTool } from './mcp/execute.js';
 export interface AssistantEntitlement { check(principal: Principal): Promise<boolean> }
 export class DenyAssistantEntitlement implements AssistantEntitlement {
@@ -38,30 +39,10 @@ function consultingRecordText(request: string): boolean {
     || !/\b(?:add|post|log|write|create|record|save|leave|append|update|edit) (?:a |the )?(?:new |lead |vehicle |customer )?notes?\b/.test(request);
 }
 
-// Inventory searches can accompany an analytics request. Omit unrelated
-// free text from the model's copy only. update_vehicle replaces the entire
-// record, so round-trip the original field by id and version on other edits.
-function vehicleNoteFilter() {
-  const notes = new Map<string, {version: number; notes: string}>();
-  return {
-    render(result: unknown) {
-      return JSON.stringify(result, function(key, value) {
-        if (key !== 'notes') return value;
-        if (typeof this.id === 'string' && Number.isSafeInteger(this.version) && typeof value === 'string') {
-          notes.set(this.id, {version: this.version, notes: value});
-        }
-        return undefined;
-      });
-    },
-    restore(input: unknown) {
-      if (!input || typeof input !== 'object' || !('id' in input) || typeof input.id !== 'string') return input;
-      const saved = notes.get(input.id);
-      if (!saved) return input;
-      if (!('version' in input) || input.version !== saved.version) return undefined;
-      return {...input, notes: saved.notes};
-    },
-  };
-}
+// The model only needs free-text vehicle notes when the user asks about them.
+// The REST update retains the version-checked value for unrelated edits.
+const vehicleResults = new Set(['search_vehicles', 'get_vehicle', 'get_lot_analytics', 'get_inventory_aging',
+  'update_vehicle', 'create_vehicle', 'set_vehicle_status']);
 // InventoryFunction in infra/template.yaml has a 60s timeout: 45s total turn
 // budget = 40s model/tool work + 5s settlement reserve, leaving 15s for
 // pre-turn entitlement/context work and response handling.
@@ -77,7 +58,8 @@ export async function withinAssistantBudget<T>(operation: () => Promise<T>, mill
     })]);
   } finally { clearTimeout(timer); }
 }
-export interface AssistantTurnOptions { now?: () => number }
+export interface AssistantTurnOptions { now?: () => number; surface?: ReturnType<typeof parseAssistantContext>['surface'] }
+const articleDidNotAnswer = /\b(?:didn['’]t answer|doesn['’]t answer|did not answer|does not answer|not helpful|still don['’]t|that article didn['’]t)\b/i;
 export const timeLimit = 'The assistant ran out of time for this message. Work already done stands. Please send another message to continue.';
 const stepLimit = 'The assistant hit the step limit for this message. Please send another message to continue.';
 export const unsupportedClaim = 'No change was made. My draft answer claimed a completed change that no successful action in this conversation supports, so I withheld it. If you want the change, ask me directly and I will do it through the proper action.';
@@ -883,6 +865,13 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
   const controller = new AbortController();
   const workTimer = setTimeout(() => controller.abort(), Math.max(0, remainingWork()));
   const totalRemaining = () => deadline - now();
+  // The final block is dealer text. Never use the injected context block or a model assertion.
+  const questions = messages.filter(m => m.role === 'user').map(m => m.content?.at(-1)?.text?.trim() ?? '');
+  const dissatisfied = articleDidNotAnswer.test(questions.at(-1) ?? '');
+  const triedSlugs = new Set<string>();
+  let emptySearch = false, filed = false;
+  const linkedSlugs = new Set<string>();
+  const links: ({kind: 'read'; title: string; url: string} | {kind: 'open'; route: string})[] = [];
   let settledCredits = 0;
   let usage = zeroUsage;
   const recordUsage = async () => {
@@ -908,7 +897,7 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
   const history = structuredClone(messages), transcript: {tool: string; ok: boolean}[] = [], evidence: MutationEvidence[] = [];
   const request = latestRequest(messages);
   const readOnly = consultingRecordText(request);
-  const filter = /\bnotes?\b/.test(request) ? undefined : vehicleNoteFilter();
+  const omitVehicleNotes = !/\bnotes?\b/.test(request);
   const knownPrices = new Map<string, number>();
   const knownPencilPrices = new Map<string, number>();
   const finish = async (reply: string) => {
@@ -917,7 +906,7 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
     const pending = meter?.finish();
     if (pending) void pending.catch(() => {});
     const credits = pending ? await withinAssistantBudget(() => pending, totalRemaining()) : 0;
-    return {reply, transcript, creditsUsed: credits === expired ? settledCredits : credits};
+    return {reply, transcript, ...(links.length && {links}), creditsUsed: credits === expired ? settledCredits : credits};
   };
   try {
     let settledActions = 0;
@@ -940,7 +929,8 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
       if (remainingWork() <= 0) return finish(timeLimit);
       const calls = answer.content?.flatMap(block => block.toolUse ? [block.toolUse] : []) ?? [];
       if (!calls.length) {
-        // #257: an empty or tool-markup final answer is not an answer. Reject
+        // #257/#371: an empty, tool-markup or lone-fragment final answer is
+        // not an answer. Reject
         // it before any answer charge — the same retryable provider failure as
         // a transport error. Token usage was captured above and the finally
         // block still records it; charges for actions already settled stand.
@@ -953,11 +943,10 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
         // the answer charge below. Charges for actions that did execute
         // (reads, real writes) stand — that work was done.
         if (unsupportedMutationClaim(reply, transcript, evidence)) return finish(successfulWrites(transcript).length ? unsupportedClaimPartial : unsupportedClaim);
-        // D-16 (2026-11-13): per-action pricing only. The final answer is charged
-        // as a no-tool answer (1 credit) only when no action charge settled this
-        // turn; after charged actions it is free. Never expose an answer that
-        // cannot be paid for: return the stop note instead.
-        if (!settledActions) {
+        // Count settled actions, including zero-credit help, independently of
+        // credits spent. Only a turn without one pays for the final answer.
+        // A rejected help filing also gets a free explanation, even without a search.
+        if (!settledActions && !transcript.some(t => t.tool === 'submit_help_request')) {
           const stop = await beforeWrite(ANSWER_PRICE);
           if (stop) return finish(stop);
           const settlement = await charge('answer', ANSWER_PRICE, usage); usage = zeroUsage;
@@ -977,21 +966,34 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
       for (const call of calls) {
         if (remainingWork() <= 0) return finish(timeLimit);
         const tool = tools.find(tool => tool.name === call.name);
-        const input = filter && call.name === 'update_vehicle' ? filter.restore(call.input) : call.input;
-        if (call.name === 'update_vehicle' && input === undefined) {
-          return finish('I could not verify the vehicle version. Please look up the vehicle again before editing it.');
-        }
         const price = priceForTool(call.name!);
-        const stop = price && (price.actionClass === 'write' ? await beforeWrite(price) : meter?.stop(price));
+        const stop = price && (tool?.method !== 'GET' ? await beforeWrite(price) : meter?.stop(price));
         if (stop) return finish(stop);
         if (remainingWork() <= 0) return finish(timeLimit);
-        const result = tool ? await withinAssistantBudget(() => executeTool(tool, input, claims, execute, {signal: controller.signal}), remainingWork(), () => controller.abort())
+        const result = tool ? await withinAssistantBudget(() => executeTool(tool, call.input, claims, execute, {
+          signal: controller.signal, preserveVehicleNotes: omitVehicleNotes,
+          helpRequest: call.name === 'submit_help_request' && !filed && (emptySearch || (triedSlugs.size > 0 && dissatisfied))
+            ? {questions, slugs: [...triedSlugs], surface: options.surface} : undefined,
+        }), remainingWork(), () => controller.abort())
           : {isError: true, content: [{text: 'Tool unavailable.'}]};
         // A timed-out write may still land, but is never charged. The time-limit
         // reply tells the user work already done stands and to send another message.
         if (result === expired || remainingWork() < 0) { controller.abort(); return finish(timeLimit); }
         transcript.push({tool: call.name!, ok: !result.isError});
         if (!result.isError) {
+          if (call.name === 'submit_help_request') filed = true;
+          if (call.name === 'search_help' && 'structuredContent' in result) {
+            const {data} = result.structuredContent as {data: ReturnType<typeof searchHelp>};
+            if (!data.length) emptySearch = true;
+            for (const {slug} of data) triedSlugs.add(slug);
+            for (const {slug, title, url, route} of data) {
+              if (linkedSlugs.size >= HELP_RESULT_LIMIT) break;
+              if (linkedSlugs.has(slug)) continue;
+              linkedSlugs.add(slug);
+              links.push({kind: 'read', title, url});
+              if (route) links.push({kind: 'open', route});
+            }
+          }
           const resultText = result.content.map(block => block.text).join('\n');
           // Evidence is computed against prices known before this call;
           // the call's own result then becomes the known state.
@@ -1004,9 +1006,10 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
           if (settlement) return finish(settlement);
           settledActions++;
         }
-        const raw = filter && !result.isError && 'structuredContent' in result && result.structuredContent !== undefined &&
-          ['search_vehicles', 'get_vehicle', 'get_lot_analytics', 'update_vehicle', 'create_vehicle'].includes(call.name!)
-          ? filter.render(result.structuredContent) : result.content.map(block => block.text).join('\n');
+        const raw = omitVehicleNotes && vehicleResults.has(call.name!) && !result.isError &&
+          'structuredContent' in result && result.structuredContent !== undefined
+          ? JSON.stringify(result.structuredContent, (key, value) => key === 'notes' ? undefined : value)
+          : result.content.map(block => block.text).join('\n');
         const text = raw.length > 16000 ? raw.slice(0, 16000) + '\n[Tool result truncated]' : raw;
         results.push({toolResult: {toolUseId: call.toolUseId!, status: result.isError ? 'error' : 'success', content: [{text}]}});
       }
@@ -1030,9 +1033,9 @@ export async function assistantChat(request: ApiRequest, principal: Principal, p
     return {role: turn.role as 'user' | 'assistant', content: [{text: turn.text}]};
   });
   if (messages.at(-1)?.role !== 'user') throw invalid('The last turn must be from the user.');
-  if (input.context !== undefined) {
-    const context = parseAssistantContext(input.context);
+  const context = input.context === undefined ? undefined : parseAssistantContext(input.context);
+  if (context) {
     messages[0].content!.unshift({text: await assistantContextMessage(context, request.claims!, execute)});
   }
-  return response(200, {data: await runAssistant(messages, provider, request.claims!, execute, entitlement instanceof AssistantBilling ? await entitlement.meter(principal) : undefined)});
+  return response(200, {data: await runAssistant(messages, provider, request.claims!, execute, entitlement instanceof AssistantBilling ? await entitlement.meter(principal) : undefined, {surface: context?.surface})});
 }

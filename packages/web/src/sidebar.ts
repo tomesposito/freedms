@@ -14,8 +14,8 @@ export function sidebarToggleIcon(slim: boolean): string {
 }
 type Destination = { label: string; href: string; icon: string };
 const destination = (label: string, href: string, paths: string): Destination => ({ label, href, icon: icon(paths) });
-export function sidebarNavigation(admin: boolean, pilotOperator = false): string {
-  const groups: [string, Destination[]][] = [
+function sidebarGroups(admin: boolean, pilotOperator: boolean): [string, Destination[]][] {
+  return [
     ['Sales', [
       destination('Overview', '#/overview', '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>'),
       destination('Analytics', '#/analytics', '<path d="M3 20h18M6 16v-5m6 5V4m6 12V8"/>'),
@@ -48,7 +48,13 @@ export function sidebarNavigation(admin: boolean, pilotOperator = false): string
       ...(admin ? [destination('Users', '#/users', '<circle cx="9" cy="7" r="3"/><path d="M3 21v-3a6 6 0 0 1 12 0v3M16 4a3 3 0 0 1 0 6m2 4a5 5 0 0 1 3 4v3"/>')] : []),
     ]],
   ];
-  return groups.map(([label, links]) => `<div class="nav-group"><p class="nav-label">${label}</p>${links.map(link => `<a href="${link.href}" title="${e(link.label)}" aria-label="${e(link.label)}">${link.icon}<span class="nav-text">${e(link.label)}</span></a>`).join('')}</div>`).join('');
+}
+
+export const sidebarLabels = new Map(sidebarGroups(true, false).flatMap(([, links]) =>
+  links.map(({href, label}) => [href, label] as const)));
+
+export function sidebarNavigation(admin: boolean, pilotOperator = false): string {
+  return sidebarGroups(admin, pilotOperator).map(([label, links]) => `<div class="nav-group"><p class="nav-label">${label}</p>${links.map(link => `<a href="${link.href}" title="${e(link.label)}" aria-label="${e(link.label)}">${link.icon}<span class="nav-text">${e(link.label)}</span></a>`).join('')}</div>`).join('');
 }
 
 export function readSidebarPreference(): boolean {

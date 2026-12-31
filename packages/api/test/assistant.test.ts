@@ -220,6 +220,41 @@ test('provider rejects empty and tool-markup final answers but keeps the turn us
     usage: {inputTokens: 1, outputTokens: 1, totalTokens: 2}, metrics: {latencyMs: 1}, output: {message: toolCall}})});
   assert.deepEqual(await callProvider.converse(user, assistantToolSpecs), toolCall);
 });
+test('provider rejects a lone fragment-word final answer but keeps the turn usage (#371)', async () => {
+  // The confirmed fragment from the 2026-12-26 synthetic Bedrock repeat for
+  // #320: Nemotron returned only the standalone text "I" with end_turn, two
+  // output tokens, no tool calls. A lone fragment word is a sentence stopped
+  // mid-thought, not an answer, whatever model produced it.
+  for (const text of ['I', 'The', 'and', 'It.', 'I\n']) {
+    const provider = new BedrockAssistantProvider('nvidia.nemotron-super-3-120b', {send: async () => ({$metadata: {}, stopReason: 'end_turn',
+      usage: {inputTokens: 7, outputTokens: 2, totalTokens: 9}, metrics: {latencyMs: 1}, output: {message: reply(text)}})});
+    await assert.rejects(provider.converse(user, assistantToolSpecs),
+      error => error instanceof Error && error.message.includes('could not complete') && error.message.includes('retry'));
+    assert.deepEqual(provider.lastUsage, {inputTokens: 7, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0}, 'usage survives the rejection');
+  }
+  // Legitimate short answers are not fragments: numeric counts, yes/no, a
+  // price and a lone content word all pass untouched — and so do ambiguous
+  // words with real standalone meanings: a month, a name, an option letter,
+  // a state or country code.
+  for (const text of ['3', '42', 'Yes', 'No', 'None', '$10,000', 'Sold', 'I found 3 vehicles.', 'May', 'Will', 'A', 'IN', 'US', 'On']) {
+    const provider = new BedrockAssistantProvider('model', {send: async () => ({$metadata: {}, stopReason: 'end_turn',
+      usage: {inputTokens: 1, outputTokens: 1, totalTokens: 2}, metrics: {latencyMs: 1}, output: {message: reply(text)}})});
+    assert.deepEqual(await provider.converse(user, assistantToolSpecs), reply(text));
+  }
+});
+test('a lone fragment-word answer is never charged as an answer (#371)', async () => {
+  const meter = trackingMeter();
+  await assert.rejects(runAssistant(user, new ScriptedProvider([reply('I')]), claims,
+    async () => ({statusCode: 200, headers: {}, body: '{}'}), meter, {now: () => 100}),
+    error => error instanceof Error && error.message.includes('could not complete'));
+  assert.deepEqual(meter.charges, []);
+  // A numeric count is a complete short answer and settles normally.
+  const counted = trackingMeter();
+  const result = await runAssistant(user, new ScriptedProvider([reply('3')]), claims,
+    async () => ({statusCode: 200, headers: {}, body: '{}'}), counted, {now: () => 100});
+  assert.equal(result.reply, '3');
+  assert.deepEqual(counted.charges, ['answer']);
+});
 test('assistant endpoint refuses unauthenticated requests and defaults to machine-readable paywall without a free turn', async () => {
   const provider = new ScriptedProvider([]), s = await setup(provider, false);
   assert.equal((await s.handle({method: 'POST', path: '/assistant/chat', body: '{}'})).statusCode, 401);
@@ -324,10 +359,21 @@ test('ordinary inventory reads omit note text but an unrelated full update prese
   const after = (await s.repositories.forTenant('A').list({})).find(row => row.id === id);
   assert.equal(after?.notes, notes);
   assert.equal(after?.mileage, 47000);
-  const mismatch = new ScriptedProvider([call('get_vehicle', {id}), call('update_vehicle', edit)]);
+  const mismatch = new ScriptedProvider([call('get_vehicle', {id}), call('update_vehicle', edit), reply('The edit failed.')]);
   const stopped = await runAssistant(prompt, mismatch, claims, s.handle);
-  assert.match(stopped.reply, /vehicle version/);
-  assert.deepEqual(stopped.transcript, [{tool: 'get_vehicle', ok: true}]);
+  assert.deepEqual(stopped.transcript, [{tool: 'get_vehicle', ok: true}, {tool: 'update_vehicle', ok: false}]);
+  // A later turn can carry an id and version without a fresh lookup.
+  // Neither a blank nor a fabricated note should replace the stored text.
+  for (const [offset, proposed] of ['', 'unrequested replacement'].entries()) {
+    const next = new ScriptedProvider([call('update_vehicle', {...edit, version: after!.version + offset,
+      mileage: 48000 + offset, notes: proposed}), reply('Done')]);
+    const updated = await runAssistant(prompt, next, claims, s.handle);
+    assert.deepEqual(updated.transcript, [{tool: 'update_vehicle', ok: true}]);
+    const stored = (await s.repositories.forTenant('A').list({})).find(row => row.id === id);
+    assert.equal(stored?.notes, notes);
+    assert.equal(stored?.mileage, 48000 + offset);
+    assert.ok(!JSON.stringify(next.seen).includes(notes));
+  }
   const quote = new ScriptedProvider([call('get_vehicle', {id}), reply('Here is the note.')]);
   await runAssistant([{role: 'user', content: [{text: 'Read the note on STOCK-98.'}]}], quote, claims, s.handle);
   assert.ok(JSON.stringify(quote.seen).includes(notes));

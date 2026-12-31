@@ -20,9 +20,10 @@ class FakeProvider implements AssistantProvider {
   configured = true;
   lastUsage = {inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0};
   seenToolResults: string[] = [];
-  constructor(private mode: 'grounded' | 'direct' | 'fail' | 'contradict' | 'financing' | 'wrongstore' = 'grounded') {}
+  constructor(private mode: 'grounded' | 'direct' | 'fail' | 'contradict' | 'financing' | 'wrongstore' | 'fragment' = 'grounded') {}
   async converse(messages: AssistantMessage[]): Promise<AssistantMessage> {
     if (this.mode === 'fail') throw new Error('provider down');
+    if (this.mode === 'fragment') return {role: 'assistant', content: [{text: 'I'}]};
     if (this.mode === 'financing') return {role: 'assistant', content: [{text: 'You can finance it at 5.9% APR, $399 a month for 60 months.'}]};
     const last = messages.at(-1)?.content ?? [];
     const result = last.find(block => block.toolResult)?.toolResult;
@@ -191,6 +192,24 @@ test('store info answers come from website settings; failed turns are free', asy
   assert.equal((await pool()).usedCredits, 1);
 });
 
+test('#372: a lone fragment reply is a failed turn — never delivered, never charged', async () => {
+  // A non-Bedrock provider can return a fragment the Bedrock adapter would
+  // have rejected inside converse (#371). The chat path applies the same
+  // final-response validation itself: the turn fails like a provider
+  // failure, the reserved credit is refunded, and usage is still recorded.
+  const {repositories, add, chat, enableChat, pool} = await setup(new FakeProvider('fragment'));
+  await add(); await enableChat();
+  const r = await chat({message: 'Is the F-150 available?'});
+  assert.equal(r.statusCode, 502, r.body);
+  assert.equal(JSON.parse(r.body).error.code, 'ASSISTANT_PROVIDER_FAILED');
+  const after = await pool();
+  assert.equal(after.usedCredits, 0);
+  const rows = await repositories.forTenant('A').assistantLedger(after.cycleStart);
+  assert.ok(rows.some(row => row.action === 'website-chat-answer-refund'), JSON.stringify(rows.map(row => row.action)));
+  assert.ok(rows.some(row => row.action === 'provider-usage'), 'the failed turn usage is still recorded');
+  assert.deepEqual(await repositories.forTenant('A').pendingAssistantReservations(), []);
+});
+
 test('chat lead lands in the right tenant with the vehicle and transcript attached', async () => {
   const {repositories, handler, add, enableChat} = await setup();
   const v = await add(); const other = await add({stockNumber: 'B1'}, 'B');
@@ -271,6 +290,254 @@ test('#326 validator: each price and mileage belongs to the vehicle in its claus
   assert.equal(grounded(`VIN ${a.vin} is $20,000 with 10k miles; VIN ${b.vin} is $30,000 with 42k miles.`), false);
   assert.equal(grounded(`$20,000 for VIN ${a.vin}, $30,000 for VIN ${b.vin}.`), true);
   assert.equal(grounded('Stock A1 and stock B2 are available.'), true);
+});
+
+test('#364 validator: coordinated facts keep their vehicle, and a pronoun follow-on cannot borrow another vehicle\'s facts', () => {
+  const a = rec('A1', 2_000_000, 42000);
+  const b = {...rec('B2', 3_000_000, 10000), vin: '1HGCM82633A004353'};
+  const info = {storeName: 'Dealer A', phone: '', address: '', hours: '', about: ''};
+  const grounded = (reply: string) => siteChatClaimsGrounded(reply, [a, b], info, false);
+  // The issue's correct comparison: "and has 42,000 miles" belongs to A1,
+  // not to a nameless clause that can only fail.
+  assert.equal(grounded('Stock A1 costs $20,000 and has 42,000 miles, and stock B2 costs $30,000.'), true);
+  // The same shape with a wrong figure inside the coordinated facts fails.
+  assert.equal(grounded('Stock A1 costs $20,000 and has 10,000 miles, and stock B2 costs $30,000.'), false);
+  assert.equal(grounded('Stock A1 costs $30,000 and has 42,000 miles, and stock B2 costs $20,000.'), false);
+  // A pronoun follow-on sentence is checked against the vehicle the
+  // previous sentence singled out, not the whole pool.
+  assert.equal(grounded('Stock A1 has 42,000 miles. It has 10,000 miles.'), false);
+  assert.equal(grounded('Stock A1 has 42,000 miles. It costs $20,000.'), true);
+  assert.equal(grounded('Stock B2 has 10,000 miles. It costs $20,000.'), false);
+  // A follow-on with no pronoun keeps the pool check, and a pronoun after
+  // a sentence that singled out no one vehicle fails conservatively.
+  assert.equal(grounded('Stock A1 has 42,000 miles. Another one costs $30,000.'), true);
+  assert.equal(grounded('Stock A1 and stock B2 are available. It has 42,000 miles.'), false);
+  // Cold-review cases: fact-before-subject pairs joined by "and" keep
+  // their own vehicles, a leading fact belongs to the subject that
+  // follows it, a pronoun segment is not reassigned to a later subject,
+  // commas do not break a joint subject, and a relative "that" is not a
+  // reference back.
+  assert.equal(grounded(`$20,000 for VIN ${a.vin} and $30,000 for VIN ${b.vin}.`), true);
+  assert.equal(grounded(`$20,000 for VIN ${a.vin} and $20,000 for VIN ${b.vin}.`), false);
+  assert.equal(grounded('At $30,000, stock A1 is a great deal.'), false);
+  assert.equal(grounded('At $20,000, stock A1 is a great deal.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000. It has 10,000 miles and stock B2 costs $30,000.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. It has 42,000 miles and stock B2 costs $30,000.'), true);
+  assert.equal(grounded('Stock A1, as well as stock B2, costs $30,000.'), false);
+  assert.equal(grounded('Available options: stock A1, stock B2. It has 10,000 miles.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. Another car that costs $30,000 is available.'), true);
+  // Second-review cases: a fact written before a subject-only claim
+  // belongs to that subject, and an unnamed car a sentence singles out
+  // by its facts becomes the subject a later pronoun refers to.
+  assert.equal(grounded('Stock A1 costs $20,000, and at $20,000, stock B2 is a great deal.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000, and at $30,000, stock B2 is a great deal.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000. Another car costs $30,000. It has 42,000 miles.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. Another car costs $30,000. It has 10,000 miles.'), true);
+  // Third-review cases: a verb continuation keeps the active vehicle
+  // even when a subject-only claim follows, a fronted phrase belongs to
+  // the subject after it whether or not that subject carries its own
+  // facts, an ambiguous pronoun is not rescued by a later subject, and
+  // an unnamed car's coordinated facts must jointly match one car.
+  assert.equal(grounded('Stock A1 costs $20,000 and has 10,000 miles, and stock B2 is available.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000 and has 42,000 miles, and stock B2 is available.'), true);
+  assert.equal(grounded('At $30,000 and with 42,000 miles, stock A1 is a great deal.'), false);
+  assert.equal(grounded('At $20,000 and with 42,000 miles, stock A1 is a great deal.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000, and at $20,000, stock B2 has 10,000 miles.'), false);
+  assert.equal(grounded('Stock A1 and stock B2 are available. It has 10,000 miles, and stock B2 is in stock.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. Another car costs $30,000 and has 42,000 miles.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. Another car costs $30,000 and has 10,000 miles.'), true);
+  // Fourth-review cases: a "with" phrase after a complete clause stays
+  // with the active car, an in-sentence pronoun binds to that
+  // sentence's own car, a contrast starts a fresh subject instead of
+  // joining the pending one, a subject named in an "unlike" phrase is
+  // only a mention, and a plural follow-on after an ambiguous pair
+  // fails conservatively.
+  assert.equal(grounded('Stock A1 costs $20,000, with 10,000 miles, and stock B2 costs $30,000.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000, with 42,000 miles, and stock B2 costs $30,000.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000. Another car costs $30,000 and it has 10,000 miles.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000. Another car costs $30,000 and it has 42,000 miles.'), false);
+  assert.equal(grounded('Stock A1 is available, but stock B2 costs $30,000.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000. Unlike stock B2, it has 10,000 miles.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. Unlike stock B2, it has 42,000 miles.'), true);
+  assert.equal(grounded('Stock A1 and stock B2 are available. They have 10,000 miles each.'), false);
+  // Fifth-review cases: a contrast continuation keeps the pending
+  // subject, a fronted phrase in front of a pronoun hands its facts to
+  // the pronoun's car, a "like" subject is only a comparison, and a
+  // fronted stack holds all of its facts for the subject that follows.
+  assert.equal(grounded('Stock A1 is available but has 42,000 miles.'), true);
+  assert.equal(grounded('Stock A1 is available but has 10,000 miles.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. At 10,000 miles, it is barely used.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. At 42,000 miles, it is barely used.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000 and has 10,000 miles like stock B2.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000 and has 42,000 miles like stock B2.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000, and at $30,000 and with 42,000 miles, stock B2 is a great deal.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000, and at $30,000 and with 10,000 miles, stock B2 is a great deal.'), true);
+  // Sixth-review cases: a pronoun inside a fronted stack hands its
+  // facts back to the car they continue, "this car" is a reference back
+  // rather than a new car, an "unlike" mention does not block the
+  // unnamed car's implied subject, a plural follow-on must hold for
+  // every car it covers, "just as" is a comparison mention, and two
+  // unnamed cars in one sentence are grounded car by car.
+  assert.equal(grounded('Stock A1 costs $20,000, and at 10,000 miles it is barely used, while stock B2 costs $30,000.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000, and at 42,000 miles it is barely used, while stock B2 costs $30,000.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000. At 10,000 miles, this car costs $30,000.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. Another car costs $30,000, unlike stock A1. It has 42,000 miles.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. Another car costs $30,000, unlike stock A1. It has 10,000 miles.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000 and stock B2 costs $30,000. They both have 10,000 miles.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. It has 10,000 miles just as stock B2 does.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. It has 42,000 miles just as stock B2 does.'), true);
+  assert.equal(grounded('One car costs $20,000 and another costs $30,000.'), true);
+  assert.equal(grounded('One car costs $20,000 and another costs $20,000.'), false);
+  // Seventh-review cases: a subject-only claim after a fronted stack
+  // does not crash the check, "listed as" names a car rather than
+  // comparing it, "compared with" is a comparison mention, an
+  // "another car" clause after a pronoun sentence is grounded on its
+  // own car, and "they both" must hold for every car named so far —
+  // in the same sentence or an earlier one.
+  assert.equal(grounded('Stock A1 costs $20,000. At $30,000, stock B2, with 10,000 miles, is a great deal.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000. At $20,000, stock B2, with 10,000 miles, is a great deal.'), false);
+  assert.equal(grounded('The car listed as stock A1 costs $30,000.'), false);
+  assert.equal(grounded('The car listed as stock A1 costs $20,000.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000 and has 10,000 miles compared with stock B2.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000 and has 42,000 miles compared with stock B2.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000. It has 42,000 miles and another car costs $30,000.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000 and stock B2 costs $30,000, and they both have 10,000 miles.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000, and at 10,000 miles it is barely used, while stock B2 is available.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000 and stock B2 is available. They both have 10,000 miles.'), false);
+  // Eighth-review cases: a segment-leading subject after "like" is
+  // still a subject, an open "another car" group keeps its facts, a
+  // plural segment binds to every subject in play (named, pending, or
+  // carried in by a pronoun), bare "both" is plural, and a pronoun
+  // after an ambiguous pair fails instead of borrowing the next
+  // subject.
+  assert.equal(grounded('If you like stock A1, it costs $30,000.'), false);
+  assert.equal(grounded('If you like stock A1, it costs $20,000.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000 and another car costs $30,000 and has 42,000 miles.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000 and another car costs $30,000 and has 10,000 miles.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000 and stock B2 is available, and they both have 10,000 miles.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000 and stock B2 costs $30,000, and both have 10,000 miles.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. It has 42,000 miles and stock B2 costs $30,000. They both have 10,000 miles.'), false);
+  assert.equal(grounded('Stock A1 and stock B2 are available. At 10,000 miles it is barely used, while stock B2 costs $30,000.'), false);
+  // Ninth-review cases: an unnamed car resolved from its facts joins
+  // the follow-on subject set, a plural segment while an unnamed car
+  // is open is checked against every subject in play, a bare "Both"
+  // follow-on binds to the pair, and "the same mileage as" is a
+  // comparison phrase.
+  assert.equal(grounded('Stock A1 costs $20,000 and another car costs $30,000. They both have 42,000 miles.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000 and another car costs $30,000 and they both have 10,000 miles.'), false);
+  assert.equal(grounded('Stock A1 and stock B2 are available. Both have 10,000 miles.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. It has 10,000 miles — the same mileage as stock B2.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. It has 42,000 miles — the same mileage as stock B2.'), true);
+  // Tenth-review cases: a pronoun anywhere inside a held stack
+  // reclaims it, a contrast-displaced subject stays in the sentence's
+  // subject set, "exactly as" is a comparison, and a plural follow-on
+  // over identical cars validates each fact against both.
+  assert.equal(grounded('Stock A1 costs $20,000, and at 10,000 miles it costs $30,000, while stock B2 costs $30,000.'), false);
+  assert.equal(grounded('Stock A1 is available, but stock B2 costs $30,000. They both have 10,000 miles.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000 and has 10,000 miles — exactly as stock B2 does.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000 and has 42,000 miles — exactly as stock B2 does.'), true);
+  const twin = {...rec('B2', 2_000_000, 42000), vin: '1HGCM82633A004353'};
+  assert.equal(siteChatClaimsGrounded('Stock A1 and stock B2 are available. They both cost $20,000 and have 42,000 miles.', [a, twin], info, false), true);
+  assert.equal(siteChatClaimsGrounded('Stock A1 and stock B2 are available. They both cost $20,000 and have 10,000 miles.', [a, twin], info, false), false);
+  // Eleventh-review cases: plural scope persists across a plural
+  // segment's coordinated facts, a singular pronoun after two
+  // committed subjects is ambiguous, "each" is a plural follow-on, a
+  // plain "as" after facts is a comparison, and "one of them" is
+  // existential.
+  const a10 = rec('A1', 2_000_000, 10000);
+  assert.equal(siteChatClaimsGrounded('Stock A1 costs $20,000 and stock B2 costs $30,000, and both have 10,000 miles and cost $30,000.', [a10, b], info, false), false);
+  assert.equal(siteChatClaimsGrounded('Stock A1 costs $20,000 and stock B2 costs $30,000, and both have 10,000 miles and cost $20,000.', [a10, twin], info, false), false);
+  assert.equal(grounded('Stock A1 costs $20,000 and stock B2 costs $30,000, and it has 10,000 miles.'), false);
+  assert.equal(grounded('Stock A1 and stock B2 are available. Each has 10,000 miles.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. It has 10,000 miles as stock B2 does.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. It has 42,000 miles as stock B2 does.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000, and stock B2 costs $30,000. One of them costs $20,000.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000, and stock B2 costs $30,000. One of them costs $42,000.'), false);
+  // Twelfth-review cases: "as does" is a comparison, a pronoun subject
+  // joins a plural segment's set, a contrast subject after a fronted
+  // stack leaves the stack with the car it described, "for $…" fronts
+  // a price for the next subject, an existential scope narrows across
+  // segments, and range endpoints are pool claims, not one car's.
+  assert.equal(grounded('Stock A1 costs $20,000. It has 10,000 miles as does stock B2.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. It has 42,000 miles as does stock B2.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000. It and stock B2 both have 10,000 miles.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000, and at 10,000 miles looks almost new, while stock B2 costs $30,000.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000, and at 42,000 miles looks almost new, while stock B2 costs $30,000.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000, and for $20,000, stock B2 is a great deal.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000, and for $30,000, stock B2 is a great deal.'), true);
+  assert.equal(siteChatClaimsGrounded('Stock A1 and stock B2 are available. One of them has 10,000 miles and costs $20,000.', [a10, b], info, false), true);
+  assert.equal(grounded('Prices range from $20,000 to $30,000.'), true);
+  assert.equal(grounded('Prices range from $20,000 to $40,000.'), false);
+  // Thirteenth-review cases: a trailing VIN claim must be the active
+  // car's own, a conjunction-led "with" phrase fronts for the next
+  // subject, "another one" opens its own group, a conjoined pronoun
+  // subject shares its facts with both cars, and a plural follow-on
+  // binds to every car the reply has singled out so far.
+  assert.equal(grounded(`Stock A1 costs $20,000 and has VIN ${b.vin}.`), false);
+  assert.equal(grounded(`Stock A1 costs $20,000 and has VIN ${a.vin}.`), true);
+  assert.equal(grounded('Stock A1 costs $20,000, and with 42,000 miles, stock B2 costs $30,000.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000, and with 10,000 miles, stock B2 costs $30,000.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000. It has 42,000 miles and another one costs $30,000.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000. It and stock B2 have 10,000 miles.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. Stock B2 is $30,000. Both have 10,000 miles.'), false);
+  assert.equal(siteChatClaimsGrounded('Stock A1 is $20,000 and another car costs $30,000 and they both have 10,000 miles and cost $30,000.', [a10, b], info, false), false);
+  // Fourteenth-review cases: a joint subject's later facts stay
+  // joint, possessive identity claims must name their own car, a
+  // plural follow-on binds to the widest set mentioned, a fronted
+  // stack closed by a bare pronoun over two subjects is ambiguous, an
+  // adverbial "both" does not import a referent, and pool listings
+  // resolve per fact.
+  const b20 = {...rec('B2', 2_000_000, 10000), vin: '1HGCM82633A004353'};
+  assert.equal(siteChatClaimsGrounded('Stock A1 and stock B2 cost $20,000 and have 10,000 miles.', [a, b20], info, false), false);
+  assert.equal(siteChatClaimsGrounded('Stock A1 and stock B2 cost $20,000 and have 42,000 miles.', [twin, b20], info, false), false);
+  assert.equal(grounded('Stock A1 costs $20,000 and its stock number is B2.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000 and its stock number is A1.'), true);
+  assert.equal(grounded(`Stock A1 costs $20,000. Its VIN is ${b.vin}.`), false);
+  assert.equal(grounded(`Stock A1 costs $20,000. Its VIN is ${a.vin}.`), true);
+  assert.equal(grounded('Stock A1 costs $20,000. Stock B2 costs $30,000 and both have 10,000 miles.'), false);
+  assert.equal(grounded('Stock A1 has 42,000 miles, and stock B2 has 10,000 miles, and at $30,000 it is a bargain.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. Stock B2 both costs $30,000 and has 10,000 miles.'), true);
+  assert.equal(grounded('We have cars priced at $20,000 and $30,000.'), true);
+  assert.equal(grounded('We have cars priced at $20,000 and $40,000.'), false);
+  // Fifteenth-review cases: identity predicates without a possessive,
+  // a comparison mention cannot capture the facts before it, a
+  // conjoined pronoun can refer to this sentence's other subject, and
+  // each "one at $…" is a car of its own.
+  assert.equal(grounded('Stock A1 costs $20,000 and has stock number B2.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000 and has stock number A1.'), true);
+  assert.equal(grounded(`Stock A1 costs $20,000. It has VIN ${b.vin}.`), false);
+  assert.equal(grounded(`Stock A1 costs $20,000. It has VIN ${a.vin}.`), true);
+  assert.equal(grounded('Stock A1 costs $20,000. It has 10,000 miles just like our stock B2.'), false);
+  assert.equal(siteChatClaimsGrounded('Stock A1 costs $20,000. It has 10,000 miles just like our stock B2.', [a10, b], info, false), true);
+  assert.equal(grounded('Stock A1 costs $20,000 and stock B2 costs $30,000. It and stock B2 have 10,000 miles.'), false);
+  assert.equal(grounded('We have one at $20,000 and one at $30,000.'), true);
+  assert.equal(grounded('We have one at $20,000 and one at $40,000.'), false);
+  // Sixteenth-review cases: "listed as" is an identity claim, not a
+  // comparison; a sentence-leading "like" clause names its own topic
+  // even across sentences; an identity predicate binds in a mixed
+  // segment and is ambiguous over a set; a verb continuation keeps a
+  // fronted stack with its subject; "the same as" is a comparison
+  // lead; and an existential can draw on the reply's mentioned set.
+  assert.equal(grounded('The $30,000 car is listed as stock A1.'), false);
+  assert.equal(grounded('The $20,000 car is listed as stock A1.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000. If you like stock B2, it has 42,000 miles.'), false);
+  assert.equal(grounded(`Stock A1 costs $20,000. Its VIN is ${b.vin} (10,000 miles).`), false);
+  assert.equal(grounded('Stock A1 and stock B2 are available. Its VIN is 1HGCM82633A004353.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000 and at 10,000 miles is barely used, and stock B2 costs $30,000.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000 and has 10,000 miles — the same as our stock B2.'), false);
+  assert.equal(siteChatClaimsGrounded('Stock A1 costs $20,000 and has 42,000 miles — the same as our stock B2.', [a, twin], info, false), true);
+  assert.equal(grounded('Stock A1 costs $20,000. Stock B2 has 10,000 miles. One of them costs $30,000.'), true);
+  assert.equal(grounded('Stock A1 costs $20,000. Stock B2 has 10,000 miles. One of them costs $40,000.'), false);
+  // Seventeenth-review cases: "compared with our" is a comparison
+  // lead, "listed as stock" is an identity predicate, a pending
+  // subject joins the plural set, an ambiguous possessive fails in a
+  // mixed segment too, and each "a $… car" is a car of its own.
+  assert.equal(grounded('Stock A1 costs $20,000. It has 10,000 miles compared with our stock B2.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000 and is listed as stock B2.'), false);
+  assert.equal(grounded('Stock A1 costs $20,000. Stock B2 is available, and they both have 10,000 miles.'), false);
+  assert.equal(grounded(`Stock A1 and stock B2 are available. Its VIN is ${b.vin} (10,000 miles).`), false);
+  assert.equal(grounded('We have a $20,000 car and a $30,000 car.'), true);
+  assert.equal(grounded('We have a $20,000 car and a $40,000 car.'), false);
 });
 
 test('#243 validator: claims bind to the named vehicle, substrings do not ground, closed days invert', () => {
@@ -358,6 +625,33 @@ test('#327: times stay with their own days, including shared subjects and traili
   assert.equal(hoursGrounded('Saturday at 4pm.'), true);
   assert.equal(hoursGrounded('Saturday at 6pm.'), false);
   assert.equal(hoursGrounded('Monday at 4pm, Saturday at 6pm.'), false);
+});
+
+test('#363: a role binds across an intervening day expression', () => {
+  assert.equal(hoursGrounded('We close Saturday at 9am.'), false);
+  assert.equal(hoursGrounded('Saturday we open 4pm.'), false);
+  assert.equal(hoursGrounded('We close Saturday at 4pm.'), true);
+  assert.equal(hoursGrounded('Saturday we open 9am.'), true);
+  assert.equal(hoursGrounded('We close on Saturday at 9am.'), false);
+  assert.equal(hoursGrounded('On Saturday we open at 9am.'), true);
+});
+
+test('#363: claimed weekday ranges validate against every day in the range', () => {
+  const splitWeek = 'Mon–Tue 9–6, Wed 9–4, Thu–Fri 9–6';
+  assert.equal(hoursGrounded('We close at 6pm Monday-Friday.', splitWeek), false);
+  assert.equal(hoursGrounded('We close at 6pm Monday-Tuesday.', splitWeek), true);
+  assert.equal(hoursGrounded('We close at 6pm Monday-Friday.'), true);
+  assert.equal(hoursGrounded('We open at 9am Monday-Friday.'), true);
+  // A wrapped range is checked against its mid-range days too.
+  const wrapped = 'Fri 9–5, Sat 9–8, Sun–Mon 9–5';
+  assert.equal(hoursGrounded('We close at 5pm Friday-Monday.', wrapped), false);
+  assert.equal(hoursGrounded('We close at 5pm Friday-Monday.', 'Fri–Mon 9–5, Tue–Thu 9–6'), true);
+});
+
+test('#363: a role word that cannot bind to its time fails conservatively', () => {
+  assert.equal(hoursGrounded('Saturday 9am is our closing time.'), false);
+  assert.equal(hoursGrounded('9am is when we close on Saturday.'), false);
+  assert.equal(hoursGrounded('Saturday at 9am.'), true);
 });
 
 test('#327: ambiguous hours retain plain time evidence only', () => {

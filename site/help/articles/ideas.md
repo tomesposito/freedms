@@ -1,6 +1,7 @@
 ---
 title: How to submit an idea and check its status
 audience: public
+route: #/ideas
 group: Ideas
 who: For anyone who wants to suggest a change to freeDMS and follow the response.
 deploy: 2026-12
@@ -15,6 +16,10 @@ related: getting-started, workspace-settings
    ![Your ideas showing Remember my inventory filters with its Received badge and submission time](img/ideas-status.png)
 
 You, your dealership administrators and the person reviewing ideas at freeDMS can see your suggestion. Leave customer details out of the example.
+
+## Request a help article
+
+If the AI assistant can’t find an article for your question, it can file a request for you at no charge. If a link didn’t help, tell the assistant and ask it to file. Leave out customer names, phone numbers, VINs and stock numbers. Choose Ideas under Workspace and look for your question marked “needs help article” under Your ideas.
 
 ## Check the response
 

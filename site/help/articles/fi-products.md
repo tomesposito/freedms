@@ -1,6 +1,7 @@
 ---
 title: How to set up F&I products and present them on a deal
 audience: public
+route: #/fi-products
 group: F&I products
 who: For the person who sets up the products your store offers after the sale, and for anyone who presents them on a deal.
 deploy: 2026-12

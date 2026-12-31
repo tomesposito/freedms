@@ -1,6 +1,7 @@
 ---
 title: How to connect an AI app, check its access and disconnect it
 audience: public
+route: #/ai-connections
 group: AI assistant
 who: For people connecting an AI assistant to dealership records and administrators reviewing access across the store.
 deploy: 2026-12

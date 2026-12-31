@@ -1,6 +1,43 @@
+## December 29, 2026
+
+### New
+- If help doesn’t answer your question, ask the AI assistant to request an article for free. Track your request in Ideas under Workspace.
+- Ask the AI assistant how to use freeDMS. It gives you steps from a help article and a link to read more. Help answers are free.
+
+### Improved
+- Choose Read below an assistant answer for the full help article, or Open to go to the screen it covers. If the assistant offers to help with your records, you only pay credits for work you ask it to do.
+- Inventory search stays quick as your store’s stock grows.
+
+### Fixed
+- Website chat can no longer state your store's opening or closing time backwards, or give one closing time for a whole week when a day in between closes earlier. An hours answer it cannot stand behind is withheld instead.
+- Website chat no longer trips over correct comparisons: an answer that gives one car's price and mileage and then another car's price is checked car by car and sent as written. A follow-up sentence about the same car can no longer borrow a different car's mileage.
+- Website chat answers and website copy drafts now get the same protection as assistant replies: if one comes back garbled instead of a real answer, it is not shown or saved, and you are not charged for it.
+- Listing description drafts from photo prep get the same protection: a garbled draft is not suggested, and you are not charged for it.
+
+## December 28, 2026
+
+### Improved
+- We now prepare pilot invitations in a dry run and review them before sending anything.
+- Inventory, search, recon, and equity pages open faster while your store’s data is being organized in the background.
+- Equity mining searches run faster at stores with long customer histories.
+
+### Fixed
+- If the assistant's reply fails or comes back garbled instead of an answer, you are no longer charged for it. Just ask again.
+- The guide for switching from another DMS now gives the right file size for each kind of record: up to 47 inventory rows, or 32 customers, leads or open deals per file. The import screen shows the same limit for the file type you pick.
+- Website chat checks your AI credit balance quickly and accurately, even when many past chats are waiting for refunds.
+- When a provider resends an identical lead with a reference number from before the update, your pipeline now shows just the original lead.
+
+## December 27, 2026
+
+### Fixed
+- AI credit refunds that arrive after a new month starts now appear consistently in your balance and usage report.
+- AI credits carried into a new month are no longer counted twice when a charge from the previous month settles late.
+- AI credit balances now correct themselves if an older version of the app recorded usage during an update. This keeps your balance and the credits you carry into renewal accurate.
+
 ## December 26, 2026
 
 ### Fixed
+- When two lead providers use the same reference number, both leads now appear in your pipeline.
 - If a website chat refund was still pending before an update, your next website chat now returns the credit automatically.
 
 ## December 18, 2026

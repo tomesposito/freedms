@@ -1,5 +1,5 @@
 // Offline browser tour: real memory repositories/handler and the normal demo seed.
-// Run from the repository root with: node --import tsx packages/web/test/mobile-tour.mjs
+// Run from the repository root with: node --import tsx packages/web/test/ideas-tour.mjs
 import {createRequire} from 'node:module';
 import {spawn} from 'node:child_process';
 import {mkdir, writeFile} from 'node:fs/promises';
@@ -9,6 +9,7 @@ import {homedir} from 'node:os';
 import assert from 'node:assert/strict';
 import {MemoryRepositories} from '../../api/src/memory.ts';
 import {createHandler} from '../../api/src/handler.ts';
+import {LocalAssistantProvider} from '../../api/src/local-assistant.ts';
 import {seedDemo} from '../../api/src/demo-seed.ts';
 const require=createRequire(resolve(process.env.PLAYWRIGHT_ROOT || `${homedir()}/workspace/tools/screenshots`, 'package.json'));
 const {chromium}=require('playwright-core');
@@ -18,7 +19,7 @@ const now=new Date();
 await repositories.forTenant('mobile-demo').provision({id:'mobile-demo',name:'Demo Motors',createdAt:now.toISOString()}, {id:'admin',name:'Demo Owner',email:'owner@example.test'}, {tenantId:'mobile-demo',userId:'admin',role:'admin',active:true}, {id:'created',tenantId:'mobile-demo',actorId:'admin',aggregateId:'mobile-demo',aggregateVersion:1,type:'tenant.created',occurredAt:now.toISOString(),deliveryStatus:'pending'});
 await seedDemo(repositories,'mobile-demo','admin',now);
 const claims={sub:'admin','custom:tenant_id':'mobile-demo',iss:'offline',aud:'offline',exp:now.getTime()/1000+3600,token_use:'id'};
-const handle=createHandler(repositories,{decode:async()=>{throw new Error('Offline tour');}},()=>now,undefined,undefined,undefined,undefined,{pilotOperator:{tenantId:'mobile-demo',userId:'admin'}});
+const handle=createHandler(repositories,{decode:async()=>{throw new Error('Offline tour');}},()=>now,undefined,undefined,undefined,undefined,{assistantProvider:new LocalAssistantProvider(),assistantSeedLocalPlan:true,pilotOperator:{tenantId:'mobile-demo',userId:'admin'}});
 const call=async(path,method='GET',body)=>{
   const url=new URL(path,'http://offline');
   const r=await handle({path:url.pathname,query:Object.fromEntries(url.searchParams),method,body:body===undefined?undefined:JSON.stringify(body),claims});
@@ -33,7 +34,7 @@ try {
   const page=await browser.newPage({viewport:{width:1440,height:1000}});
   page.setDefaultTimeout(10000);
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
-  await page.addInitScript(()=>sessionStorage.setItem('freedms-token','offline'));
+  await page.addInitScript(data=>localStorage.setItem('freedms-token','offline.'+btoa(JSON.stringify(data))+'.offline'), claims);
   await page.route('**/*',async route=>{
     const url=new URL(route.request().url());
     if(url.pathname.startsWith('/api/')){
@@ -51,16 +52,36 @@ try {
   await page.getByText('Received',{exact:true}).waitFor();
   const [idea]=await call('/ideas');
   assert.equal(idea.surface,'/ideas');assert.equal(idea.productVersion,'0.1.0');
+  await page.goto('http://127.0.0.1:5198/#/vehicles',{waitUntil:'networkidle'});
+  await page.locator('#assistant-trigger').click();
+  const ask=async text=>{
+    await page.locator('#assistant-input').fill(text);
+    await page.locator('.assistant-composer button').click();
+  };
+  const question='How do I enable fingerprint authentication?';
+  await ask(question);
+  await page.getByText('Would you like me to file',{exact:false}).waitFor();
+  await ask('Yes, please.');
+  await page.getByText('Watch it in Ideas under Workspace.',{exact:false}).waitFor();
+  await page.screenshot({path:`${out}/confirmation.png`,fullPage:true});
+  await page.locator('#assistant-close').click();
+  await page.goto('http://127.0.0.1:5198/#/ideas',{waitUntil:'networkidle'});
+  await page.getByText('needs help article',{exact:true}).waitFor();
+  const request=(await call('/ideas')).find(i=>i.kind==='needs help article');
+  assert.equal(request.title,question);
+  assert.equal(request.surface,'vehicles');
   await page.screenshot({path:'docs/screenshots/ideas.png',fullPage:true});
   await page.goto('http://127.0.0.1:5198/#/ideas-review',{waitUntil:'networkidle'});
   await page.getByRole('heading',{name:'Ideas review',exact:true}).waitFor();
-  await page.locator('select[name=status]').selectOption('Under review');
-  await page.getByRole('button',{name:'Save review',exact:true}).click();
+  await page.getByText('needs help article',{exact:true}).waitFor();
+  const regular=page.locator('.idea-card').filter({hasText:idea.title});
+  await regular.locator('select[name=status]').selectOption('Under review');
+  await regular.getByRole('button',{name:'Save review',exact:true}).click();
   await page.locator('.badge').filter({hasText:'Under review'}).waitFor();
   await page.screenshot({path:'docs/screenshots/ideas-operator.png',fullPage:true});
-  await page.locator('select[name=status]').selectOption('Declined');
-  await page.getByLabel('Decline reason (required when declining)').fill('Tour-only review: this example is outside the current scope.');
-  await page.getByRole('button',{name:'Save review',exact:true}).click();
+  await regular.locator('select[name=status]').selectOption('Declined');
+  await regular.getByLabel('Decline reason (required when declining)').fill('Tour-only review: this example is outside the current scope.');
+  await regular.getByRole('button',{name:'Save review',exact:true}).click();
   await page.locator('.badge').filter({hasText:'Declined'}).waitFor();
   await page.goto('http://127.0.0.1:5198/#/ideas',{waitUntil:'networkidle'});
   await page.getByText('Tour-only review: this example is outside the current scope.',{exact:false}).waitFor();

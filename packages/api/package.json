@@ -3,8 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "imports": {"#help-articles": "./help-articles.mjs"},
   "scripts": {
-    "build": "esbuild src/lambda.ts --bundle --platform=node --target=node24 --format=cjs --outfile=dist/lambda.cjs",
+    "build": "node help-articles.mjs && esbuild src/lambda.ts --alias:#help-articles=./dist/help-articles.json --bundle --platform=node --target=node24 --format=cjs --outfile=dist/lambda.cjs",
     "dev": "tsx watch src/local.ts",
     "access-requests": "node --import tsx src/access-requests-cli.ts",
     "provision": "node --import tsx src/provision.ts"

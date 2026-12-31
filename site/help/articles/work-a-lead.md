@@ -1,6 +1,7 @@
 ---
 title: How to track a lead from first contact to sale
 audience: public
+route: #/leads
 group: Work a lead
 who: For sales staff who need to record a conversation, schedule a follow-up and start a deal for the same buyer.
 deploy: 2026-12

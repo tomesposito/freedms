@@ -1,6 +1,7 @@
 ---
 title: How to change your password or replace your authenticator
 audience: public
+route: #/account
 group: Billing, accounts, and settings
 who: For teammates checking their profile or updating how they sign in to freeDMS.
 deploy: 2026-10

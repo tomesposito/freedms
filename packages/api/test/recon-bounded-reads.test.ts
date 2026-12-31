@@ -2,9 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
 import type { OutboxEvent, Vehicle } from '@freedms/shared';
-import { DynamoRepositories } from '../src/dynamo.js';
+import { FOREGROUND_BACKFILL_BUDGET as budget, DynamoRepositories } from '../src/dynamo.js';
 import { MemoryRepositories } from '../src/memory.js';
 
+const reconStep = Math.floor(budget / 3);
 const now = '2026-12-01T12:00:00.000Z';
 const vehicle = (partial: Partial<Vehicle> & {id: string}): Vehicle => ({
   tenantId: 'A', version: 1, mileage: null, stockNumber: partial.id, vin: '1HGCM82633A004352', year: 2020,
@@ -63,7 +64,7 @@ function fakeDynamo(table: Map<string, Map<string, unknown>>, hooks: {onVersionC
       const prefix = input.ExpressionAttributeValues?.[':prefix'] as string;
       reads.queries.push(prefix);
       if (input.Limit !== undefined) {
-        assert.equal(input.Limit, 100);
+        assert.equal(input.Limit, reconStep);
         reads.starts.push(input.ExclusiveStartKey?.SK);
       }
       keys = keys.filter(sk => sk.startsWith(prefix));
@@ -108,12 +109,12 @@ test('recon completion reads are bounded by the window after a one-time backfill
   assert.deepEqual(warm, await memory.forTenant('A').reconCompletionRows(since));
   const keys = [...rows.keys()].filter(k => k.startsWith('VEHICLE#')).sort();
   assert.deepEqual(reads.starts, [undefined]);
-  assert.equal([...rows.keys()].filter(k => k.startsWith('RECON-COMPLETION#')).length, 100);
-  for (const start of [keys[99], keys[199]]) {
+  assert.equal([...rows.keys()].filter(k => k.startsWith('RECON-COMPLETION#')).length, reconStep);
+  for (let i = reconStep; i < keys.length; i += reconStep) {
     assert.ok(!rows.has('RECON-COMPLETION-INDEX#ready'));
     const fresh = fakeDynamo(table);
     assert.deepEqual(await fresh.dynamo.forTenant('A').reconCompletionRows(since), warm);
-    assert.deepEqual(fresh.reads.starts, [start]);
+    assert.deepEqual(fresh.reads.starts, [keys[i - 1]]);
   }
   assert.deepEqual([...rows.keys()].filter(k => k.startsWith('RECON-COMPLETION#')).sort(),
     keys.map(k => { const v = rows.get(k) as Vehicle; return `RECON-COMPLETION#${v.readyAt}#${v.id}`; }).sort());

@@ -14,10 +14,13 @@ related: getting-started, invite-your-team, add-inventory
 3. After a reply, look for the receipt below it. In this example, an inventory search used one credit.
    ![Receipt reading This used 1 credit](img/ai-credits-receipt.png)
 
-- Looking up information costs 1 credit per action.
+- Asking how to use freeDMS costs 0 credits. If you also ask the assistant to look up or change a record, you pay for those actions.
+- Looking up a record costs 1 credit per action.
 - Creating or changing a record costs 2 credits per action.
-- An answer on its own costs 1 credit. When you pay for actions, the final answer adds no extra charge.
+- An answer on its own, other than help with freeDMS, costs 1 credit. When you pay for actions, the final answer adds no extra charge.
 - AI photo preparation costs 3 credits per successful photo. Drafting a listing description costs 3 credits per vehicle.
+
+You are never charged for a reply that fails, or for one that comes back empty or garbled instead of an answer. Ask again, and only the completed reply counts. The same rule covers answers in the sales chat on your website and drafts of website copy and listing descriptions: a garbled draft is never saved and never charged.
 
 ## Review the dealership balance
 

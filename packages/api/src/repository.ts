@@ -41,15 +41,19 @@ export interface TenantRepository {
   deleteAssistantWaitlist(expectedVersion: number, event: OutboxEvent): Promise<void>;
   latestAssistantCycle(): Promise<AssistantCycle | undefined>;
   assistantCycle(cycleStart: string): Promise<AssistantCycle | undefined>;
-  saveAssistantCycle(record: AssistantCycle, expectedVersion: number): Promise<void>;
+  saveAssistantCycle(record: AssistantCycle, expectedVersion: number, previous?: AssistantCycle): Promise<void>;
   /** Atomically publish a completed turn and advance the cycle version; stale snapshots fail closed. */
   commitAssistantLedger(entries: AssistantLedgerEntry[], cycle: AssistantCycle, planVersion: number, legacyRefund?: boolean): Promise<void>;
   appendAssistantLedger(entry: AssistantLedgerEntry, failedConfirmation?: boolean): Promise<void>;
-  pendingAssistantReservations(): Promise<AssistantLedgerEntry[]>;
+  /** Advance one page of pre-category refund discovery, retaining unfinished cycles. */
+  advanceAssistantRecovery(current: string, previous: string[]): Promise<void>;
+  /** Earliest eligible pointers, up to ASSISTANT_RECOVERY_LIMIT across both kinds. */
+  dueAssistantRecovery(now: Date): Promise<PendingAssistantRefund[]>;
+  pendingAssistantReservations(id?: string): Promise<AssistantLedgerEntry[]>;
   confirmAssistantDelivery(id: string): Promise<void>;
   clearAssistantReservation(id: string): Promise<void>;
   importPendingAssistantRefund(marker: PendingAssistantRefund): Promise<boolean>;
-  pendingAssistantRefunds(): Promise<PendingAssistantRefund[]>;
+  pendingAssistantRefunds(id?: string): Promise<PendingAssistantRefund[]>;
   assistantBalances(cycle: AssistantCycle): Promise<import('./assistant-settlement.js').AssistantBalances>;
   /** Singleton entries and the first entry of an immutable turn batch are keyed by id. */
   assistantLedgerEntry(start: string, id: string): Promise<AssistantLedgerEntry | undefined>;
@@ -235,8 +239,11 @@ export function migrationItemCount(records: MigrationRecord[], guards: number) {
     } else {
       if (record.kind === 'lead' || record.kind === 'customer') leadEpoch = 1;
       if (record.kind === 'customer') projections.add(record.id);
-      if (record.kind === 'deal' && record.status === 'sold') projections.add(record.customerId);
-      if (record.kind === 'lead' || (record.kind === 'deal' && record.status === 'sold')) indexRows++;
+      if (record.kind === 'deal' && record.status === 'sold') {
+        projections.add(record.customerId);
+        indexRows += 2; // Tenant sold pointer and per-customer sale detail.
+      }
+      if (record.kind === 'lead') indexRows++;
     }
   }
   return 4 + 2 * records.length + guards + groups.size + indexRows + leadEpoch + projections.size;
@@ -571,7 +578,7 @@ export function assertAssistantLedger(tenantId: string, record: AssistantLedgerE
   assertScope(tenantId, record);
   if (record.action === 'website-chat-answer-delivered' &&
       (record.actionClass !== 'usage' || !record.id.endsWith('-delivered'))) throw new Error('Invalid assistant delivery');
-  const prices = {read: 1, write: 2, photo: 3, answer: 1, usage: 0};
+  const prices = {help: 0, read: 1, write: 2, photo: 3, answer: 1, usage: 0};
   const validCredits = record.actionClass === 'refund'
     ? Number.isSafeInteger(record.credits) && record.credits < 0
     : prices[record.actionClass] === record.credits;

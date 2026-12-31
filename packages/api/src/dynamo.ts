@@ -1,10 +1,12 @@
+import { dueKey, legacyStep, ASSISTANT_RECOVERY_LIMIT, type LegacyProgress } from './assistant-recovery.js';
+import type { PendingAssistantRefund } from './repository.js';
 import { createHash } from 'node:crypto';
 import { equityMining, soldCandidate, type EquityPointerKind, type EquityCustomer, type EquityDeal, type SoldCandidate } from './equity-mining.js';
 import { assembleFeedRun, splitFeedRun, type FeedDestinationSnapshot } from './feed-snapshot.js';
 import type { MigrationImport, MigrationHistory } from '@freedms/shared';
 import { type PublicSearchRef, PUBLIC_SEARCH_MAX_RESULTS, publicSearchLimit, compareStock, publicSearch, assertMigrationCommit, migrationItemCount, migrationHistoryEntry } from './repository.js';
 import { WEBHOOK_DRAIN_PAGE_SIZE, webhookCandidates, type WebhookDrainScope } from './repository.js';
-import { addSpending, emptySpending, remainingCredits, settleAssistantEntries, type AssistantSpending } from './assistant-settlement.js';
+import { addSpending, debitAssistantCarry, emptySpending, remainingCredits, settleAssistantEntries, type AssistantSpending } from './assistant-settlement.js';
 import type { AssistantPlan, AssistantCycle, AssistantLedgerEntry, AssistantWaitlistEntry } from '@freedms/shared';
 import type { McpRegistration } from './mcp/registration.js';
 import type { McpGrant, Idea } from '@freedms/shared';
@@ -23,7 +25,7 @@ import { ApiError, conflict, requireId, requireCycleStart } from './errors.js';
 export const ASSISTANT_BACKFILL_ROWS = 32;
 type LedgerRow = AssistantLedgerEntry | {entries: AssistantLedgerEntry[]};
 const ledgerEntries = (row: LedgerRow) => 'entries' in row ? row.entries : [row];
-type SpendingProjection = {version: number; spent: AssistantSpending; ready: boolean; cursor?: string};
+type SpendingProjection = {version: number; cycleVersion?: number; spent: AssistantSpending; ready: boolean; cursor?: string};
 
 type Status = Vehicle['status'];
 const projectionPrefix = 'EQUITY-PROJECTION#';
@@ -33,16 +35,32 @@ const projectionKey = (id: string) => projectionPrefix + (requireId(id) === 'rea
 const equityMarker = 'EQUITY-INDEX#ready';
 const soldPrefix = 'EQUITY-SOLD#';
 const indexPageSize = 100;
+// At most eight transactional attempts per foreground step, leaving capacity
+// for the request itself. Limit the query so Dynamo supplies the exact resume
+// key even for projected rows. The operator still drains full source pages.
+export const FOREGROUND_BACKFILL_BUDGET = 8;
+const reconAttempts = 3;
+// Beyond 16 customers, page through each activity kind once to avoid a
+// separate round trip for every customer, including those with no activity.
+const equityPointerThreshold = 16;
+// Dynamo's sort key preserves EQUITY-SOLD# dealId order for declined-work ties.
+const salePrefix = (id: string) => `EQUITY-PROJECTION-SALE#${requireId(id)}#`;
 const searchMarker = 'PUBLIC-SEARCH-INDEX#ready';
 const searchPrefix = 'PUBLIC-SEARCH#';
-// A ready search reads two metadata items, at most one item per bucket,
-// and only the winning vehicles. Sparse matches can require every bucket.
+// Base ready budget before splits: two metadata reads, roots and winners.
+// Each child adds one item. Sparse matches can require the entire index.
 export const PUBLIC_SEARCH_BUCKETS = 64;
 export const PUBLIC_SEARCH_READ_BUDGET = 2 + PUBLIC_SEARCH_BUCKETS + PUBLIC_SEARCH_MAX_RESULTS;
+// Cap the full UTF-8 JSON item at 64 KiB, leaving ample room under
+// Dynamo's 400 KiB limit and bounding the cost of a leaf rewrite.
+export const PUBLIC_SEARCH_ITEM_BYTES = 64 * 1024;
+const itemBytes = (item: unknown) => Buffer.byteLength(JSON.stringify(item));
+const searchOrder = (id: string) => createHash('sha256').update(id).digest('hex');
 const searchKey = (id: string) => searchPrefix + (createHash('sha256').update(id).digest()[0] % PUBLIC_SEARCH_BUCKETS);
 const searchRef = ({id, stockNumber, vin, year, make, model, trim}: Vehicle): PublicSearchRef =>
   ({id, stockNumber, vin, year, make, model, trim});
-type SearchBucket = {version: number; refs: PublicSearchRef[]};
+type SearchBucket = {version: number; refs: PublicSearchRef[]; separators?: string[]};
+type SearchChanges = Map<string, PublicSearchRef | undefined>;
 const lookupMarker = 'VEHICLE-LOOKUP-INDEX#ready';
 // Ready reads check the marker and the current import, then query only exact matches.
 export const VEHICLE_LOOKUP_METADATA_READS = 2;
@@ -54,7 +72,9 @@ const lookupPuts = (TableName: string, PK: string, v: LookupRef) => lookupKeys(v
   ({Put: {TableName, Item: {PK, SK, data: {id: v.id}}}}));
 type MigrationEpoch = {version: number; search?: PublicSearchRef[]; lookup?: LookupRef[]};
 type IndexMarker = typeof lookupMarker | typeof searchMarker | typeof equityMarker | typeof projectionMarker | typeof statusMarker | typeof reconMarker;
-type IndexCursor = {phase: number; key?: Record<string, unknown>};
+type StagedSales = {customerId: string; version: number; offset: number};
+type IndexCursor = {phase: number; key?: Record<string, unknown>; staged?: StagedSales};
+type ProjectionBudget = {remaining: number; staged?: StagedSales};
 const dealFields: (keyof EquityDeal)[] = ['id', 'tenantId', 'version', 'status', 'customerId', 'leadId', 'vehicleId', 'updatedAt', 'history'];
 const projectionPhases = ['customer', 'deal'] as const;
 type ProjectionSource = (EquityCustomer & {kind: 'customer'; version: number}) | (EquityDeal & {kind: 'deal'});
@@ -62,7 +82,7 @@ type ProjectedSale = Omit<SoldCandidate, 'customerId'> & {dealId: string};
 interface EquityProjection {
   version: number;
   customer: EquityCustomer;
-  sold: ProjectedSale[];
+  sold?: ProjectedSale[]; // Read-only compatibility with embedded histories.
   soldCount: number;
   latestSaleDate: string | null;
   oldestSaleDate: string | null;
@@ -104,8 +124,15 @@ export class DynamoRepositories implements RepositoryFactory {
   private leadPageCache = new Map<string, LeadPage>();
   // Opt in at hosted entrypoints; legacy repository consumers retain their row layout.
   constructor(private table: string, private client = DynamoDBDocumentClient.from(new DynamoDBClient({})), private subjectBindings = false) {}
+  // Cumulative projection costs for this repository instance. Capacity for
+  // atomic writes includes the vehicle, event and other transaction members.
+  readonly searchCosts = {
+    query: {items: 0, bytes: 0, capacity: 0},
+    get: {items: 0, bytes: 0, capacity: 0},
+    write: {items: 0, bytes: 0, transactionCapacity: 0}
+  };
   private backfills = new Map<string, Promise<boolean | 'built'>>();
-  private sourcePage(PK: string, prefix: string, cursor?: Record<string, unknown>, fields: string[] = []) {
+  private sourcePage(PK: string, prefix: string, cursor?: Record<string, unknown>, fields: string[] = [], limit = indexPageSize) {
     const names: Record<string, string> = {'#data': 'data'};
     const projection = fields.map((field, i) => {
       names[`#field${i}`] = field;
@@ -115,17 +142,26 @@ export class DynamoRepositories implements RepositoryFactory {
       KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
       ExpressionAttributeValues: {':pk': PK, ':prefix': prefix},
       ...(projection ? {ProjectionExpression: projection, ExpressionAttributeNames: names} : {}),
-      Limit: indexPageSize, ConsistentRead: true, ExclusiveStartKey: cursor}));
+      ...(prefix === searchPrefix ? {ReturnConsumedCapacity: 'TOTAL'} : {}),
+      Limit: limit, ConsistentRead: true, ExclusiveStartKey: cursor}));
   }
   private async *indexRows<T>(PK: string, prefix: string, fields: (keyof T & string)[] = []) {
     let cursor: Record<string, unknown> | undefined;
     do {
       const page = await this.sourcePage(PK, prefix, cursor, fields);
+      if (prefix === searchPrefix) {
+        const cost = this.searchCosts.query;
+        cost.capacity += page.ConsumedCapacity?.CapacityUnits ?? 0;
+        for (const item of page.Items ?? []) {
+          cost.items++;
+          cost.bytes += itemBytes(item);
+        }
+      }
       for (const item of page.Items ?? []) yield {SK: item.SK as string, data: item.data as T};
       cursor = page.LastEvaluatedKey;
     } while (cursor);
   }
-  // Share only the current step, even when the operator is draining all pages.
+  // Foreground callers never wait on a full operator page.
   private indexReady(tenantId: string, PK: string, marker: IndexMarker) {
     const id = PK + '/' + marker;
     let pending = this.backfills.get(id);
@@ -135,7 +171,7 @@ export class DynamoRepositories implements RepositoryFactory {
     }
     return pending;
   }
-  private async advanceIndex(tenantId: string, PK: string, marker: IndexMarker) {
+  private async advanceIndex(tenantId: string, PK: string, marker: IndexMarker, limit = FOREGROUND_BACKFILL_BUDGET) {
     const TableName = this.table;
     const ready = await this.client.send(new GetCommand({TableName, Key: {PK, SK: marker}, ConsistentRead: true}));
     if (ready.Item?.data) return true;
@@ -147,23 +183,33 @@ export class DynamoRepositories implements RepositoryFactory {
     // A terminal cursor lets another runtime finish publishing the marker
     // after a crash, without replaying a page or allowing a stale writer to win.
     if (expected !== 'done') {
-      const {phase, key}: IndexCursor = expected === undefined ? {phase: 0} : JSON.parse(expected);
+      const {phase, key, staged}: IndexCursor = expected === undefined ? {phase: 0} : JSON.parse(expected);
       const phases = marker === equityMarker ? equityPhases : marker === projectionMarker ? projectionPhases : undefined;
       const kind = phases?.[phase];
       const prefix = kind ? kind.toUpperCase() + '#' : 'VEHICLE#';
       const fields = kind === 'customer' ? ['id', 'tenantId', 'version', 'name', 'consent']
         : kind === 'deal' ? dealFields : kind ? ['id', 'tenantId', 'version', 'customerId'] : [];
-      const page = await this.sourcePage(PK, prefix, key, fields);
+      // Reserve all possible retries for each recon row.
+      const size = marker === reconMarker ? Math.floor(limit / reconAttempts) : limit;
+      const page = await this.sourcePage(PK, prefix, key, fields, size);
+      const budget: ProjectionBudget = {remaining: limit, staged};
+      let previousKey = key;
       for (const {SK, data, availableGroup} of page.Items ?? []) {
         assertScope(tenantId, data);
-        if (marker === projectionMarker) await this.backfillProjection(tenantId, PK, {...data, kind});
-        else if (kind && kind !== 'customer') await this.backfillEquityRow(PK, {...data, kind});
+        if (marker === projectionMarker) {
+          if (!budget.remaining || !await this.backfillProjection(tenantId, PK, {...data, kind}, budget)) {
+            await this.writeCursor(Key, expected, JSON.stringify({phase, key: previousKey, staged: budget.staged}));
+            return false;
+          }
+          previousKey = {PK, SK: prefix + data.id};
+          budget.staged = undefined;
+        } else if (kind && kind !== 'customer') await this.backfillEquityRow(PK, {...data, kind});
         else if (marker === lookupMarker) {
           if (!await this.backfillVehicleRefs(PK, SK, data, lookupPuts(TableName, PK, data))) return false;
         } else if (marker === searchMarker) {
           if (data.status === 'available') {
-            const put = await this.searchPut(PK, searchKey(data.id), new Map([[data.id, searchRef(data)]]));
-            if (!await this.backfillVehicleRefs(PK, SK, data, [put])) return false;
+            const puts = await this.searchPuts(PK, searchKey(data.id), new Map([[data.id, searchRef(data)]]));
+            if (!await this.backfillVehicleRefs(PK, SK, data, puts)) return false;
           }
         } else if (marker === reconMarker) await this.backfillReconRow(tenantId, PK, data);
         else if (data.status !== 'sold' && !availableGroup) await this.backfillStatusRow(PK, SK, data);
@@ -179,33 +225,94 @@ export class DynamoRepositories implements RepositoryFactory {
   async backfillAvailable(tenantId: string): Promise<void> {
     const PK = `TENANT#${requireId(tenantId)}`;
     for (const marker of [statusMarker, searchMarker] as const) {
-      while (!await this.indexReady(tenantId, PK, marker)) {
+      while (!await this.advanceIndex(tenantId, PK, marker, indexPageSize)) {
         // Operator CLI only. Reload durable progress after each page or lost race.
       }
     }
   }
-  // Each bucket is a stock-ordered run. Hash by immutable id so stock edits
-  // touch one row. The bucket version serializes edits to different vehicles.
-  private async searchPut(PK: string, SK: string, changes: Map<string, PublicSearchRef | undefined>) {
+  // A split permanently replaces a leaf with an immutable routing row.
+  // Children sort after their parent, so a paged query crossing a split
+  // can see duplicate refs (deduped by id), but cannot skip moved refs.
+  private async searchPuts(PK: string, SK: string, changes: SearchChanges): Promise<Transaction> {
     const TableName = this.table;
-    const result = await this.client.send(new GetCommand({TableName, Key: {PK, SK}, ConsistentRead: true}));
+    const result = await this.client.send(new GetCommand({TableName, Key: {PK, SK},
+      ConsistentRead: true, ReturnConsumedCapacity: 'TOTAL'}));
+    const cost = this.searchCosts.get;
+    cost.capacity += result.ConsumedCapacity?.CapacityUnits ?? 0;
+    if (result.Item) {
+      cost.items++;
+      cost.bytes += itemBytes(result.Item);
+    }
     const old = result.Item?.data as SearchBucket | undefined;
+    if (old?.separators) {
+      const groups = new Map<number, SearchChanges>();
+      for (const [id, ref] of changes) {
+        const hash = searchOrder(id);
+        let index = 0;
+        while (index < old.separators.length && hash >= old.separators[index]) index++;
+        if (!groups.has(index)) groups.set(index, new Map());
+        groups.get(index)!.set(id, ref);
+      }
+      return (await Promise.all([...groups].map(([i, group]) => this.searchPuts(PK, SK + '/' + i, group)))).flat();
+    }
+
     const refs = (old?.refs ?? []).filter(ref => !changes.has(ref.id));
     for (const ref of changes.values()) if (ref) refs.push(ref);
-    const data = {version: (old?.version ?? 0) + 1, refs: refs.sort(compareStock)};
-    return {Put: {TableName, Item: {PK, SK, data}, ...(old ? {
-      ConditionExpression: '#d.#v = :v', ExpressionAttributeNames: {'#d': 'data', '#v': 'version'},
-      ExpressionAttributeValues: {':v': old.version}
-    } : {ConditionExpression: 'attribute_not_exists(PK)'})}};
+    const version = (old?.version ?? 0) + 1;
+    const leaf: SearchBucket = {version, refs: refs.sort(compareStock)};
+    const puts: Transaction = [];
+    const add = (key: string, data: SearchBucket) => {
+      const Item = {PK, SK: key, data};
+      if (itemBytes(Item) > PUBLIC_SEARCH_ITEM_BYTES) return false;
+      puts.push({Put: {TableName, Item, ...(key === SK && old ? {
+        ConditionExpression: '#d.#v = :v', ExpressionAttributeNames: {'#d': 'data', '#v': 'version'},
+        ExpressionAttributeValues: {':v': old.version}
+      } : {ConditionExpression: 'attribute_not_exists(PK)'})}});
+      return true;
+    };
+    if (add(SK, leaf)) return puts;
+
+    // Pack by immutable id hash, leaving half a leaf free for growth. A
+    // legacy oversized row may need several children in the same transaction.
+    const ordered = refs.map(ref => ({ref, hash: searchOrder(ref.id)})).sort((a, b) => a.hash < b.hash ? -1 : Number(a.hash > b.hash));
+    const separators: string[] = [];
+    const children: PublicSearchRef[][] = [[]];
+    let bytes = 0;
+    for (const {ref, hash} of ordered) {
+      const size = itemBytes(ref) + 1;
+      if (bytes && bytes + size > PUBLIC_SEARCH_ITEM_BYTES / 2) {
+        separators.push(hash);
+        children.push([]);
+        bytes = 0;
+      }
+      children[children.length - 1].push(ref);
+      bytes += size;
+    }
+    if (!add(SK, {version, refs: [], separators}) ||
+        !children.every((group, i) => add(SK + '/' + i, {version: 1, refs: group.sort(compareStock)}))) {
+      throw new Error('Oversized public search item');
+    }
+    return puts;
+  }
+  private async sendTransaction(items: Transaction) {
+    const projections = items.flatMap(({Put}) => Put?.Item?.SK?.startsWith(searchPrefix) ? [Put.Item] : []);
+    const result = await this.client.send(new TransactWriteCommand({TransactItems: items,
+      ...(projections.length ? {ReturnConsumedCapacity: 'TOTAL'} : {})}));
+    if (projections.length) {
+      const cost = this.searchCosts.write;
+      cost.items += projections.length;
+      for (const item of projections) cost.bytes += itemBytes(item);
+      for (const entry of result?.ConsumedCapacity ?? []) cost.transactionCapacity += entry.CapacityUnits ?? 0;
+    }
   }
   private async backfillVehicleRefs(PK: string, SK: string, vehicle: Vehicle,
     puts: NonNullable<TransactWriteCommandInput['TransactItems']>) {
     try {
-      await this.client.send(new TransactWriteCommand({TransactItems: [
+      await this.sendTransaction([
         {ConditionCheck: {TableName: this.table, Key: {PK, SK}, ConditionExpression: '#d = :vehicle',
           ExpressionAttributeNames: {'#d': 'data'}, ExpressionAttributeValues: {':vehicle': vehicle}}},
         ...puts
-      ]}));
+      ]);
       return true;
     } catch (error) {
       // A concurrent vehicle write maintained its own projection. A bucket
@@ -213,13 +320,13 @@ export class DynamoRepositories implements RepositoryFactory {
       if (!(error instanceof Error && error.name === 'TransactionCanceledException')) throw error;
       const reasons = (error as {CancellationReasons?: {Code?: string}[]}).CancellationReasons;
       if (reasons?.[0]?.Code === 'ConditionalCheckFailed') return true;
-      if (reasons?.[1]?.Code === 'ConditionalCheckFailed' || reasons?.some(r => r.Code === 'TransactionConflict')) return false;
+      if (reasons?.some(r => r.Code === 'ConditionalCheckFailed' || r.Code === 'TransactionConflict')) return false;
       throw error;
     }
   }
   // Fold a batch into one conditional write per affected customer. A stale
   // read of a sibling sale must never overwrite another transaction's change.
-  private async projectionWrites(tenantId: string, PK: string, records: ProjectionSource[], previous: EquityDeal[] = []) {
+  private async projectionWrites(tenantId: string, PK: string, records: ProjectionSource[], previous: EquityDeal[] = [], reserved = 0, backfill?: ProjectionBudget) {
     const changes = new Map<string, {customer?: EquityCustomer; sales: Map<string, ProjectedSale | null>}>();
     const change = (id: string) => {
       if (!changes.has(id)) changes.set(id, {sales: new Map()});
@@ -239,6 +346,7 @@ export class DynamoRepositories implements RepositoryFactory {
       }
     }
     const items: Transaction = [];
+    const legacy: {customerId: string; version: number; guard: Transaction[number]; puts: Transaction}[] = [];
     const TableName = this.table;
     for (const [id, delta] of changes) {
       const Key = {PK, SK: projectionKey(id)};
@@ -249,29 +357,96 @@ export class DynamoRepositories implements RepositoryFactory {
         // Orphan or a legacy customer not yet reached by the customer phase.
         // Serialize before its creation so the subsequent deal phase sees us.
         items.push({ConditionCheck: {TableName, Key, ConditionExpression: 'attribute_not_exists(PK)'}});
+        for (const [dealId, sale] of delta.sales) {
+          if (!sale) items.push({Delete: {TableName, Key: {PK, SK: salePrefix(id) + requireId(dealId)}}});
+        }
         continue;
       }
-      const sold = (current?.sold ?? []).filter(sale => !delta.sales.has(sale.dealId));
-      for (const sale of delta.sales.values()) if (sale) sold.push(sale);
-      // Match EQUITY-SOLD# key order for declined-work ties.
-      sold.sort((a, b) => a.dealId < b.dealId ? -1 : Number(a.dealId > b.dealId));
-      let latestSaleDate: string | null = null, oldestSaleDate: string | null = null;
-      for (const {saleDate} of sold) {
-        if (latestSaleDate === null || saleDate > latestSaleDate) latestSaleDate = saleDate;
-        if (oldestSaleDate === null || saleDate < oldestSaleDate) oldestSaleDate = saleDate;
-      }
-      const data: EquityProjection = {version: (current?.version ?? 0) + 1, customer, sold, soldCount: sold.length, latestSaleDate, oldestSaleDate};
-      items.push({Put: {TableName, Item: {...Key, data}, ...(current ? {
+      const prefix = salePrefix(id);
+      const saleKey = (dealId: string) => ({PK, SK: prefix + requireId(dealId)});
+      const condition = current ? {
         ConditionExpression: '#d.#v = :v', ExpressionAttributeNames: {'#d': 'data', '#v': 'version'},
         ExpressionAttributeValues: {':v': current.version}
-      } : {ConditionExpression: 'attribute_not_exists(PK)'})}});
+      } : {ConditionExpression: 'attribute_not_exists(PK)'};
+      const data: EquityProjection = {version: (current?.version ?? 0) + 1, customer,
+        soldCount: current?.soldCount ?? 0, latestSaleDate: current?.latestSaleDate ?? null,
+        oldestSaleDate: current?.oldestSaleDate ?? null};
+      items.push({Put: {TableName, Item: {...Key, data}, ...condition}});
+      const include = ({saleDate}: Pick<ProjectedSale, 'saleDate'>) => {
+        data.soldCount++;
+        if (data.latestSaleDate === null || saleDate > data.latestSaleDate) data.latestSaleDate = saleDate;
+        if (data.oldestSaleDate === null || saleDate < data.oldestSaleDate) data.oldestSaleDate = saleDate;
+      };
+      if (current?.sold) {
+        const siblings = current.sold.filter(sale => !delta.sales.has(sale.dealId));
+        data.soldCount = 0;
+        data.latestSaleDate = data.oldestSaleDate = null;
+        for (const sale of siblings) include(sale);
+        legacy.push({customerId: id, version: current.version, guard: {ConditionCheck: {TableName, Key, ...condition}},
+          puts: siblings.map(sale => ({Put: {TableName, Item: {...saleKey(sale.dealId), data: sale}}}))});
+      } else if (data.soldCount) {
+        // Inserts need no sibling reads. An update or replay may replace a
+        // previously counted sale, even during a partially completed backfill.
+        for (const [dealId, sale] of delta.sales) {
+          if (!backfill && sale && !previous.some(d => d.id === dealId && d.customerId === id && d.status === 'sold')) continue;
+          const old = (await this.client.send(new GetCommand({TableName, Key: saleKey(dealId), ConsistentRead: true}))).Item?.data as ProjectedSale | undefined;
+          if (!old) continue;
+          data.soldCount--;
+          if (!data.soldCount) {
+            data.latestSaleDate = data.oldestSaleDate = null;
+            break;
+          }
+          if (old.saleDate !== sale?.saleDate && (old.saleDate === data.latestSaleDate || old.saleDate === data.oldestSaleDate)) {
+            // Only losing an extreme requires visiting unaffected siblings.
+            data.soldCount = 0;
+            data.latestSaleDate = data.oldestSaleDate = null;
+            for await (const {data: sibling} of this.indexRows<ProjectedSale>(PK, prefix, ['dealId', 'saleDate'])) {
+              if (!delta.sales.has(sibling.dealId)) include(sibling);
+            }
+            break;
+          }
+        }
+      }
+      for (const [dealId, sale] of delta.sales) {
+        if (sale) include(sale);
+        items.push(sale ? {Put: {TableName, Item: {...saleKey(dealId), data: sale}}}
+          : {Delete: {TableName, Key: saleKey(dealId)}});
+      }
+    }
+    for (const {customerId, version, guard, puts} of legacy) {
+      if (reserved + items.length + puts.length <= 100) {
+        items.push(...puts);
+        continue;
+      }
+      // Stage unchanged siblings only when they cannot fit in the caller's
+      // transaction. Every page checks the same version. A failed page is
+      // invisible and retryable since readers prefer the embedded history
+      // until the final summary switch commits with all actual changes.
+      // A legacy customer can span several transactions. Resume only under
+      // the same summary guard, leaving the source cursor before this row.
+      const staged = backfill?.staged;
+      const start = staged?.customerId === customerId && staged.version === version ? staged.offset : 0;
+      for (let offset = start; offset < puts.length; offset += 99) {
+        try {
+          await this.client.send(new TransactWriteCommand({TransactItems: [guard, ...puts.slice(offset, offset + 99)]}));
+          if (backfill && --backfill.remaining === 0) {
+            backfill.staged = {customerId, version, offset: offset + 99};
+            return [];
+          }
+        } catch (error) {
+          if (error instanceof Error && error.name === 'TransactionCanceledException') throw conflict();
+          throw error;
+        }
+      }
     }
     return items;
   }
-  private async backfillProjection(tenantId: string, PK: string, record: ProjectionSource) {
-    if (record.kind === 'deal' && record.status !== 'sold') return;
-    const writes = await this.projectionWrites(tenantId, PK, [record]);
-    if (!writes[0].Put) return; // customer phase complete, orphan deal
+  private async backfillProjection(tenantId: string, PK: string, record: ProjectionSource, budget: ProjectionBudget) {
+    if (record.kind === 'deal' && record.status !== 'sold') return true;
+    const writes = await this.projectionWrites(tenantId, PK, [record], [], 1, budget);
+    if (!writes.length) return false;
+    if (!writes[0].Put) return true; // customer phase complete, orphan deal
+    budget.remaining--;
     try {
       await this.client.send(new TransactWriteCommand({TransactItems: [
         {ConditionCheck: {TableName: this.table, Key: {PK, SK: record.kind.toUpperCase() + '#' + record.id},
@@ -284,6 +459,7 @@ export class DynamoRepositories implements RepositoryFactory {
       if (!(error instanceof Error && error.name === 'TransactionCanceledException' &&
         (error as {CancellationReasons?: {Code?: string}[]}).CancellationReasons?.[0]?.Code === 'ConditionalCheckFailed')) throw error;
     }
+    return true;
   }
   private async *projectionRows(PK: string) {
     // Exclude the marker itself from evaluated rows. IDs use [a-zA-Z0-9_-],
@@ -322,7 +498,7 @@ export class DynamoRepositories implements RepositoryFactory {
     // completion — but a version bump that keeps readyAt (a sale, say)
     // must not lose the row either: re-read and retry against the
     // current record before giving up on this vehicle.
-    for (let attempt = 0; attempt < 3 && data.readyAt; attempt++) {
+    for (let attempt = 0; attempt < reconAttempts && data.readyAt; attempt++) {
       try {
         await this.client.send(new TransactWriteCommand({TransactItems: [
           {ConditionCheck: {TableName: this.table, Key: {PK, SK: `VEHICLE#${requireId(data.id)}`},
@@ -334,7 +510,7 @@ export class DynamoRepositories implements RepositoryFactory {
       } catch (error) {
         if (!(error instanceof Error && error.name === 'TransactionCanceledException' &&
           (error as {CancellationReasons?: {Code?: string}[]}).CancellationReasons?.[0]?.Code === 'ConditionalCheckFailed')) throw error;
-        if (attempt === 2) break;
+        if (attempt + 1 === reconAttempts) break;
         const fresh = await this.client.send(new GetCommand({TableName: this.table,
           Key: {PK, SK: `VEHICLE#${requireId(data.id)}`}, ConsistentRead: true}));
         if (!fresh.Item?.data) break;
@@ -602,6 +778,7 @@ export class DynamoRepositories implements RepositoryFactory {
       const unique = [...new Set(statuses)];
       const migrating = unique.some(status => status !== 'sold') && !await this.indexReady(tenantId, PK, statusMarker);
       const groups = new Map<string, string>();
+      // Unbounded until ready. Any vehicle can affect list membership and import ordering.
       const source = migrating ? await history({status: unique.length === 1 ? unique[0] : undefined}, groups) : undefined;
       const rows = new Map<string, Vehicle>();
       for (const status of unique) {
@@ -637,22 +814,28 @@ export class DynamoRepositories implements RepositoryFactory {
         await transfer(lookup.flatMap(v => lookupPuts(this.table, PK, v)), rest);
       }
       if (!epoch.search) return;
-      const buckets = new Map<string, Map<string, PublicSearchRef>>();
-      for (const ref of epoch.search) {
-        const sk = searchKey(ref.id);
-        if (!buckets.has(sk)) buckets.set(sk, new Map());
-        buckets.get(sk)!.set(ref.id, ref);
-      }
-      // Eight 400 KiB items plus the epoch fit below the 4 MiB limit.
-      while (buckets.size) {
-        const batch = [...buckets].slice(0, 8);
-        const puts = await Promise.all(batch.map(([sk, changes]) => this.searchPut(PK, sk, changes)));
-        for (const [sk] of batch) buckets.delete(sk);
-        const remaining = epoch.search.filter(ref => buckets.has(searchKey(ref.id)));
+      // Limit by refs, since one root can now touch many leaves. Keep
+      // changes to each leaf together and reserve a slot for the epoch.
+      let remaining = epoch.search;
+      let limit = 8;
+      while (remaining.length) {
+        const buckets = new Map<string, SearchChanges>();
+        for (const ref of remaining.slice(0, limit)) {
+          const sk = searchKey(ref.id);
+          if (!buckets.has(sk)) buckets.set(sk, new Map());
+          buckets.get(sk)!.set(ref.id, ref);
+        }
+        const puts = (await Promise.all([...buckets].map(([sk, changes]) => this.searchPuts(PK, sk, changes)))).flat();
+        // Multiple oversized legacy roots can split in the same batch.
+        if (limit > 1 && (puts.length > 99 || puts.reduce((n, p) => n + itemBytes(p.Put!.Item), 0) > 3 * 1024 * 1024)) {
+          limit /= 2;
+          continue;
+        }
+        remaining = remaining.slice(limit);
         await transfer(puts, {version: epoch.version, ...(remaining.length ? {search: remaining} : {})});
       }
     };
-    const searchChange = (id: string, next?: Vehicle) => this.searchPut(PK, searchKey(id),
+    const searchChange = (id: string, next?: Vehicle) => this.searchPuts(PK, searchKey(id),
       new Map([[id, next?.status === 'available' ? searchRef(next) : undefined]]));
     const indexChange = async (id: string, expectedVersion: number, next?: Vehicle) => {
       const old = (await this.client.send(new GetCommand({TableName: this.table,
@@ -665,7 +848,7 @@ export class DynamoRepositories implements RepositoryFactory {
       // Refresh unchanged keys too in case a concurrent backfill loses its condition.
       if (next) changes.push(...lookupPuts(this.table, PK, next));
       if (old.data.status === 'available' || next?.status === 'available') {
-        changes.push(await searchChange(id, next));
+        changes.push(...await searchChange(id, next));
       }
       if (old.data.readyAt && old.data.readyAt !== next?.readyAt) changes.push(remove(reconKey(old.data.readyAt, id)));
       // Put on every write of a ready vehicle, not only on a date change: if
@@ -704,8 +887,8 @@ export class DynamoRepositories implements RepositoryFactory {
       ConditionExpression: 'attribute_not_exists(PK) OR #d.#t = :tenant',
       ExpressionAttributeNames: {'#d': 'data', '#t': 'tenantId'}, ExpressionAttributeValues: {':tenant': tenantId}}});
     const eventPut = (event: OutboxEvent) => { assertScope(tenantId, event); return put(`EVENT#${event.id}`, event); };
-    const transact = async (items: TransactWriteCommandInput['TransactItems']) => {
-      try { await this.client.send(new TransactWriteCommand({TransactItems: items})); }
+    const transact = async (items: Transaction) => {
+      try { await this.sendTransaction(items); }
       catch (error) {
         // A concurrent write to the same item (TransactionConflict) is the
         // same client-visible outcome as a failed version condition: the
@@ -716,9 +899,20 @@ export class DynamoRepositories implements RepositoryFactory {
       }
     };
     const spendingKey = (start: string) => `ASSISTANTBALANCE#${requireCycleStart(start)}`;
-    const spendingPut = (start: string, spent: AssistantSpending, expected: number, cursor?: string) =>
-      put(spendingKey(start), {version: expected + 1, spent, ready: !cursor, ...(cursor ? {cursor} : {})},
+    const spendingPut = (start: string, spent: AssistantSpending, expected: number, cycleVersion: number, cursor?: string) =>
+      put(spendingKey(start), {version: expected + 1, cycleVersion, spent, ready: !cursor, ...(cursor ? {cursor} : {})},
         expected ? '#d.#v = :v' : 'attribute_not_exists(PK)', expected || undefined);
+    const cycleCheck = (start: string, version: number) => ({ConditionCheck: {TableName: this.table,
+      Key: key(`ASSISTANTCYCLE#${requireCycleStart(start)}`), ConditionExpression: '#d.#v = :v',
+      ExpressionAttributeNames: {'#d': 'data', '#v': 'version'}, ExpressionAttributeValues: {':v': version}}});
+    // Grant changes preserve spending. Only advance a checkpoint that was valid
+    // before the change, or we could bless an older writer's missed debit.
+    const cycleSpending = async (cycle: AssistantCycle) => {
+      if (cycle.version === 1) return [spendingPut(cycle.id, emptySpending, 0, cycle.version)];
+      const old = await get<SpendingProjection>(spendingKey(cycle.id));
+      return old?.cycleVersion === cycle.version - 1
+        ? [spendingPut(cycle.id, old.spent, old.version, cycle.version, old.cursor)] : [];
+    };
     const spendingPage = async (start: string, spent: AssistantSpending, cursor?: string) => {
       const result = await this.client.send(new QueryCommand({TableName: this.table,
         KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
@@ -730,23 +924,29 @@ export class DynamoRepositories implements RepositoryFactory {
     const spending = async (start: string) => {
       for (let attempt = 0; ; attempt++) {
         const old = await get<SpendingProjection>(spendingKey(start));
-        if (old?.ready) return old;
-        const expected = old?.version ?? 0;
-        const page = await spendingPage(start, old?.spent ?? emptySpending, old?.cursor);
-        // Advance one durable page. All monetary writes fence this same version,
-        // so inserts on either side of the cursor cannot slip past a checkpoint.
+        // Pre-#333 settlements advance the cycle without touching the projection.
+        // A missing or stale generation invalidates even a partial prefix.
+        const cycle = await get<AssistantCycle>(`ASSISTANTCYCLE#${start}`);
+        if (!cycle) throw conflict();
+        const cycleVersion = cycle.version;
+        const valid = old?.cycleVersion === cycleVersion ? old : undefined;
+        if (valid?.ready) return {spent: valid.spent, version: valid.version, cycleVersion, cycle};
+        // An exact first answer needs every unknown row. Persist each page
+        // before continuing: for a stable generation, N remaining rows cost
+        // N reads total across calls, with at most ASSISTANT_BACKFILL_ROWS in
+        // memory. A conflict retries from the winning fenced checkpoint.
+        let version = old?.version ?? 0, spent = valid?.spent ?? emptySpending, cursor = valid?.cursor;
         try {
-          await transact([spendingPut(start, page.spent, expected, page.cursor)]);
+          do {
+            ({spent, cursor} = await spendingPage(start, spent, cursor));
+            await transact([cycleCheck(start, cycleVersion), spendingPut(start, spent, version, cycleVersion, cursor)]);
+            version++;
+          } while (cursor);
+          return {spent, version, cycleVersion, cycle};
         } catch (error) {
           if (error instanceof ApiError && error.code === 'CONFLICT' && attempt < 4) continue;
           throw error;
         }
-        // Until ready, exact answers require the unprojected suffix. Stream it
-        // without retaining ledger rows. A writer can publish the complete sum
-        // with its new entries only if the checkpoint still has this version.
-        let tail = page;
-        while (tail.cursor) tail = await spendingPage(start, tail.spent, tail.cursor);
-        return {spent: tail.spent, version: expected + 1};
       }
     };
     // Only the current minute counts. Keep it an extra hour for late writes
@@ -805,7 +1005,85 @@ export class DynamoRepositories implements RepositoryFactory {
       const [users, members] = await Promise.all([listRows<User>('USER#'), listRows<Membership>('MEMBER#')]);
       return members.map(membership => ({membership, user: users.find(u => u.id === membership.userId)!}));
     };
-    return {
+    const latestAssistantCycle = async () => {
+      const result = await this.client.send(new QueryCommand({TableName: this.table,
+        KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
+        ExpressionAttributeValues: {':pk': PK, ':prefix': 'ASSISTANTCYCLE#'}, ConsistentRead: true, ScanIndexForward: false, Limit: 1}));
+      return result.Items?.[0]?.data as AssistantCycle | undefined;
+    };
+    const duePrefix = 'ASSISTANTDUE#';
+    const recoveryPage = async <T>(prefix: string, cursor?: string, limit = ASSISTANT_RECOVERY_LIMIT) => {
+      const result = await this.client.send(new QueryCommand({TableName: this.table,
+        KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
+        ExpressionAttributeValues: {':pk': PK, ':prefix': prefix}, ConsistentRead: true, Limit: limit,
+        ...(cursor && {ExclusiveStartKey: key(cursor)})}));
+      return {items: (result.Items ?? []) as {SK: string; data: T}[], next: result.LastEvaluatedKey?.SK as string | undefined};
+    };
+    const removeDue = async (pointer: string, required = false) => {
+      const row = await get<AssistantLedgerEntry>(pointer);
+      // A late marker cannot be consumed unless we also know its index key.
+      if (!row && required) throw conflict();
+      return row ? [remove(duePrefix + dueKey(row))] : [];
+    };
+    const pending = async (prefix: string, id?: string) => {
+      if (id === undefined) return listRows<PendingAssistantRefund>(prefix);
+      const row = await get<PendingAssistantRefund>(prefix + requireId(id));
+      return row ? [row] : [];
+    };
+    // Old pointers sort by random id. Walk each prefix once, checking the
+    // authoritative pointer in the same transaction so delivery or settlement
+    // cannot leave a resurrected index entry behind.
+    const indexPointers = async (prefix: string) => {
+      const checkpoint = 'ASSISTANTINDEX#' + prefix;
+      const state = await get<{version: number; cursor?: string; migrating?: boolean; done?: boolean}>(checkpoint);
+      if (state?.done) return true;
+      const {items, next} = await recoveryPage<PendingAssistantRefund>(prefix, state?.cursor);
+      const changes: NonNullable<TransactWriteCommandInput['TransactItems']> = [];
+      for (const {SK, data} of items) {
+        const index = duePrefix + dueKey(data);
+        if (!await get(index)) changes.push(
+          {ConditionCheck: {TableName: this.table, Key: key(SK), ConditionExpression: 'attribute_exists(PK)'}},
+          put(index, data));
+      }
+      // Do not pay in random id order while older unindexed turns may
+      // remain on another page. New writers already maintain the index.
+      const migrating = state?.migrating || changes.length > 0;
+      await transact([...changes, put(checkpoint, {version: (state?.version ?? 0) + 1, ...(next ? {cursor: next, migrating} : {done: true})},
+        state ? '#d.#v = :v' : 'attribute_not_exists(PK)', state?.version)]);
+      return !next || !migrating;
+    };
+    const advanceLegacy = async (current: string, starts: string[]) => {
+      // Keep unfinished cycles discoverable even after a skipped-month
+      // rollover. A completed migration needs only a point read thereafter.
+      const jobs = 'ASSISTANTLEGACYJOB#';
+      for (const start of [...starts, current].sort()) {
+        const status = 'ASSISTANTLEGACY#' + requireCycleStart(start);
+        if (!await get(status)) await transact([put(status, {version: 1}), put(jobs + start, {start})]);
+      }
+      const {items} = await recoveryPage<{start: string}>(jobs, undefined, 3);
+      for (const {SK, data: {start}} of items) {
+        const status = 'ASSISTANTLEGACY#' + start;
+        const state = await get<LegacyProgress>(status);
+        if (!state || state.done) continue;
+        const cycle = await repository.assistantCycle(start);
+        const progress = cycle ? await legacyStep(state, cycle.allotmentCredits, async cursor => {
+          const {items, next} = await recoveryPage<LedgerRow>('ASSISTANTLEDGER#' + start + '#', cursor);
+          return {rows: items.flatMap(item => ledgerEntries(item.data)), next};
+        }, id => repository.assistantLedgerEntry(start, id), async marker => {
+          const refundId = marker.id.slice(0, -'-pending'.length);
+          if (current !== start && await repository.assistantLedgerEntry(current, refundId)) return false;
+          if (await repository.importPendingAssistantRefund(marker)) return true;
+          // A transaction conflict alone does not prove another worker paid.
+          // Keep the checkpoint until a durable payment can be established.
+          if (!await get('ASSISTANTREFUNDED#' + refundId) && !await repository.assistantLedgerEntry(start, refundId)) throw conflict();
+          return false;
+        })
+          : {version: state.version + 1, done: true};
+        await transact([put(status, progress, '#d.#v = :v', state.version), ...(progress.done ? [remove(SK)] : [])]);
+        if (cycle) break; // One physical ledger page across all scheduled cycles.
+      }
+    };
+    const repository: TenantRepository = {
       webhookDispatchScope: {owner: this, tenantId},
       acceptInvite: async (invite, user, now, attribution) => {
         // Read the guard before the profile: competing acceptances cannot move the first stamp.
@@ -883,12 +1161,11 @@ export class DynamoRepositories implements RepositoryFactory {
         assertAssistantPlan(tenantId, plan, plan.version - 1, event);
         if (cycle) assertAssistantCycle(tenantId, cycle, cycle.version - 1);
         await transact([
-          ...(previousCycle ? [{ConditionCheck: {TableName: this.table, Key: key(`ASSISTANTCYCLE#${requireCycleStart(previousCycle.id)}`),
-            ConditionExpression: '#d.#v = :v', ExpressionAttributeNames: {'#d': 'data', '#v': 'version'}, ExpressionAttributeValues: {':v': previousCycle.version}}}] : []),
+          ...(previousCycle ? [cycleCheck(previousCycle.id, previousCycle.version)] : []),
           put(`STRIPERECEIPT#${requireId(eventId)}`, {tenantId}),
           ...(paymentId ? [put(`STRIPERECEIPT#${requireId(paymentId)}`, {tenantId})] : []),
           put('ASSISTANTPLAN', plan, plan.version > 1 ? '#d.#v = :v' : 'attribute_not_exists(PK)', plan.version > 1 ? plan.version - 1 : undefined),
-          ...(cycle?.version === 1 ? [spendingPut(cycle.id, emptySpending, 0)] : []),
+          ...(cycle ? await cycleSpending(cycle) : []),
           ...(cycle ? [put(`ASSISTANTCYCLE#${requireCycleStart(cycle.id)}`, cycle, cycle.version > 1 ? '#d.#v = :v' : 'attribute_not_exists(PK)', cycle.version > 1 ? cycle.version - 1 : undefined)] : []), eventPut(event)
         ]);
       },
@@ -915,21 +1192,27 @@ export class DynamoRepositories implements RepositoryFactory {
           {Delete: {TableName: this.table, Key: {PK: 'OPERATOR#ASSISTANTWAITLIST', SK: `WAITLIST#${tenantId}`}}}
         ]);
       },
-      latestAssistantCycle: async () => {
-        const result = await this.client.send(new QueryCommand({TableName: this.table,
-          KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
-          ExpressionAttributeValues: {':pk': PK, ':prefix': 'ASSISTANTCYCLE#'}, ConsistentRead: true, ScanIndexForward: false, Limit: 1}));
-        return result.Items?.[0]?.data as AssistantCycle | undefined;
-      },
+      latestAssistantCycle,
       assistantCycle: start => get<AssistantCycle>(`ASSISTANTCYCLE#${requireCycleStart(start)}`),
-      saveAssistantCycle: async (record, expected) => {
+      saveAssistantCycle: async (record, expected, previous) => {
         assertAssistantCycle(tenantId, record, expected);
-        await transact([...(expected ? [] : [spendingPut(record.id, emptySpending, 0)]),
+        // Advance the source in the same transaction. A writer that read it
+        // before rollover must retry and account for the carried grants.
+        const close = [];
+        if (previous) {
+          assertScope(tenantId, previous);
+          const latest = await latestAssistantCycle();
+          if (expected || previous.id >= record.id || latest?.id !== previous.id || latest.version !== previous.version) throw conflict();
+          const closed = {...latest, version: latest.version + 1};
+          close.push(...await cycleSpending(closed), put(`ASSISTANTCYCLE#${closed.id}`, closed, '#d.#v = :v', latest.version));
+        }
+        await transact([...close, ...await cycleSpending(record),
           put(`ASSISTANTCYCLE#${requireCycleStart(record.id)}`, record, expected ? '#d.#v = :v' : 'attribute_not_exists(PK)', expected || undefined)]);
       },
       assistantBalances: async cycle => {
         assertScope(tenantId, cycle);
-        return remainingCredits(cycle, (await spending(cycle.cycleStart)).spent);
+        const current = await spending(cycle.cycleStart);
+        return remainingCredits(current.cycle, current.spent);
       },
       assistantLedgerEntry: async (start, id) => {
         const row = await get<LedgerRow>(`ASSISTANTLEDGER#${requireCycleStart(start)}#${requireId(id)}`);
@@ -946,6 +1229,18 @@ export class DynamoRepositories implements RepositoryFactory {
         // Strong reads follow the caller's cycle read; a competing debit moves
         // that cycle version and makes the transaction below conflict.
         const {updated, rows} = settleAssistantEntries(entries, cycle, plan, remainingCredits(cycle, spent));
+        const carry = [];
+        const latest = !plan.stripeSubscriptionId && await latestAssistantCycle();
+        if (latest && latest.id > cycle.id) {
+          const current = await spending(latest.id);
+          const receiving = debitAssistantCarry(latest, remainingCredits(latest, current.spent), rows);
+          if (receiving) carry.push(
+            put(`ASSISTANTCYCLE#${latest.id}`, receiving, '#d.#v = :v', latest.version),
+            spendingPut(latest.id, current.spent, current.version, receiving.version));
+        }
+        const retired = await Promise.all(rows.filter(row => row.reservationId).flatMap(row => [
+          removeDue(`ASSISTANTRESERVATION#${row.reservationId}`), removeDue(`ASSISTANTREFUND#${row.id}-pending`, true),
+        ]));
         // A bounded turn can contain 201 debits, exceeding Dynamo's 100-item transaction limit.
         // Store its independent debit records in one immutable batch and flatten on reads.
         await transact([
@@ -953,9 +1248,11 @@ export class DynamoRepositories implements RepositoryFactory {
             ExpressionAttributeNames: {'#d': 'data', '#v': 'version'}, ExpressionAttributeValues: {':v': planVersion}}},
           put(`ASSISTANTCYCLE#${requireCycleStart(cycle.id)}`, updated, '#d.#v = :v', cycle.version),
           put(`ASSISTANTLEDGER#${requireCycleStart(cycle.cycleStart)}#${entries[0].id}`, {entries: rows}),
-          spendingPut(cycle.cycleStart, addSpending(spent, cycle.cycleStart, rows), version),
+          spendingPut(cycle.cycleStart, addSpending(spent, cycle.cycleStart, rows), version, updated.version),
+          ...carry,
           ...rows.filter(row => row.action === 'website-chat-answer' && row.actionClass === 'answer')
-            .map(row => put(`ASSISTANTRESERVATION#${row.id}`, row)),
+            .flatMap(row => [put(`ASSISTANTRESERVATION#${row.id}`, row), put(duePrefix + dueKey(row), row)]),
+          ...retired.flat(),
           // Unlike memory's global ledger ids, Dynamo keys refunds by receiving cycle.
           // Fence stale imports even after a renewal moves the refund to a different ledger.
           ...(legacyRefund ? [put(`ASSISTANTREFUNDED#${entries[0].id}`, {cycleStart: cycle.cycleStart})] : []),
@@ -970,30 +1267,45 @@ export class DynamoRepositories implements RepositoryFactory {
         assertAssistantLedger(tenantId, record);
         // Zero-credit delivery and recovery markers leave every counter unchanged.
         const projection = record.credits ? await spending(record.cycleStart) : undefined;
+        const local = projection && !(await get<AssistantPlan>('ASSISTANTPLAN'))?.stripeSubscriptionId;
+        if (local && (await latestAssistantCycle())?.id !== record.cycleStart) throw conflict();
         const delivered = record.action === 'website-chat-answer-delivered';
         const id = record.id.slice(0, delivered ? -'-delivered'.length : -'-refund-pending'.length);
         await transact([
           put(`ASSISTANTLEDGER#${requireCycleStart(record.cycleStart)}#${requireId(record.id)}`, record),
-          ...(projection ? [spendingPut(record.cycleStart, addSpending(projection.spent, record.cycleStart, [record]), projection.version)] : []),
+          ...(projection ? [
+            local ? put(`ASSISTANTCYCLE#${record.cycleStart}`, {...projection.cycle, version: projection.cycleVersion + 1},
+              '#d.#v = :v', projection.cycleVersion) : cycleCheck(record.cycleStart, projection.cycleVersion),
+            spendingPut(record.cycleStart, addSpending(projection.spent, record.cycleStart, [record]), projection.version, projection.cycleVersion + (local ? 1 : 0)),
+          ] : []),
           // Only the failing response can compensate a lost confirmation ack.
           // The immutable refund-pending ledger key prevents a second claim.
           // Expiry scans always require the reservation to still exist.
           ...(record.action === 'website-chat-answer-refund-pending' ? [
             {ConditionCheck: {TableName: this.table, Key: key(failedConfirmation
               ? `ASSISTANTLEDGER#${record.cycleStart}#${id}-delivered` : `ASSISTANTRESERVATION#${id}`), ConditionExpression: 'attribute_exists(PK)'}},
-            put(`ASSISTANTREFUND#${record.id}`, record),
+            put(`ASSISTANTREFUND#${record.id}`, record), put(duePrefix + dueKey(record), record),
           ] : []),
           ...(delivered ? [
             {ConditionCheck: {TableName: this.table, Key: key(`ASSISTANTRESERVATION#${id}`), ConditionExpression: 'attribute_exists(PK)'}},
           ] : []),
         ]);
       },
-      pendingAssistantReservations: () => listRows<AssistantLedgerEntry>('ASSISTANTRESERVATION#'),
-      confirmAssistantDelivery: id => transact([
+      advanceAssistantRecovery: advanceLegacy,
+      dueAssistantRecovery: async now => {
+        const ready = await Promise.all([indexPointers('ASSISTANTREFUND#'), indexPointers('ASSISTANTRESERVATION#')]);
+        if (!ready.every(Boolean)) return [];
+        const {items} = await recoveryPage<PendingAssistantRefund>(duePrefix);
+        return items.filter(item => item.data.actionClass !== 'answer' || item.SK < duePrefix + now.toISOString() + '~').map(item => item.data);
+      },
+      pendingAssistantReservations: id => pending('ASSISTANTRESERVATION#', id),
+      confirmAssistantDelivery: async id => transact([
+        ...await removeDue(`ASSISTANTRESERVATION#${requireId(id)}`),
         {Delete: {TableName: this.table, Key: key(`ASSISTANTRESERVATION#${requireId(id)}`), ConditionExpression: 'attribute_exists(PK)'}},
         {ConditionCheck: {TableName: this.table, Key: key(`ASSISTANTREFUND#${id}-refund-pending`), ConditionExpression: 'attribute_not_exists(PK)'}},
       ]),
-      clearAssistantReservation: id => transact([{Delete: {TableName: this.table, Key: key(`ASSISTANTRESERVATION#${requireId(id)}`)}}]),
+      clearAssistantReservation: async id => transact([...await removeDue(`ASSISTANTRESERVATION#${requireId(id)}`),
+        remove(`ASSISTANTRESERVATION#${id}`)]),
       importPendingAssistantRefund: async marker => {
         assertAssistantLedger(tenantId, marker);
         if (marker.action !== 'website-chat-answer-refund-pending' || !marker.id.endsWith('-refund-pending')) return false;
@@ -1005,17 +1317,21 @@ export class DynamoRepositories implements RepositoryFactory {
             {ConditionCheck: {TableName: this.table, Key: key(ledger.slice(0, -'-pending'.length)), ConditionExpression: 'attribute_not_exists(PK)'}},
             {ConditionCheck: {TableName: this.table, Key: key(`ASSISTANTREFUNDED#${marker.id.slice(0, -'-pending'.length)}`),
               ConditionExpression: 'attribute_not_exists(PK)'}},
-            put(pointer, marker),
+            put(pointer, marker), put(duePrefix + dueKey(marker), marker),
           ]);
           return true;
         } catch (error) {
           if (!(error instanceof ApiError && error.code === 'CONFLICT')) throw error;
-          const existing = await get<AssistantLedgerEntry>(pointer);
+          const existing = await get<PendingAssistantRefund>(pointer);
+          if (existing && !existing.legacyFunding && marker.legacyFunding && existing.cycleStart === marker.cycleStart) {
+            await transact([put(pointer, marker, 'attribute_exists(PK)'),
+              put(duePrefix + dueKey(marker), marker, 'attribute_exists(PK)')]);
+          }
           return existing?.id === marker.id && existing.cycleStart === marker.cycleStart &&
             (await get<AssistantLedgerEntry>(ledger))?.id === marker.id;
         }
       },
-      pendingAssistantRefunds: () => listRows<AssistantLedgerEntry>('ASSISTANTREFUND#'),
+      pendingAssistantRefunds: id => pending('ASSISTANTREFUND#', id),
       assistantLedger: async start => (await listRows<LedgerRow>(`ASSISTANTLEDGER#${requireCycleStart(start)}#`)).flatMap(ledgerEntries),
       ideas: () => listRows<Idea>('IDEA#'),
       idea: id => get<Idea>(`IDEA#${requireId(id)}`),
@@ -1231,11 +1547,9 @@ export class DynamoRepositories implements RepositoryFactory {
         // Store the report alongside history for full batches (47 vehicles or 32 leads).
         const inlineReport = migrationItemCount(writes.map(w => w.record), guards.length) > 100;
         if (inlineReport) Object.assign(metadata, {report});
-        const items = [
+        const items: Transaction = [
           ...guardChecks,
           ...equity,
-          ...await this.projectionWrites(tenantId, PK, writes.flatMap(({record}) =>
-            'kind' in record && (record.kind === 'customer' || record.kind === 'deal') ? [record] : [])),
           ...writes.flatMap(({record}) => !('kind' in record) && record.readyAt
             ? [{Put: {TableName: this.table, Item: {PK, SK: reconKey(record.readyAt, record.id), data: {id: record.id}}}}] : []),
           ...[...groups].map(([status, refs]) => put(groupKey(status, refs, report.id), refs)),
@@ -1254,6 +1568,9 @@ export class DynamoRepositories implements RepositoryFactory {
           const epoch = await get<{version: number}>('LEADLIST#EPOCH');
           items.push(epochPut('LEADLIST#EPOCH', epoch?.version ?? 0));
         }
+        const projections = await this.projectionWrites(tenantId, PK, writes.flatMap(({record}) =>
+          'kind' in record && (record.kind === 'customer' || record.kind === 'deal') ? [record] : []), [], items.length);
+        items.splice(guardChecks.length + equity.length, 0, ...projections);
         try {
           await this.client.send(new TransactWriteCommand({TransactItems: items}));
         } catch (error) {
@@ -1323,6 +1640,7 @@ export class DynamoRepositories implements RepositoryFactory {
       },
       reconCompletionRows: async (since: string) => {
         if (!await this.indexReady(tenantId, PK, reconMarker)) {
+          // Unbounded until ready. Completions in the window can occur anywhere in ID order.
           const rows = new Map<string, Vehicle>();
           for await (const {data} of vehicleRows()) {
             if (data.readyAt && data.readyAt >= since) rows.set(data.id, data);
@@ -1461,33 +1779,31 @@ export class DynamoRepositories implements RepositoryFactory {
       },
       equityMining: async query => {
         const ready = await this.indexReady(tenantId, PK, equityMarker);
-        // A call that finished the pointer index already spent its one backfill page.
+        // A call that finished the pointer index already spent its foreground budget.
         const projected = ready === true && await this.indexReady(tenantId, PK, projectionMarker);
         const projections = this.projectionRows(PK);
-        const buffered: EquityProjection[] = [];
         const rows = this.indexRows.bind(this);
-        async function* customers() {
-          if (projected) {
-            for await (const row of projections) {
-              assertScope(tenantId, row.customer);
-              buffered.push(row);
-              yield row.customer;
-            }
-            return;
+        async function* summaries() {
+          for await (const row of projections) {
+            assertScope(tenantId, row.customer);
+            yield row;
           }
+        }
+        // A deleted customer's remaining detail rows are unreachable. Only
+        // a matching live summary opens a paginated sale query.
+        async function* saleIds(customerId: string) {
+          for await (const {data} of rows<ProjectedSale>(PK, salePrefix(customerId), ['dealId'])) yield data.dealId;
+        }
+        // Without full projections, exact totals require an unbounded customer and sale pass.
+        async function* customers() {
           for await (const {data} of rows<EquityCustomer>(PK, 'CUSTOMER#', ['id', 'tenantId', 'name', 'consent'])) {
             assertScope(tenantId, data);
             yield data;
           }
         }
         async function* sold(): AsyncGenerator<[string, SoldCandidate]> {
-          if (projected) {
-            for (const {customer, sold} of buffered) {
-              for (const {dealId, ...sale} of sold) yield [dealId, {customerId: customer.id, ...sale}];
-            }
-            return;
-          }
           if (!ready) {
+            // Unbounded until ready. Any deal may contribute a sale.
             for await (const {data} of rows<EquityDeal>(PK, 'DEAL#', dealFields)) {
               assertScope(tenantId, data);
               if (data.status === 'sold') yield [data.id, soldCandidate(data)];
@@ -1503,8 +1819,9 @@ export class DynamoRepositories implements RepositoryFactory {
         };
         async function* details<K extends EquityPointerKind>(kind: K, ids: Iterable<string>) {
           type Detail = Extract<CrmEntity, {kind: EquityPointerKind}> & {kind: K};
-          if (!ready) {
-            const requested = new Set(ids);
+          const requested = new Set(ids);
+          // Missing pointers force an unbounded kind scan to find every matching activity.
+          if (!ready || requested.size > equityPointerThreshold) {
             if (!requested.size) return;
             for await (const {data} of rows<Detail>(PK, kind.toUpperCase() + '#')) {
               assertScope(tenantId, data);
@@ -1512,7 +1829,7 @@ export class DynamoRepositories implements RepositoryFactory {
             }
             return;
           }
-          for (const customerId of ids) {
+          for (const customerId of requested) {
             for await (const {data} of rows<{id: string}>(PK, pointerPrefix(kind, customerId))) {
               const record = await scopedGet<Detail>(kind.toUpperCase(), data.id);
               if (record?.customerId === customerId) yield record;
@@ -1520,7 +1837,7 @@ export class DynamoRepositories implements RepositoryFactory {
           }
         }
         return equityMining(query, {
-          customers: customers(), sold: sold(),
+          ...(projected ? {summaries: summaries(), saleIds} : {customers: customers(), soldCandidates: sold()}),
           leads: ids => details('lead', ids),
           repairOrders: ids => details('repair-order', ids),
           appointments: ids => details('service-appointment', ids),
@@ -1544,7 +1861,7 @@ export class DynamoRepositories implements RepositoryFactory {
           items.push(remove(projectionKey(id)), put('LEADLIST#EPOCH', {version: (epoch?.version ?? 0) + 1},
             epoch ? '#d.#v = :v' : 'attribute_not_exists(PK)', epoch?.version));
         } else if (old.status === 'sold') {
-          items.push(remove(soldPrefix + id), ...await this.projectionWrites(tenantId, PK, [], [old]));
+          items.push(remove(soldPrefix + id), ...await this.projectionWrites(tenantId, PK, [], [old], items.length + 1));
         }
         await transact(items);
       },
@@ -1562,8 +1879,7 @@ export class DynamoRepositories implements RepositoryFactory {
           const previous = old && equityRow(old);
           if (previous && previous.SK !== row?.SK) reservations.push(remove(previous.SK));
         }
-        reservations.push(...await this.projectionWrites(tenantId, PK, writes.flatMap(({record}) =>
-          record.kind === 'customer' || record.kind === 'deal' ? [record] : []), previousDeals));
+        const projectionOffset = reservations.length;
         // Reserve part numbers in the same transaction, including concurrent creates/renames.
         for (const {record, expectedVersion} of writes) if (record.kind === 'part') {
           const old = expectedVersion ? await get<Extract<CrmEntity, {kind: 'part'}>>(`PART#${record.id}`) : undefined;
@@ -1622,9 +1938,12 @@ export class DynamoRepositories implements RepositoryFactory {
             ExpressionAttributeNames: {'#d': 'data', '#t': 'tenantId', '#e': 'expiresAt'},
             ExpressionAttributeValues: {':tenant': tenantId, ':now': record.updatedAt}}});
         }
-        const items = [...slugItems, ...reservations, ...vehicles.flatMap(({record, expectedVersion, event}) => [put(`VEHICLE#${requireId(record.id)}`, record, '#d.#v = :v', expectedVersion), eventPut(event)]), ...writes.flatMap(({record, expectedVersion, event}) => [
+        const items: Transaction = [...slugItems, ...reservations, ...vehicles.flatMap(({record, expectedVersion, event}) => [put(`VEHICLE#${requireId(record.id)}`, record, '#d.#v = :v', expectedVersion), eventPut(event)]), ...writes.flatMap(({record, expectedVersion, event}) => [
           put(`${record.kind.toUpperCase()}#${requireId(record.id)}`, record,
             expectedVersion ? '#d.#v = :v' : 'attribute_not_exists(PK)', expectedVersion || undefined), eventPut(event)])];
+        const projections = await this.projectionWrites(tenantId, PK, writes.flatMap(({record}) =>
+          record.kind === 'customer' || record.kind === 'deal' ? [record] : []), previousDeals, items.length);
+        items.splice(slugItems.length + projectionOffset, 0, ...projections);
         if (items.length > 100) throw new Error('Invalid CRM transaction');
         await transact(items);
       },
@@ -1637,6 +1956,7 @@ export class DynamoRepositories implements RepositoryFactory {
         if (Buffer.byteLength(prefix) >= 1024) return null;
         const ids = new Set<string>();
         if (!await this.indexReady(tenantId, PK, lookupMarker)) {
+          // Unbounded until ready. Only a second match can rule out uniqueness early.
           for await (const {data} of vehicleRows()) {
             if (data[field] === value) ids.add(data.id);
             if (ids.size > 1) return null;
@@ -1671,7 +1991,7 @@ export class DynamoRepositories implements RepositoryFactory {
         if (!await this.indexReady(tenantId, PK, searchMarker)) {
           // Until readiness, only the indexed prefix is safe to skip. Legacy
           // status refs have neither stock nor text, so exact results still
-          // require examining the unindexed tail, which can exceed the budget.
+          // require examining the entire unindexed tail, unbounded by design.
           const progress = await this.client.send(new GetCommand({TableName: this.table,
             Key: key('!BACKFILL#' + searchMarker), ConsistentRead: true}));
           const cursor = progress.Item?.cursor;
@@ -1689,13 +2009,14 @@ export class DynamoRepositories implements RepositoryFactory {
       },
       featuredAvailable: async () => {
         if (await this.indexReady(tenantId, PK, statusMarker)) return indexed('available', 3);
+        // Unbounded until ready. The newest vehicles may be anywhere in ID order.
         return (await history({status: 'available'})).sort(compareRefs).slice(0, 3);
       },
       listPage: async query => vehiclePage(await list(query), query),
       create: async (v, event) => {
         assertScope(tenantId, v); assertEvent(v.id, v.version, event, 'vehicle.created');
         await transact([put(`VEHICLE#${requireId(v.id)}`, v), eventPut(event), ...lookupPuts(this.table, PK, v), ...(v.status !== 'sold' ? [refPut(v)] : []),
-          ...(v.status === 'available' ? [await searchChange(v.id, v)] : []),
+          ...(v.status === 'available' ? await searchChange(v.id, v) : []),
           ...(v.readyAt ? [{Put: {TableName: this.table, Item: {...key(reconKey(v.readyAt, v.id)), data: {id: requireId(v.id)}}}}] : [])]);
       },
       update: async (v, version, event) => {
@@ -1718,5 +2039,6 @@ export class DynamoRepositories implements RepositoryFactory {
         await transact([...(this.subjectBindings ? [subjectPut(user.id)] : []), put('PROFILE', tenant), put(statusMarker, true), put(lookupMarker, true), put(searchMarker, true), put(equityMarker, true), put(projectionMarker, true), put(reconMarker, true), put(`USER#${requireId(user.id)}`, user), put(`MEMBER#${user.id}`, membership), eventPut(event), ...(acceptance ? [put(`${acceptance.record.kind.toUpperCase()}#${acceptance.record.id}`, acceptance.record), eventPut(acceptance.event)] : [])]);
       }
     };
+    return repository;
   }
 }

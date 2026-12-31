@@ -15,6 +15,14 @@ related: ai-credits, work-a-lead, pencil-a-deal
 
 You can also type a question in the search bar at the top of the page and choose Ask the assistant from the results.
 
+## Ask how to use freeDMS
+
+Try “How do I invite a teammate?” Below the steps, choose Read to see the full article. When the article covers one screen, choose Open to go there. If you’re already there, you’ll only see Read.
+
+Help answers are free. The assistant may offer to do the task for you, like drafting a message to a past customer. It waits for you to ask, then charges only for the work it does with your records.
+
+If there’s no article yet, the assistant offers to request one for you. Say yes to file it for free. If an article didn’t answer your question, say so and ask the assistant to file a request. Leave out customer names, phone numbers, VINs and stock numbers. Follow your request in Ideas under Workspace.
+
 ## Give the assistant a specific job
 
 The assistant works with your permissions and can change records when you ask. If you’re unsure which record to change, ask it to find the record first.

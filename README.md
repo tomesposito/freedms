@@ -126,8 +126,8 @@ Lot analytics shows which vehicles need a decision and how each make sells from 
 **AI assistant**
 
 The slide-in assistant shows tool results, replies, and per-turn credit receipts.
-This is a local test-double tour capture, using the real handler and credit ledger;
-it is not a live model response.
+Help replies link to the article and, when available, the relevant screen.
+These captures use the local assistant test double with the real handler and credit ledger.
 
 The content column's command bar combines record search and the assistant. Click
 its prompt or press Ctrl/Cmd+K outside a form field. Records navigate directly;
@@ -136,7 +136,10 @@ On desktop, the assistant docks below the full-width command bar and the page
 reflows beside it, remaining interactive. On phones, search and assistant icons
 share the branded Menu header and the assistant opens as a full-width overlay.
 
-![Command bar with AI assistant conversation and credit receipt](docs/screenshots/ai-assistant.png)
+![Free help reply with Read and Open links for reconditioning](docs/screenshots/ai-assistant.png)
+
+The [outreach example](docs/screenshots/ai-assistant-outreach.png) shows a free
+help answer followed by a requested draft that used one credit. Nothing was sent.
 
 On a phone the tray fills the visible screen — keyboard open or closed — and
 the page behind it stays put.
@@ -145,7 +148,7 @@ the page behind it stays put.
 
 Run `node --import tsx packages/web/test/assistant-tour.mjs` for the empty,
 conversation, paywall, disabled, exhausted, unconfigured, and mobile states,
-plus palette routing, keyboard guards, and 320px/390px shell layouts.
+plus help links, outreach, palette routing, keyboard guards, and 320px/390px shell layouts.
 
 The assistant also knows the page you are on. On a vehicle, lead, or contact
 page the tray offers that record's skills as chips with the credit cost shown
@@ -202,7 +205,8 @@ suggestion text to agents or webhooks.
 ![Operator Ideas review queue](docs/screenshots/ideas-operator.png)
 
 These are real offline captures using the demo seed, a submission through the
-Ideas form, and a review through the operator form. Refresh them with
+Ideas form, a free help article request filed through the assistant, and a review
+through the operator form. Refresh them with
 `node --import tsx packages/web/test/ideas-tour.mjs` (the same `PLAYWRIGHT_ROOT`
 and `CHROMIUM_PATH` overrides as the other tours). The tour also checks the empty
 state, decline reason visibility, and both mobile layouts.

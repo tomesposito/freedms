@@ -1,5 +1,13 @@
-/** LOCAL TEST DOUBLE ONLY. Imported solely by local.ts; never by Lambda or provider selection. */
+/** LOCAL TEST DOUBLE ONLY. Used by local development and offline evals, never by Lambda or provider selection. */
 import type { AssistantMessage, AssistantProvider, PhotoPrepImageEditor } from './assistant-provider.js';
+export function localHelpReply([article]: {slug?: string; section: string; url: string}[]) {
+  if (!article) return 'No help article covers that yet. Would you like me to file a request for an article in Ideas?';
+  // Quote ordered steps without the surrounding examples or receipt text.
+  const steps = article.section.match(/^\d+\. .+$/gm);
+  const offer = article.slug === 'equity-mining' && /Draft outreach/i.test(article.section)
+    ? 'I can draft outreach for you. Tell me which customer.\n\n' : '';
+  return (steps ? steps.join('\n') : article.section) + '\n\n' + offer + article.url;
+}
 export class LocalAssistantProvider implements AssistantProvider {
   configured = true;
   readonly photoPrepImageEditor: PhotoPrepImageEditor = {
@@ -71,6 +79,20 @@ export class LocalAssistantProvider implements AssistantProvider {
     }
     const result = last.find(block => block.toolResult)?.toolResult;
     if (result) {
+      if (result.toolUseId === 'local-help-recheck' && result.status === 'success') {
+        const search = messages.at(-2)?.content?.[0]?.toolUse?.input as {query: string};
+        const question = search.query;
+        return {role: 'assistant', content: [{toolUse: {toolUseId: 'local-file', name: 'submit_help_request', input: {question}}}]};
+      }
+      if (result.toolUseId === 'local-file') {
+        const {data, error} = JSON.parse(result.content![0].text!);
+        const text = error ? error.message : `I filed a help article request for “${data.title}” Watch it in Ideas under Workspace.`;
+        return {role: 'assistant', content: [{text}]};
+      }
+      if (result.toolUseId === 'local-help' || result.toolUseId === 'local-help-recheck') {
+        const text = result.status === 'error' ? 'The help lookup failed.' : localHelpReply(JSON.parse(result.content![0].text!).data);
+        return {role: 'assistant', content: [{text}]};
+      }
       // #229: a free-text lot review routes to get_lot_analytics; restate
       // only the payload's own headline figures, mirroring the lot_review
       // skill's wording, and name any section that did not load.
@@ -160,6 +182,15 @@ export class LocalAssistantProvider implements AssistantProvider {
     // Context is a separate leading block; the offline double matches only the user's request.
     const prompt = last.length > 1 && /^(Current context:|No context record is available\.)/.test(last[0].text ?? '') ? last.slice(1) : last;
     const text = prompt.map(block => block.text ?? '').join(' ');
+    const previous = messages.at(-2)?.content?.at(-1)?.text;
+    const question = messages.at(-3)?.content?.at(-1)?.text;
+    if (question && ((previous === localHelpReply([]) && /^(?:yes(?:,? please)?|please file it|file it)[.!]?$/i.test(text.trim())) ||
+        (previous?.includes('freedms.co/help/') && /\b(?:please file|file a request)\b/i.test(text)))) {
+      return {role: 'assistant', content: [{toolUse: {toolUseId: 'local-help-recheck', name: 'search_help', input: {query: question}}}]};
+    }
+    if (/^how (?:do|can) (?:i|we) |^how to /i.test(text)) {
+      return {role: 'assistant', content: [{toolUse: {toolUseId: 'local-help', name: 'search_help', input: {query: text}}}]};
+    }
     // #229: free-text lot review in a dealer's words routes to the same
     // priced read the Lot review skill runs, so the reply can restate the
     // Analytics figures instead of the generic double line.

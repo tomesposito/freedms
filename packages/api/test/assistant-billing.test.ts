@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import type { AssistantLedgerEntry, AssistantPlan, AuthClaims, OutboxEvent } from '@freedms/shared';
-import { ANSWER_PRICE, SITE_CHAT_RESERVATION_EXPIRY_MS, AssistantBilling, assistantCycleDates, proratedAssistantCredits, priceForTool, PHOTO_PRICE, zeroUsage } from '../src/assistant-billing.js';
+import type { AssistantCycle, AssistantLedgerEntry, AssistantPlan, AuthClaims, OutboxEvent } from '@freedms/shared';
+import { type AssistantMeter, ANSWER_PRICE, ASSISTANT_RECOVERY_LIMIT, SITE_CHAT_RESERVATION_EXPIRY_MS, AssistantBilling, assistantCycleDates, proratedAssistantCredits, priceForTool, PHOTO_PRICE, zeroUsage } from '../src/assistant-billing.js';
 import { assistantBalances } from '../src/assistant-settlement.js';
 import { ASSISTANT_BACKFILL_ROWS } from '../src/dynamo.js';
 import { runSiteChat, siteChatMeterFor } from '../src/site-chat.js';
@@ -15,7 +15,7 @@ import { LocalAssistantProvider } from '../src/local-assistant.js';
 import { BedrockAssistantProvider, type AssistantProvider, type AssistantMessage } from '../src/assistant-provider.js';
 const reply: AssistantMessage = {role: 'assistant', content: [{text: 'Done'}]};
 function calls(...names: string[]): AssistantMessage {
-  return {role: 'assistant', content: names.map((name, i): NonNullable<AssistantMessage['content']>[number] => ({toolUse: {name, toolUseId: `call-${i}`, input: name === 'create_customer' ? {name: 'Test', phone: '', email: '', address: '', notes: '', consent: {status: 'unknown', timestamp: null, source: ''}} : {}}}))};
+  return {role: 'assistant', content: names.map((name, i): NonNullable<AssistantMessage['content']>[number] => ({toolUse: {name, toolUseId: `call-${i}`, input: name === 'search_help' ? {query: 'scan VIN'} : name === 'create_customer' ? {name: 'Test', phone: '', email: '', address: '', notes: '', consent: {status: 'unknown', timestamp: null, source: ''}} : {}}}))};
 }
 class Fake implements AssistantProvider {
   configured = true;
@@ -63,7 +63,7 @@ async function setup(provider: AssistantProvider = new Fake(), seed = false, hos
     const result = await handle({method: 'PUT', path: '/assistant/admin/settings', claims: auth(tenant, user), body: JSON.stringify(body)});
     return {status: result.statusCode, ...JSON.parse(result.body)};
   };
-  return {repositories, repo, billing, actor, plan, chat, get, balance, member, settings, date: (value: string) => {date = new Date(value);}};
+  return {handle, auth, repositories, repo, billing, actor, plan, chat, get, balance, member, settings, date: (value: string) => {date = new Date(value);}};
 }
 test('assistant waiting list joins, changes, leaves, grants nothing, and stays tenant-scoped', async () => {
   const s = await setup();
@@ -337,9 +337,24 @@ test('concurrent site chat meters admit exactly one turn for the last credit', a
 });
 
 test('assistant billing prices derive from registry methods and reserve photo pricing', () => {
-  for (const tool of tools) assert.deepEqual(priceForTool(tool.name), {actionClass: tool.method === 'GET' ? 'read' : 'write', credits: tool.method === 'GET' ? 1 : 2});
+  for (const tool of tools) assert.deepEqual(priceForTool(tool.name), ['search_help', 'submit_help_request'].includes(tool.name) ? {actionClass: 'help', credits: 0} : {actionClass: tool.method === 'GET' ? 'read' : 'write', credits: tool.method === 'GET' ? 1 : 2});
   assert.equal(priceForTool('unknown'), undefined); assert.deepEqual(PHOTO_PRICE, {actionClass: 'photo', credits: 3});
 });
+for (const [extra, expected] of [[[], 0], [['search_vehicles'], 1], [['create_customer'], 2]] as const) {
+  test(`help with ${extra[0] ?? 'no record action'} settles ${expected} credits and records both rounds`, async () => {
+    const s = await setup(new Fake([calls('search_help', ...extra), reply]));
+    await s.plan();
+    const result = await s.chat();
+    assert.equal(result.data.creditsUsed, expected);
+    assert.equal((await s.get('/assistant/pool')).data.usedCredits, expected);
+    const rows = await s.repo.assistantLedger('2026-01-01');
+    assert.deepEqual(rows.map(row => row.action), ['search_help', ...extra, 'provider-usage']);
+    assert.equal(rows[0].actionClass, 'help');
+    assert.equal(rows[0].credits, 0);
+    assert.deepEqual(rows.map(row => row.inputTokens), [10, ...extra.map(() => 0), 10]);
+    assert.equal(rows.reduce((sum, row) => sum + row.outputTokens, 0), 10);
+  });
+}
 test('assistant billing debits read and write exactly; the answer after charged actions is free (D-16)', async () => {
   const s = await setup(new Fake([calls('search_vehicles', 'create_customer', 'search_vehicles'), reply])); await s.plan();
   const result = await s.chat(); assert.equal(result.status, 200); assert.equal(result.data.creditsUsed, 4);
@@ -382,8 +397,8 @@ test('assistant never exposes an unpaid no-tool answer when the pool is exhauste
   // empty pool the turn stops at the entitlement gate instead of answering free.
   assert.equal((await s.chat()).error.code, 'ASSISTANT_CREDITS_EXHAUSTED');
 });
-test('assistant rejects empty, fragment and tool-markup answers before charging, keeping usage telemetry (#257, #371)', async () => {
-  for (const text of ['  \n ', ' I\n', '\n  }\n</parameter>\n</function>\n</tool_call>']) {
+test('assistant rejects empty, tool-markup and fragment final answers before the answer charge, keeping usage telemetry (#257, #371)', async () => {
+  for (const text of ['  \n ', '\n  }\n</parameter>\n</function>\n</tool_call>', 'I', ' I\n']) {
     const s = await setup(new Fake([{role: 'assistant', content: [{text}]}])); await s.plan();
     const result = await s.chat();
     assert.equal(result.status, 502); assert.equal(result.error.code, 'ASSISTANT_PROVIDER_FAILED');
@@ -409,15 +424,18 @@ test('assistant provider-rejected final answers keep Bedrock usage telemetry and
   const transport = (messages: AssistantMessage[]) => ({send: async () => ({$metadata: {}, stopReason: 'end_turn',
     usage: {inputTokens: 7, outputTokens: 3, totalTokens: 10}, metrics: {latencyMs: 1}, output: {message: messages[0]}})});
   const markup: AssistantMessage = {role: 'assistant', content: [{text: '\n  }\n</parameter>\n</function>\n</tool_call>'}]};
-  const s = await setup(new BedrockAssistantProvider('nvidia.nemotron-super-3-120b', transport([markup]) as never)); await s.plan();
-  const result = await s.chat();
-  assert.equal(result.status, 502); assert.equal(result.error.code, 'ASSISTANT_PROVIDER_FAILED');
-  const rows = await s.repo.assistantLedger('2026-01-01');
-  assert.equal(rows.reduce((sum, row) => sum + row.credits, 0), 0);
-  assert.ok(!rows.some(row => row.action === 'answer'));
-  assert.equal(rows.reduce((sum, row) => sum + row.inputTokens, 0), 7);
-  assert.equal(rows.reduce((sum, row) => sum + row.outputTokens, 0), 3);
-  assert.equal((await s.billing.pool(s.actor)).balanceCredits, 75);
+  const fragment: AssistantMessage = {role: 'assistant', content: [{text: 'I'}]};
+  for (const rejected of [markup, fragment]) {
+    const s = await setup(new BedrockAssistantProvider('nvidia.nemotron-super-3-120b', transport([rejected]) as never)); await s.plan();
+    const result = await s.chat();
+    assert.equal(result.status, 502); assert.equal(result.error.code, 'ASSISTANT_PROVIDER_FAILED');
+    const rows = await s.repo.assistantLedger('2026-01-01');
+    assert.equal(rows.reduce((sum, row) => sum + row.credits, 0), 0);
+    assert.ok(!rows.some(row => row.action === 'answer'));
+    assert.equal(rows.reduce((sum, row) => sum + row.inputTokens, 0), 7);
+    assert.equal(rows.reduce((sum, row) => sum + row.outputTokens, 0), 3);
+    assert.equal((await s.billing.pool(s.actor)).balanceCredits, 75);
+  }
 
   // After a settled read, the read charge stands, the rejected round's usage
   // is added (not double-counted from the first round), and no answer charge.
@@ -583,9 +601,11 @@ test('assistant Dynamo billing keys, pagination, conditional writes and atomic t
   const client = {send: async (command: Command) => {
     commands.push(command);
     if (command instanceof QueryCommand) {
+      if (command.input.ExpressionAttributeValues?.[':prefix'] === 'ASSISTANTCYCLE#') return {Items: [{data: cycle}]};
       pages++;
       return {Items: [{data: pages === 1 ? row : {entries: [{...row, id: 'batch-entry'}]}}], ...(pages === 1 ? {LastEvaluatedKey: {PK: 'TENANT#A', SK: 'cursor'}} : {})};
     }
+    if (command instanceof GetCommand && command.input.Key?.SK === 'ASSISTANTCYCLE#2026-01-01') return {Item: {data: cycle}};
     if (command instanceof GetCommand && command.input.Key?.SK === 'ASSISTANTPLAN') return {Item: {data: plan}};
     return {};
   }} as unknown as import('@aws-sdk/lib-dynamodb').DynamoDBDocumentClient;
@@ -599,7 +619,7 @@ test('assistant Dynamo billing keys, pagination, conditional writes and atomic t
   await repo.commitAssistantLedger(Array.from({length: 201}, (_, i) => ({...row, id: `debit-${i}`})), cycle, plan.version);
   for (const command of commands) {
     if (command instanceof GetCommand) {assert.equal(command.input.Key?.PK, 'TENANT#A'); assert.equal(command.input.ConsistentRead, true);}
-    if (command instanceof QueryCommand) {assert.equal(command.input.ExpressionAttributeValues?.[':pk'], 'TENANT#A'); assert.equal(command.input.ExpressionAttributeValues?.[':prefix'], 'ASSISTANTLEDGER#2026-01-01#'); assert.equal(command.input.ConsistentRead, true);}
+    if (command instanceof QueryCommand) {assert.equal(command.input.ExpressionAttributeValues?.[':pk'], 'TENANT#A'); assert.ok(['ASSISTANTLEDGER#2026-01-01#', 'ASSISTANTCYCLE#'].includes(command.input.ExpressionAttributeValues?.[':prefix'])); assert.equal(command.input.ConsistentRead, true);}
     if (command instanceof TransactWriteCommand) for (const item of command.input.TransactItems!) {
       assert.equal((item.Put?.Item ?? item.ConditionCheck?.Key)?.PK, 'TENANT#A');
       assert.ok(item.Put?.ConditionExpression || item.ConditionCheck?.ConditionExpression);
@@ -669,7 +689,7 @@ test('legacy plan normalizes missing overage cap and repository rejects invalid 
 
 // An offline Dynamo transport applies the actual repository's version conditions
 // atomically. The same settlement scenarios run against both implementations.
-const transport = () => ({rows: new Map<string, unknown>(), reads: 0, ledgerPages: [] as number[]});
+const transport = () => ({beforeTransaction: undefined as (() => Promise<void>) | undefined, rows: new Map<string, unknown>(), reads: 0, ledgerPages: [] as number[]});
 async function settlementSetup(kind: 'memory' | 'dynamo', credits: number, overage = 0, db = transport()) {
   const s = await setup(); await s.plan({overageEnabled: overage > 0, overageCapCredits: overage}); await s.balance(credits);
   if (kind === 'memory') return {...s, other: s.repositories.forTenant('B')};
@@ -702,6 +722,9 @@ async function settlementSetup(kind: 'memory' | 'dynamo', credits: number, overa
       return {Items: page.map(SK => ({SK, data: structuredClone(rows.get(SK))})),
         ...(page.length < keys.length ? {LastEvaluatedKey: {PK: pk, SK: page.at(-1)}} : {})};
     }
+    const before = db.beforeTransaction;
+    db.beforeTransaction = undefined;
+    if (before) await before();
     for (const item of command.input.TransactItems!) {
       if (item.Delete) {
         if (item.Delete.ConditionExpression && !rows.has(item.Delete.Key!.SK)) throw new Error('Missing pointer');
@@ -725,6 +748,7 @@ async function settlementSetup(kind: 'memory' | 'dynamo', credits: number, overa
   const repositories = new DynamoRepositories('offline', client);
   const dynamo = repositories.forTenant('A');
   const repo = {...s.repo, assistantPlan: dynamo.assistantPlan, assistantCycle: dynamo.assistantCycle,
+    advanceAssistantRecovery: dynamo.advanceAssistantRecovery, dueAssistantRecovery: dynamo.dueAssistantRecovery,
     pendingAssistantReservations: dynamo.pendingAssistantReservations, clearAssistantReservation: dynamo.clearAssistantReservation,
     confirmAssistantDelivery: dynamo.confirmAssistantDelivery,
     importPendingAssistantRefund: dynamo.importPendingAssistantRefund,
@@ -739,7 +763,96 @@ async function settlementSetup(kind: 'memory' | 'dynamo', credits: number, overa
 const legacyDebit = (id: string) => ({id, tenantId: 'A', actorId: 'user-A', cycleStart: '2026-01-01',
   createdAt: '2026-01-01T12:00:00Z', action: 'search', actionClass: 'read' as const, credits: 1, ...zeroUsage});
 
-test('Dynamo #333 resumes bounded checkpoints and returns exact balances before readiness', async () => {
+function legacySettlement(db: ReturnType<typeof transport>, id: string) {
+  const key = 'ASSISTANTCYCLE#2026-01-01';
+  const cycle = db.rows.get(key) as AssistantCycle;
+  const updated = {...cycle, version: cycle.version + 1};
+  db.rows.set(key, updated);
+  db.rows.set('ASSISTANTLEDGER#2026-01-01#' + id, {entries: [legacyDebit(id)]});
+  return updated;
+}
+
+test('Dynamo #355 repairs a bypassed ready balance once and maintains it through debit and refund', async () => {
+  const db = transport();
+  const {repo, billing, actor} = await settlementSetup('dynamo', 3, 0, db);
+  const start = '2026-01-01', key = 'ASSISTANTBALANCE#' + start;
+  const plan = (await repo.assistantPlan())!;
+  await repo.commitAssistantLedger([legacyDebit('first')], (await repo.assistantCycle(start))!, plan.version);
+  const before = (await repo.assistantCycle(start))!;
+  db.ledgerPages.length = 0;
+  assert.equal((await repo.assistantBalances(before)).balanceCredits, 2);
+  assert.deepEqual(db.ledgerPages, []);
+
+  const after = legacySettlement(db, 'rollback');
+  assert.equal((await repo.assistantBalances(before)).balanceCredits, 1);
+  assert.deepEqual(db.ledgerPages, [2]);
+  assert.deepEqual(db.rows.get(key), {ready: true, version: 3, cycleVersion: after.version,
+    spent: {usedCredits: 2, legacy: 1, allotment: 1, topUp: 0, adjustment: 0}});
+
+  const meter = (await billing.siteChatMeter(actor))!;
+  db.ledgerPages.length = 0;
+  await meter.reserve!('website-chat-answer', ANSWER_PRICE);
+  assert.equal((await billing.pool(actor)).balanceCredits, 0);
+  await meter.releaseReservation!();
+  for (let i = 0; i < 2; i++) assert.equal((await billing.pool(actor)).balanceCredits, 1);
+  assert.deepEqual(db.ledgerPages, []);
+});
+
+test('Dynamo #355 a competing current debit wins the repair race without losing either debit', async () => {
+  const db = transport();
+  const {repo} = await settlementSetup('dynamo', 3, 0, db);
+  const plan = (await repo.assistantPlan())!;
+  await repo.assistantBalances((await repo.assistantCycle('2026-01-01'))!);
+  const cycle = legacySettlement(db, 'rollback');
+  db.ledgerPages.length = 0;
+  db.beforeTransaction = () => repo.commitAssistantLedger([legacyDebit('current')], cycle, plan.version);
+  assert.equal((await repo.assistantBalances(cycle)).balanceCredits, 1);
+  assert.equal((await repo.assistantBalances(cycle)).usedCredits, 2);
+  assert.deepEqual(db.ledgerPages, [1, 1]);
+});
+
+test('Dynamo #355 a legacy debit during repair forces a fresh ledger read before settlement', async () => {
+  const db = transport();
+  const {repo} = await settlementSetup('dynamo', 1, 0, db);
+  const cycle = (await repo.assistantCycle('2026-01-01'))!;
+  db.rows.set('ASSISTANTBALANCE#' + cycle.id, {ready: true, version: 1, spent: {usedCredits: 0}});
+  db.beforeTransaction = async () => { legacySettlement(db, 'rollback'); };
+  assert.equal((await repo.assistantBalances(cycle)).balanceCredits, 0);
+  assert.deepEqual(db.ledgerPages, [0, 1]);
+  const current = (await repo.assistantCycle(cycle.id))!;
+  await assert.rejects(repo.commitAssistantLedger([legacyDebit('extra')], current, (await repo.assistantPlan())!.version),
+    (error: ApiError) => error.code === 'ASSISTANT_CREDITS_EXHAUSTED');
+});
+
+test('Dynamo #355 restarts a stale checkpoint when a legacy debit sorts before its cursor', async () => {
+  const db = transport();
+  const {repo} = await settlementSetup('dynamo', 100, 0, db);
+  const cycle = (await repo.assistantCycle('2026-01-01'))!;
+  for (let i = 0; i <= ASSISTANT_BACKFILL_ROWS; i++)
+    db.rows.set('ASSISTANTLEDGER#2026-01-01#old-' + i, legacyDebit('old-' + i));
+  db.rows.set('ASSISTANTBALANCE#' + cycle.id, {version: 1, cycleVersion: cycle.version, ready: false,
+    cursor: 'ASSISTANTLEDGER#2026-01-01#old-0', spent: {usedCredits: 1, legacy: 1, allotment: 0, topUp: 0, adjustment: 0}});
+  const current = legacySettlement(db, 'earlier');
+  db.ledgerPages.length = 0;
+  for (let i = 0; i < 3; i++)
+    assert.equal((await repo.assistantBalances(current)).usedCredits, ASSISTANT_BACKFILL_ROWS + 2);
+  assert.deepEqual(db.ledgerPages, [ASSISTANT_BACKFILL_ROWS, 2]);
+});
+
+test('Dynamo #355 renewal carries only top-ups left after a legacy debit', async () => {
+  const db = transport();
+  const {repo, actor} = await settlementSetup('dynamo', 0, 0, db);
+  const cycle = (await repo.assistantCycle('2026-01-01'))!;
+  await repo.saveAssistantCycle({...cycle, version: cycle.version + 1, topUpCredits: 3}, cycle.version);
+  await repo.assistantBalances((await repo.assistantCycle(cycle.id))!);
+  legacySettlement(db, 'rollback');
+  const renewal = new AssistantBilling(repo, () => new Date('2026-02-01T12:00:00Z'));
+  db.ledgerPages.length = 0;
+  assert.equal((await renewal.pool(actor)).topUpCredits, 2);
+  assert.deepEqual(db.ledgerPages, [1]);
+});
+
+test('Dynamo #333/#359 resumes a partial checkpoint and pays for the exact suffix only once', async () => {
   const db = transport();
   const {repo} = await settlementSetup('dynamo', 100, 0, db);
   const cycle = (await repo.assistantCycle('2026-01-01'))!;
@@ -751,17 +864,13 @@ test('Dynamo #333 resumes bounded checkpoints and returns exact balances before 
   }
   const expected = assistantBalances(cycle, await repo.assistantLedger(cycle.id));
   assert.equal(expected.usedCredits, count + 1);
-  for (let step = 1; step <= 3; step++) {
-    db.ledgerPages.length = 0;
-    assert.deepEqual(await repo.assistantBalances(cycle), expected);
-    assert.deepEqual(db.ledgerPages, [ASSISTANT_BACKFILL_ROWS, ASSISTANT_BACKFILL_ROWS, 1].slice(step - 1));
-    const state = db.rows.get(key) as {ready: boolean; cursor?: string};
-    assert.equal(state.ready, step === 3);
-    assert.equal(!!state.cursor, step < 3);
-  }
+  db.rows.set(key, {version: 1, cycleVersion: cycle.version, ready: false,
+    cursor: 'ASSISTANTLEDGER#2026-01-01#000', spent: {usedCredits: 2, legacy: 2, allotment: 0, topUp: 0, adjustment: 0}});
   db.ledgerPages.length = 0;
-  assert.deepEqual(await repo.assistantBalances(cycle), expected);
-  assert.deepEqual(db.ledgerPages, []);
+  for (let step = 0; step < 5; step++) assert.deepEqual(await repo.assistantBalances(cycle), expected);
+  assert.deepEqual(db.ledgerPages, [ASSISTANT_BACKFILL_ROWS, ASSISTANT_BACKFILL_ROWS]);
+  assert.deepEqual(db.rows.get(key), {version: 3, cycleVersion: cycle.version, ready: true,
+    spent: {usedCredits: count + 1, legacy: count + 1, allotment: 0, topUp: 0, adjustment: 0}});
 });
 
 test('Dynamo #333 an append during backfill includes the unread suffix and an earlier sort key once', async () => {
@@ -770,26 +879,39 @@ test('Dynamo #333 an append during backfill includes the unread suffix and an ea
   const cycle = (await repo.assistantCycle('2026-01-01'))!;
   for (let i = 0; i < ASSISTANT_BACKFILL_ROWS * 3; i++)
     db.rows.set('ASSISTANTLEDGER#2026-01-01#old-' + i, legacyDebit('old-' + i));
-  await repo.assistantBalances(cycle);
+  db.beforeTransaction = async () => {
+    db.beforeTransaction = async () => { throw Error('interrupted'); };
+  };
+  await assert.rejects(repo.assistantBalances(cycle), /interrupted/);
+  db.ledgerPages.length = 0;
   await repo.appendAssistantLedger(legacyDebit('earlier'));
-  const expected = assistantBalances(cycle, await repo.assistantLedger(cycle.id));
+  assert.deepEqual(db.ledgerPages, [ASSISTANT_BACKFILL_ROWS, ASSISTANT_BACKFILL_ROWS]);
+  const current = (await repo.assistantCycle(cycle.id))!;
+  const expected = assistantBalances(current, await repo.assistantLedger(cycle.id));
   db.ledgerPages.length = 0;
   assert.deepEqual(await repo.assistantBalances(cycle), expected);
   assert.deepEqual(db.ledgerPages, []);
 });
 
-test('Dynamo #333 large cycle queries only the two #353 recovery ledgers and settles without further ledger reads', async () => {
+test('Dynamo #333/#359 large cycle advances one legacy page then opens and settles without ledger scans', async () => {
   const db = transport();
   const count = ASSISTANT_BACKFILL_ROWS * 5;
   const {repo} = await settlementSetup('dynamo', count + 1, 0, db);
   for (let i = 0; i < count; i++) await repo.appendAssistantLedger(legacyDebit(String(i)));
-  const meterReadBudget = 8;
+  const meterReadBudget = 24; // Includes index migration and legacy job metadata.
   db.reads = 0;
   db.ledgerPages.length = 0;
   const meter = await siteChatMeterFor(repo, new Date('2026-01-01T12:00:00Z'), {provider: new Fake(), seedLocalPlan: false}, 'A');
   assert.ok(meter);
-  assert.deepEqual(db.ledgerPages, [count, 0]);
-  assert.ok(db.reads - count - 1 <= meterReadBudget);
+  assert.deepEqual(db.ledgerPages, [ASSISTANT_RECOVERY_LIMIT]);
+  assert.ok(db.reads - ASSISTANT_RECOVERY_LIMIT <= meterReadBudget);
+  for (let i = ASSISTANT_RECOVERY_LIMIT; i < count; i += ASSISTANT_RECOVERY_LIMIT)
+    assert.ok(await siteChatMeterFor(repo, new Date('2026-01-01T12:00:00Z'), {provider: new Fake(), seedLocalPlan: false}, 'A'));
+  assert.equal(db.ledgerPages.reduce((a, b) => a + b), count);
+  db.ledgerPages.length = db.reads = 0;
+  assert.ok(await siteChatMeterFor(repo, new Date('2026-01-01T12:00:00Z'), {provider: new Fake(), seedLocalPlan: false}, 'A'));
+  assert.deepEqual(db.ledgerPages, []);
+  assert.ok(db.reads <= meterReadBudget);
   db.ledgerPages.length = 0;
   assert.equal(await meter.reserve!('website-chat-answer', ANSWER_PRICE), undefined);
   await meter.noteDelivered!();
@@ -797,8 +919,195 @@ test('Dynamo #333 large cycle queries only the two #353 recovery ledgers and set
   assert.deepEqual(db.ledgerPages, []);
 });
 
+test('Dynamo #359 backfills old id-keyed pointers in pages before paying in eligibility order', async () => {
+  const db = transport(), count = ASSISTANT_RECOVERY_LIMIT * 3;
+  const {repo, actor} = await settlementSetup('dynamo', count + 1, 0, db);
+  const plan = (await repo.assistantPlan())!;
+  const ids: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const id = 'old-' + String(i).padStart(3, '0');
+    ids.unshift(id);
+    await repo.commitAssistantLedger([{...legacyDebit(id), ...ANSWER_PRICE, action: 'website-chat-answer',
+      createdAt: new Date(Date.parse('2026-01-01T12:00:00Z') - i * 1000).toISOString()}],
+      (await repo.assistantCycle('2026-01-01'))!, plan.version);
+  }
+  for (const key of db.rows.keys()) if (key.startsWith('ASSISTANTDUE#')) db.rows.delete(key);
+  const commit = repo.commitAssistantLedger;
+  const settled: string[] = [];
+  repo.commitAssistantLedger = async (...args) => { await commit(...args); settled.push(args[0][0].reservationId!); };
+  for (let i = 0; i < 5; i++) {
+    db.reads = 0;
+    assert.ok(await new AssistantBilling(repo, () => new Date('2026-01-01T13:00:00Z')).siteChatMeter(actor));
+    assert.ok(db.reads <= 32 + 16 * ASSISTANT_RECOVERY_LIMIT);
+    assert.deepEqual(settled, ids.slice(0, Math.max(0, i - 1) * ASSISTANT_RECOVERY_LIMIT));
+  }
+  assert.deepEqual(await repo.pendingAssistantReservations(), []);
+});
+
 for (const kind of ['memory', 'dynamo'] as const) {
   const januaryStart = '2026-01-01';
+  test(`${kind}: #359 mixed recovery drains oldest first within one shared budget`, async () => {
+    const count = ASSISTANT_RECOVERY_LIMIT * 5;
+    const db = transport();
+    const {repo, other, actor} = await settlementSetup(kind, count + 1, 0, db);
+    const plan = (await repo.assistantPlan())!;
+    const now = Date.parse('2026-01-01T13:00:00Z');
+    const ids: string[] = [];
+    for (let i = count; i >= 0; i--) {
+      const id = 'turn-' + String(count - i).padStart(3, '0');
+      const due = now - (count - i) * 1000;
+      const row = {...legacyDebit(id), action: 'website-chat-answer', ...ANSWER_PRICE,
+        createdAt: new Date(due - (i % 2 ? 0 : SITE_CHAT_RESERVATION_EXPIRY_MS)).toISOString()};
+      await repo.commitAssistantLedger([row], (await repo.assistantCycle(januaryStart))!, plan.version);
+      if (i % 2) await repo.appendAssistantLedger({...row, id: id + '-refund-pending',
+        action: 'website-chat-answer-refund-pending', actionClass: 'usage', credits: 0});
+      if (i < count) ids.unshift(id);
+    }
+    assert.deepEqual(await other.dueAssistantRecovery(new Date(now)), []);
+    const point = repo.assistantLedgerEntry, commit = repo.commitAssistantLedger;
+    let reads = 0;
+    const settled: string[] = [];
+    repo.assistantLedgerEntry = async (...args) => { reads++; return point(...args); };
+    repo.commitAssistantLedger = async (...args) => { settled.push(args[0][0].reservationId!); await commit(...args); };
+    repo.assistantLedger = async () => assert.fail('full ledger read');
+    const billing = new AssistantBilling(repo, () => new Date(now));
+    for (let step = 1; step <= 5; step++) {
+      db.reads = reads = 0;
+      assert.ok(await billing.siteChatMeter(actor));
+      assert.ok(reads <= 2 * ASSISTANT_RECOVERY_LIMIT);
+      assert.ok(db.reads <= 32 + 16 * ASSISTANT_RECOVERY_LIMIT, String(db.reads));
+      assert.deepEqual(settled, ids.slice(0, step * ASSISTANT_RECOVERY_LIMIT));
+    }
+    assert.equal((await billing.pool(actor)).usedCredits, 1);
+    assert.deepEqual(await repo.pendingAssistantRefunds(), []);
+    assert.deepEqual((await repo.pendingAssistantReservations()).map(row => row.id), ['turn-000']);
+    await new AssistantBilling(repo, () => new Date(now + 1)).siteChatMeter(actor);
+    await billing.siteChatMeter(actor);
+    assert.deepEqual(settled, [...ids, 'turn-000']);
+    assert.equal((await billing.pool(actor)).usedCredits, 0);
+    assert.deepEqual(await repo.pendingAssistantReservations(), []);
+  });
+  async function localRollover() {
+    const db = transport();
+    const s = await settlementSetup(kind, 0, 0, db);
+    const cycle = (await s.repo.assistantCycle(januaryStart))!;
+    await s.repo.saveAssistantCycle({...cycle, topUpCredits: 2, adjustmentCredits: 2, version: cycle.version + 1}, cycle.version);
+    const february = new AssistantBilling(s.repo, () => new Date('2026-02-01T12:00:00Z'));
+    return {...s, february, db};
+  }
+  for (const timing of ['balance', 'usage'] as const)
+    test(`${kind}: #357 renewal refunds settling during the ${timing} read restore both categories once`, async () => {
+      const {repo, actor, billing, february, other} = await localRollover();
+      // Each answer costs one credit. Reserve two purchased credits and one adjustment.
+      const meters: AssistantMeter[] = [];
+      for (let i = 0; i < 3; i++) {
+        const meter = (await billing.siteChatMeter(actor))!;
+        assert.equal(await meter.reserve!('website-chat-answer', ANSWER_PRICE), undefined);
+        meters.push(meter);
+      }
+      const start = (await february.pool(actor)).cycleStart;
+      const before = (await repo.assistantCycle(start))!;
+      assert.deepEqual([before.topUpCredits, before.adjustmentCredits], [0, 1]);
+      const balances = repo.assistantBalances, ledger = repo.assistantLedger;
+      const release = async () => {
+        repo.assistantBalances = balances;
+        repo.assistantLedger = ledger;
+        for (const meter of meters) await meter.releaseReservation!();
+      };
+      if (timing === 'balance') repo.assistantBalances = async cycle => { await release(); return balances(cycle); };
+      else repo.assistantLedger = async cycle => { await release(); return ledger(cycle); };
+
+      const report = await february.admin(actor);
+      const pool = report.pool!;
+      const rows = await ledger(start);
+      assert.deepEqual(rows.map(row => [row.originalCycleStart, row.credits, row.funding?.topUp, row.funding?.adjustment]).sort(), [
+        [januaryStart, -1, -1, 0], [januaryStart, -1, -1, 0], [januaryStart, -1, 0, -1],
+      ]);
+      const current = (await repo.assistantCycle(start))!;
+      assert.deepEqual([current.topUpCredits, current.adjustmentCredits], [2, 2]);
+      assert.deepEqual([pool.allotmentCredits, pool.topUpCredits, pool.adjustmentCredits, pool.usedCredits, pool.balanceCredits],
+        [75, 2, 2, -3, 79]);
+      assert.deepEqual(report.usage!.map(row => [row.userId, row.actions, row.credits]), [[actor.userId, 0, -3]]);
+      assert.deepEqual(await balances(before), assistantBalances(current, rows));
+      assert.deepEqual(await february.pool(actor), pool);
+      assert.deepEqual(await other.assistantLedger(start), []);
+    });
+
+  test(`${kind}: #356 late debit consumes carried top-ups and adjustments exactly once`, async () => {
+    const {repo, actor, billing, february} = await localRollover();
+    const meter = await billing.meter(actor);
+    const next = await february.pool(actor);
+    assert.equal(next.balanceCredits, 79);
+    assert.equal((await repo.assistantCycle(next.cycleStart))!.billedUserCount, 1);
+    assert.equal(await meter.charge('photo', PHOTO_PRICE, zeroUsage, undefined, 'late'), undefined);
+    assert.equal(await meter.charge('photo', PHOTO_PRICE, zeroUsage, undefined, 'late'), undefined);
+    const pool = await february.pool(actor);
+    assert.deepEqual([pool.topUpCredits, pool.adjustmentCredits, pool.balanceCredits], [0, 1, 76]);
+    assert.equal((await repo.assistantLedger(januaryStart)).length, 1);
+    assert.deepEqual((await repo.assistantLedgerEntry(januaryStart, 'late'))?.funding, {topUp: 2, adjustment: 1});
+    await assert.rejects(repo.appendAssistantLedger(legacyDebit('stale')), {code: 'CONFLICT'});
+  });
+  test(`${kind}: #356 late debit cannot reuse credits already spent in the new month`, async () => {
+    const {repo, actor, billing, february} = await localRollover();
+    const meter = await billing.meter(actor);
+    const next = await february.pool(actor);
+    const cycle = (await repo.assistantCycle(next.cycleStart))!;
+    await repo.commitAssistantLedger(Array.from({length: next.balanceCredits}, (_, i) =>
+      ({...legacyDebit('current-' + i), cycleStart: cycle.id})), cycle, (await repo.assistantPlan())!.version);
+    assert.match((await meter.charge('answer', ANSWER_PRICE))!, /withheld/);
+    assert.deepEqual(await repo.assistantLedger(januaryStart), []);
+    assert.equal((await february.pool(actor)).balanceCredits, 0);
+  });
+  if (kind === 'dynamo') test('Dynamo #356 rollover wins after debit reads the old cycle', async () => {
+    const {actor, billing, february, db} = await localRollover();
+    const meter = await billing.meter(actor);
+    db.beforeTransaction = async () => { assert.equal((await february.pool(actor)).balanceCredits, 79); };
+    assert.equal(await meter.charge('photo', PHOTO_PRICE), undefined);
+    assert.equal((await february.pool(actor)).balanceCredits, 76);
+  });
+  for (const writer of ['commit', 'append'] as const)
+    test(`${kind}: #356 rollover recomputes carry after a concurrent ledger ${writer}`, async () => {
+      const {repo, actor, billing, february, db} = await localRollover();
+      const meter = await billing.meter(actor);
+      const spend = async () => {
+        if (writer === 'append') await repo.appendAssistantLedger(legacyDebit('race'));
+        else assert.equal(await meter.charge('answer', ANSWER_PRICE), undefined);
+      };
+      if (kind === 'dynamo') db.beforeTransaction = spend;
+      else {
+        const save = repo.saveAssistantCycle;
+        repo.saveAssistantCycle = async (...args) => {
+          repo.saveAssistantCycle = save;
+          await spend();
+          await save(...args);
+        };
+      }
+      const pool = await february.pool(actor);
+      assert.deepEqual([pool.topUpCredits, pool.adjustmentCredits, pool.balanceCredits], [1, 2, 78]);
+    });
+  for (const timing of ['after', 'during'] as const)
+    test(`${kind}: #356 reservation refund ${timing} rollover restores purchased credit once`, async () => {
+      const {repo, actor, billing, february} = await localRollover();
+      const meter = (await billing.siteChatMeter(actor))!;
+      assert.equal(await meter.reserve!('website-chat-answer', ANSWER_PRICE), undefined);
+      const roll = async () => { assert.equal((await february.pool(actor)).topUpCredits, 1); };
+      if (timing === 'after') await roll();
+      else {
+        const commit = repo.commitAssistantLedger;
+        repo.commitAssistantLedger = async (...args) => {
+          repo.commitAssistantLedger = commit;
+          await roll();
+          await commit(...args);
+        };
+      }
+      await meter.releaseReservation!();
+      assert.equal(await meter.finish(), 0);
+      await february.siteChatMeter(actor);
+      const pool = await february.pool(actor);
+      assert.deepEqual([pool.topUpCredits, pool.adjustmentCredits, pool.balanceCredits], [2, 2, 79]);
+      assert.equal((await repo.assistantLedger(pool.cycleStart)).filter(row => row.actionClass === 'refund').length, 1);
+      assert.deepEqual(await repo.pendingAssistantRefunds(), []);
+    });
   async function legacyChat(outcome: 'pending' | 'delivered' | 'paid' | 'topUp' = 'pending') {
     const db = transport();
     const s = await settlementSetup(kind, 1, 0, db);
@@ -821,8 +1130,25 @@ for (const kind of ['memory', 'dynamo'] as const) {
     }
     assert.deepEqual(await repo.pendingAssistantRefunds(), []);
     assert.deepEqual(await repo.pendingAssistantReservations(), []);
-    return {...s, marker};
+    return {...s, marker, db};
   }
+  test(`${kind}: #359 legacy funding replay survives skipped months and fresh billing instances`, async () => {
+    const {repo, actor, db} = await legacyChat('topUp');
+    const count = ASSISTANT_RECOVERY_LIMIT * 3;
+    const cycle = (await repo.assistantCycle(januaryStart))!;
+    await repo.saveAssistantCycle({...cycle, topUpCredits: count + 2, version: cycle.version + 1}, cycle.version);
+    for (let i = 0; i < count; i++) await repo.appendAssistantLedger(legacyDebit('before-' + i));
+    const now = () => new Date('2026-04-01');
+    for (let i = 0; i < 10; i++) {
+      db.ledgerPages.length = 0;
+      await new AssistantBilling(repo, now).siteChatMeter(actor);
+      assert.ok(db.ledgerPages.length <= 1 && db.ledgerPages.every(size => size <= ASSISTANT_RECOVERY_LIMIT));
+    }
+    const pool = await new AssistantBilling(repo, now).pool(actor);
+    assert.equal(pool.topUpCredits, 2);
+    assert.equal(pool.adjustmentCredits, 0);
+    assert.deepEqual((await repo.assistantLedger(pool.cycleStart)).map(row => row.id), ['turn-refund']);
+  });
   for (const scenario of ['same cycle', 'renewal', 'topUp', 'skipped months'] as const)
     test(`${kind}: #353 restores a pre-upgrade chat refund once (${scenario})`, async () => {
       const {repo, other, actor, billing, marker} = await legacyChat(scenario === 'topUp' ? 'topUp' : 'pending');
@@ -837,6 +1163,8 @@ for (const kind of ['memory', 'dynamo'] as const) {
       assert.equal(pool.balanceCredits, same ? 1 : pool.allotmentCredits + (purchased ? 2 : 1));
       assert.equal(pool.adjustmentCredits, same || purchased ? 0 : 1);
       assert.equal(pool.topUpCredits, purchased ? 2 : 0);
+      assert.equal(pool.usedCredits, same ? 0 : -1);
+      assert.equal((await later.usage(actor)).byUser.reduce((sum, row) => sum + row.credits, 0), pool.usedCredits);
       assert.equal(await repo.importPendingAssistantRefund(marker), false, 'a stale reader cannot reopen the refund');
       let imports = 0;
       repo.importPendingAssistantRefund = async () => { imports++; return false; };
@@ -1313,4 +1641,130 @@ test('step and time limits retain usage from every returned round', async () => 
     for (const key of Object.keys(fake.lastUsage) as (keyof typeof fake.lastUsage)[])
       assert.equal(rows.reduce((sum, row) => sum + row[key], 0), fake.lastUsage[key] * fake.count);
   }
+});
+
+test('help links follow article order across searches, deduplicate and stop at three articles', async () => {
+  const search = (query: string): AssistantMessage => ({role: 'assistant', content: [{toolUse: {name: 'search_help', toolUseId: query, input: {query}}}]});
+  const recon = search('How do I record a reconditioning cost?');
+  const s = await setup(new Fake([recon, reply, recon, search('record a reconditioning cost'), search('equity mining'), search('scan VIN'), reply]));
+  await s.plan();
+  const pair = [
+    {kind: 'read', title: 'How to track reconditioning steps and costs before a car goes on sale', url: 'https://freedms.co/help/reconditioning'},
+    {kind: 'open', route: '#/recon'},
+    {kind: 'read', title: 'How to check AI credits, review charges and join the waiting list', url: 'https://freedms.co/help/ai-credits'},
+  ];
+  assert.deepEqual((await s.chat()).data.links, pair);
+  assert.deepEqual((await s.chat()).data.links, [...pair,
+    {kind: 'read', title: 'How to find past customers who may be ready to trade', url: 'https://freedms.co/help/equity-mining'},
+    {kind: 'open', route: '#/equity'},
+  ]);
+});
+
+test('a free help turn leaves no links or charges on the next turn beyond the requested write', async () => {
+  const s = await setup(new Fake([calls('search_help'), reply, calls('create_customer'), reply]));
+  await s.plan();
+  const help = (await s.chat()).data;
+  assert.equal(help.creditsUsed, 0);
+  assert.equal(help.links.length, 1);
+  const work = (await s.chat()).data;
+  assert.equal('links' in work, false);
+  assert.deepEqual(work.transcript, [{tool: 'create_customer', ok: true}]);
+  assert.equal(work.creditsUsed, 2);
+  assert.equal((await s.get('/assistant/pool')).data.usedCredits, 2);
+});
+
+const gap = 'How do I enable fingerprint authentication?';
+const helpCall = (name: string, input: Record<string, string>): AssistantMessage =>
+  ({role: 'assistant', content: [{toolUse: {name, input, toolUseId: name}}]});
+const searchGap = helpCall('search_help', {query: gap});
+const fileGap = (question = gap) => helpCall('submit_help_request', {question});
+async function helpChat(s: Awaited<ReturnType<typeof setup>>, turns: string[], surface?: string) {
+  const messages = turns.map((text, index) => ({role: index % 2 ? 'assistant' : 'user', text}));
+  const result = await s.handle({method: 'POST', path: '/assistant/chat', claims: s.auth(),
+    body: JSON.stringify({messages, context: surface ? {surface} : undefined})});
+  assert.equal(result.statusCode, 200, result.body);
+  return JSON.parse(result.body).data;
+}
+
+for (const extra of [false, true]) {
+  test(`help filing with ${extra ? 'one' : 'no'} record write settles only record credits and retains usage`, async () => {
+    const s = await setup(new Fake([searchGap, fileGap(), ...(extra ? [calls('create_customer')] : []), reply]));
+    await s.plan();
+    const result = await helpChat(s, [gap, 'Shall I file?', 'Yes'], 'vehicles');
+    assert.equal(result.creditsUsed, extra ? 2 : 0);
+    const rows = await s.repo.assistantLedger('2026-01-01');
+    assert.deepEqual(rows.map(r => r.action), ['search_help', 'submit_help_request', ...(extra ? ['create_customer'] : []), 'provider-usage']);
+    assert.equal(rows[1].credits, 0);
+    assert.ok(rows.every(r => r.inputTokens === 10 && r.outputTokens === 5));
+    const [idea] = (await s.get('/ideas')).data;
+    assert.equal(idea.kind, 'needs help article');
+    assert.equal(idea.title, gap);
+    assert.equal(idea.description, gap + '\n\nArticles tried: none\nScreen: vehicles');
+    assert.equal(idea.surface, 'vehicles');
+    assert.deepEqual((await s.get('/ideas/dealership', 'B')).data, []);
+    assert.deepEqual(await s.repositories.ideasQueue(), [idea]);
+    const events = (await s.repo.events()).filter(e => e.type === 'idea.submitted');
+    assert.equal(events.length, 1);
+    assert.equal(events[0].aggregateId, idea.id);
+    assert.equal(events[0].actorType, 'agent');
+  });
+}
+
+test('help filing requires a successful search this invocation and only the latest dealer can reject a match', async () => {
+  const question = 'How do I scan a VIN?';
+  for (const [search, latest, allowed] of [
+    [false, "That didn't answer my question", false], [true, 'Please file', false],
+    [true, "It didn't answer me", true], [true, 'That doesn’t answer it', true],
+    [true, 'Not helpful', true], [true, "I still don't understand", true], [true, "That article didn't help", true],
+  ] as const) {
+    const s = await setup(new Fake([calls('search_help'), reply, ...(search ? [calls('search_help')] : []), fileGap(question), reply]));
+    await s.plan();
+    await helpChat(s, [question]);
+    const result = await helpChat(s, ['Not helpful', 'Try again', question, "That didn't answer it", latest]);
+    assert.equal(result.transcript.at(-1).ok, allowed);
+    assert.equal(result.creditsUsed, 0);
+    const ideas = await s.repo.ideas();
+    assert.equal(ideas.length, Number(allowed));
+    if (allowed) {
+      assert.equal(ideas[0].surface, '');
+      assert.equal(ideas[0].description, question + '\n\nArticles tried: ' + result.links[0].url.split('/').at(-1));
+    }
+  }
+});
+
+test('record details and invented questions cannot enter Ideas or charge credits', async () => {
+  for (const detail of ['(555) 123-4567', '1HGCM82633A004352', 'stock #A123', 'STOCK-98', 'stock number B-22', 'DEMO-101', 'invented']) {
+    const question = gap + ' ' + detail;
+    const s = await setup(new Fake([searchGap, fileGap(question), reply]));
+    await s.plan();
+    const result = await helpChat(s, [detail === 'invented' ? gap : question]);
+    assert.equal(result.transcript.at(-1).ok, false);
+    assert.equal(result.creditsUsed, 0);
+    assert.deepEqual(await s.repo.ideas(), []);
+    assert.ok(!(await s.repo.events()).some(e => e.type === 'idea.submitted'));
+  }
+});
+
+test('demo assistant offers first, then searches again and confirms the filing and where to watch', async () => {
+  const s = await setup(new LocalAssistantProvider());
+  await s.plan();
+  const offer = await helpChat(s, [gap]);
+  assert.match(offer.reply, /file.*Ideas/);
+  assert.deepEqual(await s.repo.ideas(), []);
+  const result = await helpChat(s, [gap, offer.reply, 'Yes, please.']);
+  assert.ok(result.reply.includes(gap), result.reply);
+  assert.match(result.reply, /filed.*Ideas under Workspace/);
+  assert.equal(result.creditsUsed, 0);
+  assert.equal((await s.repo.ideas()).length, 1);
+});
+
+test('demo assistant asks for a clean restatement before filing a question with a stock number', async () => {
+  const s = await setup(new LocalAssistantProvider());
+  await s.plan();
+  const question = gap + ' Stock #A123';
+  const offer = await helpChat(s, [question]);
+  const result = await helpChat(s, [question, offer.reply, 'Yes']);
+  assert.match(result.reply, /restate the question without record details/i);
+  assert.equal(result.creditsUsed, 0);
+  assert.deepEqual(await s.repo.ideas(), []);
 });

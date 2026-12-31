@@ -5,6 +5,7 @@ import { defaultSettings, isOverdue, type CustomerInput, type Lead } from '@free
 import { MemoryRepositories } from '../src/memory.js';
 import { createHandler, type ApiRequest } from '../src/handler.js';
 import { LocalTokens } from '../src/auth.js';
+import { createLead } from '../src/crm.js';
 import { parseAdf } from '../src/adf.js';
 const now = new Date('2026-10-19T12:00:00Z');
 const fixture = (name: string) => readFileSync(new URL(`./fixtures/${name}.adf.xml`, import.meta.url), 'utf8');
@@ -200,14 +201,96 @@ test('ADF body replays dedupe through day 30 and restart the window on a new lea
   assert.equal(repositories.eventsForTest('A').filter(e => e.type === 'lead.created' && e.aggregateId === lead.id).length, 1);
 });
 
+const withoutProvider = fixture('website').replace(' source="Dealer Website"', '').replace(/<vendor>.*<\/vendor>|<provider>.*<\/provider>/g, '');
+// Before #337, every capture ID was the UUIDv8 derived from SHA-256 of the exact XML.
+for (const [description, body, captureId, days] of [
+  ['a provider and submission ID', fixture('website'), '24293e9f-e120-857d-aa52-1313e798875d', 60],
+  ['a submission ID alone', withoutProvider, '6d9b68d2-97b4-8951-8567-32b9cb32af24', 60],
+  ['no submission ID', withoutSubmissionId, 'c15fd4fb-3666-8056-bea7-eaa10064a93c', 30]
+] as const) {
+  test(`ADF replays a pre-#337 import with ${description}`, async () => {
+    const {call, intake, repositories} = await setup();
+    const {token} = (await call('A', 'POST', '/intake-token', {})).data;
+    const repo = repositories.forTenant('A');
+    const first = await createLead(repo, {tenantId: 'A', userId: 'intake', role: 'staff'},
+      {...parseAdf(body).input, captureId}, now);
+    const events = repositories.eventsForTest('A').length;
+    const later = new Date(now.getTime() + days * 86400000);
+    const replay = await intake(token, body, undefined, later);
+    assert.deepEqual(replay.data, first);
+    assert.equal((await repo.crmList('lead')).length, 1);
+    assert.equal((await repo.crmList('customer')).length, 1);
+    assert.equal(repositories.eventsForTest('A').length, events);
+
+    // The old body hash never matched an edited name, even with the same submission ID.
+    const edited = await intake(token, body.replace('Jamie', 'James'), undefined, later);
+    assert.notEqual(edited.data.lead.id, first.lead.id);
+    assert.equal(edited.data.lead.customer.name, 'James Rivera');
+  });
+}
+
+test('ADF submission IDs are scoped to provider and dealership', async () => {
+  const {call, intake, repositories} = await setup();
+  const {token} = (await call('A', 'POST', '/intake-token', {})).data;
+  const website = fixture('website').replace('web-123', '123');
+  const referral = fixture('referral').replace('<prospect>', '<prospect><id source="Referral website">123</id>');
+  const first = (await intake(token, website)).data.lead;
+  const second = (await intake(token, referral)).data.lead;
+  assert.notEqual(first.id, second.id);
+  assert.notEqual(first.customerId, second.customerId);
+  assert.equal(first.customer.name, 'Jamie Rivera');
+  assert.equal(first.vehicleDescription, '2003 Honda Accord EX 1HGCM82633A004352 H123');
+  assert.equal(second.customer.name, 'Sam & Alex Test');
+  assert.equal(second.vehicleDescription, '2024 Toyota Camry');
+  const otherToken = (await call('B', 'POST', '/intake-token', {})).data.token;
+  const other = (await intake(otherToken, website)).data.lead;
+  assert.equal(other.tenantId, 'B');
+  assert.notEqual(other.customerId, first.customerId);
+  assert.equal((await repositories.forTenant('A').crmList('lead')).length, 2);
+  assert.equal((await repositories.forTenant('B').crmList('lead')).length, 1);
+});
+
+test('ADF distinguishes changes to each provider identity field', async () => {
+  const {call, intake, repositories} = await setup();
+  const {token} = (await call('A', 'POST', '/intake-token', {})).data;
+  const body = fixture('website');
+  await intake(token, body);
+  for (const field of ['source="Dealer Website"', '>Dealer Website<', 'Contact form', 'Independent Motors']) {
+    const changed = field.replace(/Website|form|Motors/, 'Other');
+    assert.equal((await intake(token, body.replace(field, changed))).status, 201);
+  }
+  assert.equal((await repositories.forTenant('A').crmList('lead')).length, 5);
+});
+
 test('ADF provider submission ID dedupes changed bodies even after 60 days', async () => {
   const {call, intake, repositories} = await setup();
   const {token} = (await call('A', 'POST', '/intake-token', {})).data;
   const body = fixture('website');
   const first = await intake(token, body);
-  const replay = await intake(token, body.replace('Jamie', 'James'), undefined, new Date(now.getTime() + 60 * 86400000));
-  assert.equal(replay.data.lead.id, first.data.lead.id);
+  const events = repositories.eventsForTest('A').length;
+  const changed = body.replace('Jamie', 'James').replaceAll('Dealer Website', ' dealer   WEBSITE ');
+  const replay = await intake(token, changed, undefined, new Date(now.getTime() + 60 * 86400000));
+  assert.deepEqual(replay.data, first.data);
   assert.equal((await repositories.forTenant('A').crmList('lead')).length, 1);
+  assert.equal((await repositories.forTenant('A').crmList('customer')).length, 1);
+  assert.equal(repositories.eventsForTest('A').length, events);
+});
+
+test('ADF keeps the legacy capture ID without provider details and finds it when details arrive later', async () => {
+  const {call, intake, repositories} = await setup();
+  const {token} = (await call('A', 'POST', '/intake-token', {})).data;
+  const body = withoutProvider;
+  const first = await intake(token, body);
+  assert.equal(first.data.captureId, 'f3ac52ea-0c80-83a0-8a64-32eab2273f17');
+  const events = repositories.eventsForTest('A').length;
+  const later = new Date(now.getTime() + 60 * 86400000);
+  for (const xml of [body, fixture('website')]) {
+    const replay = await intake(token, xml.replace('Jamie', 'James'), undefined, later);
+    assert.deepEqual(replay.data, first.data);
+  }
+  assert.equal((await repositories.forTenant('A').crmList('lead')).length, 1);
+  assert.equal((await repositories.forTenant('A').crmList('customer')).length, 1);
+  assert.equal(repositories.eventsForTest('A').length, events);
 });
 
 test('fresh ADF handlers share 100 attempts per tenant per minute', async () => {

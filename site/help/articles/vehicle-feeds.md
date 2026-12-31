@@ -1,6 +1,7 @@
 ---
 title: How to share vehicle feeds with listing services and your website provider
 audience: public
+route: #/feeds
 group: Add inventory
 who: For dealers sending inventory to Facebook Marketplace, Google Vehicle Ads, Carsforsale.com or a website provider.
 deploy: 2026-12
