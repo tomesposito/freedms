@@ -1,0 +1,440 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "FreeDMS support email forwarding to one verified operator inbox",
+  "Parameters": {
+    "Deployment": {
+      "Type": "String",
+      "AllowedPattern": "[a-z][a-z0-9-]{0,35}",
+      "Default": "freedms-support"
+    },
+    "Domain": {
+      "Type": "String",
+      "AllowedPattern": "[a-z0-9][a-z0-9.-]+[a-z0-9]",
+      "Default": "freedms.co"
+    },
+    "Destination": {
+      "Type": "String",
+      "NoEcho": true,
+      "AllowedPattern": "[^ @\\r\\n]+@[^ @\\r\\n]+\\.[^ @\\r\\n]+"
+    },
+    "ZoneId": {
+      "Type": "String",
+      "AllowedPattern": "Z[A-Z0-9]+",
+      "Description": "Existing Route 53 public hosted zone ID for Domain"
+    },
+    "PublishMx": {
+      "Type": "String",
+      "Default": "true",
+      "AllowedValues": [
+        "true",
+        "false"
+      ]
+    },
+    "ActiveRuleSet": {
+      "Type": "String",
+      "Description": "Existing active SES receipt rule set. This stack adds one rule without replacing other domains."
+    }
+  },
+  "Conditions": {
+    "PublishMx": {
+      "Fn::Equals": [
+        {
+          "Ref": "PublishMx"
+        },
+        "true"
+      ]
+    }
+  },
+  "Resources": {
+    "MailBucket": {
+      "Type": "AWS::S3::Bucket",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "BucketEncryption": {
+          "ServerSideEncryptionConfiguration": [
+            {
+              "ServerSideEncryptionByDefault": {
+                "SSEAlgorithm": "AES256"
+              }
+            }
+          ]
+        },
+        "OwnershipControls": {
+          "Rules": [
+            {
+              "ObjectOwnership": "BucketOwnerEnforced"
+            }
+          ]
+        },
+        "PublicAccessBlockConfiguration": {
+          "BlockPublicAcls": true,
+          "BlockPublicPolicy": true,
+          "IgnorePublicAcls": true,
+          "RestrictPublicBuckets": true
+        },
+        "LifecycleConfiguration": {
+          "Rules": [
+            {
+              "Id": "raw-retention",
+              "Status": "Enabled",
+              "Prefix": "raw/",
+              "ExpirationInDays": 7
+            },
+            {
+              "Id": "receipt-retention",
+              "Status": "Enabled",
+              "Prefix": "receipts/",
+              "ExpirationInDays": 30
+            }
+          ]
+        }
+      }
+    },
+    "MailBucketPolicy": {
+      "Type": "AWS::S3::BucketPolicy",
+      "Properties": {
+        "Bucket": {
+          "Ref": "MailBucket"
+        },
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:*",
+              "Resource": [
+                {
+                  "Fn::GetAtt": [
+                    "MailBucket",
+                    "Arn"
+                  ]
+                },
+                {
+                  "Fn::Sub": "${MailBucket.Arn}/*"
+                }
+              ],
+              "Condition": {
+                "Bool": {
+                  "aws:SecureTransport": "false"
+                }
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "ses.amazonaws.com"
+              },
+              "Action": "s3:PutObject",
+              "Resource": {
+                "Fn::Sub": "${MailBucket.Arn}/raw/*"
+              },
+              "Condition": {
+                "StringEquals": {
+                  "AWS:SourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  },
+                  "AWS:SourceArn": {
+                    "Fn::Sub": "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:receipt-rule-set/${ActiveRuleSet}:receipt-rule/freedms-support"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "Failures": {
+      "Type": "AWS::SQS::Queue",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "SqsManagedSseEnabled": true,
+        "MessageRetentionPeriod": 604800
+      }
+    },
+    "Role": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "bounded-forwarding",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "s3:GetObject",
+                  "Resource": [
+                    {
+                      "Fn::Sub": "${MailBucket.Arn}/raw/*"
+                    },
+                    {
+                      "Fn::Sub": "${MailBucket.Arn}/receipts/*"
+                    }
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "s3:PutObject",
+                  "Resource": {
+                    "Fn::Sub": "${MailBucket.Arn}/receipts/*"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ses:SendEmail",
+                    "ses:SendRawEmail"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/${Domain}"
+                    },
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/${Destination}"
+                    }
+                  ],
+                  "Condition": {
+                    "StringEquals": {
+                      "ses:FromAddress": {
+                        "Fn::Sub": "support@${Domain}"
+                      }
+                    },
+                    "ForAllValues:StringEquals": {
+                      "ses:Recipients": [
+                        {
+                          "Ref": "Destination"
+                        }
+                      ]
+                    },
+                    "Null": {
+                      "ses:Recipients": "false"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${Deployment}-contact-forwarder:*"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "sqs:SendMessage",
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "Failures",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Logs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": {
+          "Fn::Sub": "/aws/lambda/${Deployment}-contact-forwarder"
+        },
+        "RetentionInDays": 7
+      }
+    },
+    "Function": {
+      "Type": "AWS::Lambda::Function",
+      "DependsOn": [
+        "Logs"
+      ],
+      "Properties": {
+        "FunctionName": {
+          "Fn::Sub": "${Deployment}-contact-forwarder"
+        },
+        "Runtime": "nodejs24.x",
+        "Architectures": [
+          "arm64"
+        ],
+        "Handler": "index.handler",
+        "Role": {
+          "Fn::GetAtt": [
+            "Role",
+            "Arn"
+          ]
+        },
+        "Timeout": 60,
+        "MemorySize": 512,
+        "ReservedConcurrentExecutions": 1,
+        "Environment": {
+          "Variables": {
+            "MAIL_BUCKET": {
+              "Ref": "MailBucket"
+            },
+            "MAIL_DESTINATION": {
+              "Ref": "Destination"
+            },
+            "MAIL_SENDER": {
+              "Fn::Sub": "support@${Domain}"
+            },
+            "MAIL_SUPPORT": {
+              "Fn::Sub": "support@${Domain}"
+            }
+          }
+        },
+        "Code": {
+          "ZipFile": "'use strict';\nconst { randomUUID } = require('node:crypto');\nconst MAX_INPUT = 25 * 1024 * 1024, MAX_OUTPUT = 40 * 1024 * 1024;\nconst fail = code => { throw Error(code); };\nfunction settings(env) {\n  const email = value => typeof value === 'string' && /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$/.test(value) && value.length <= 254;\n  const aliases = [env.MAIL_SUPPORT];\n  if (!email(env.MAIL_DESTINATION) || !email(env.MAIL_SENDER) || aliases.some(a => !email(a))\n    || new Set(aliases).size !== 1 || aliases.includes(env.MAIL_DESTINATION)\n    || !aliases.includes(env.MAIL_SENDER) || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(env.MAIL_BUCKET ?? '')) fail('MAIL_CONFIGURATION_INVALID');\n  return { sender: env.MAIL_SENDER, destination: env.MAIL_DESTINATION, aliases, bucket: env.MAIL_BUCKET };\n}\nfunction envelope(event, config) {\n  if (!Array.isArray(event?.Records) || event.Records.length !== 1) fail('MAIL_EVENT_INVALID');\n  const record = event.Records[0], mail = record.ses?.mail, receipt = record.ses?.receipt;\n  if (record.eventSource !== 'aws:ses' || !/^[A-Za-z0-9-]{1,128}$/.test(mail?.messageId ?? '')\n    || !Array.isArray(receipt?.recipients) || !receipt.recipients.length\n    || receipt.recipients.some(a => !config.aliases.includes(a))) fail('MAIL_ENVELOPE_DENIED');\n  if (receipt.spamVerdict?.status !== 'PASS' || receipt.virusVerdict?.status !== 'PASS') fail('MAIL_QUARANTINED');\n  return { id: mail.messageId, aliases: [...new Set(receipt.recipients)] };\n}\nfunction rawMessage(bytes, config, aliases) {\n  if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > MAX_INPUT) fail('MAIL_SIZE_LIMIT');\n  const boundary = 'freedms-' + randomUUID();\n  // Original headers never become forwarding headers. Preserve the exact bytes\n  // as an attachment, including forged To/Bcc/From/Subject fields.\n  const encoded = bytes.toString('base64').match(/.{1,76}/g).join('\\r\\n');\n  const result = Buffer.from([\n    `From: ${config.sender}`, `To: ${config.destination}`, 'Subject: FreeDMS support - forwarded email',\n    'Auto-Submitted: auto-generated', 'MIME-Version: 1.0',\n    `Content-Type: multipart/mixed; boundary=\"${boundary}\"`, '', `--${boundary}`,\n    'Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: 7bit', '',\n    `Mail received for ${aliases.join(', ')}. The original message is attached.`, '', `--${boundary}`,\n    'Content-Type: application/octet-stream; name=\"original.eml\"',\n    'Content-Disposition: attachment; filename=\"original.eml\"', 'Content-Transfer-Encoding: base64', '', encoded,\n    `--${boundary}--`, '',\n  ].join('\\r\\n'));\n  if (result.length > MAX_OUTPUT) fail('MAIL_SIZE_LIMIT');\n  return result;\n}\nasync function forward(event, env, io) {\n  const config = settings(env), message = envelope(event, config), key = 'raw/' + message.id;\n  const size = await io.size(config.bucket, key);\n  if (!Number.isSafeInteger(size) || size < 1 || size > MAX_INPUT) fail('MAIL_SIZE_LIMIT');\n  const bytes = await io.read(config.bucket, key, size);\n  if (bytes.length !== size) fail('MAIL_OBJECT_CHANGED');\n  const raw = rawMessage(bytes, config, message.aliases);\n  const claim = await io.claim(config.bucket, 'receipts/' + message.id, { state: 'claimed', at: new Date().toISOString() });\n  if (!claim) {\n    const prior = await io.receipt(config.bucket, 'receipts/' + message.id);\n    if (prior.state === 'sent') return { state: 'duplicate' };\n    fail('MAIL_RECONCILIATION_REQUIRED');\n  }\n  let sent;\n  try { sent = await io.send(config.sender, config.destination, raw); }\n  catch { fail('MAIL_SEND_RECONCILIATION_REQUIRED'); }\n  if (typeof sent !== 'string' || !sent) fail('MAIL_SEND_RECONCILIATION_REQUIRED');\n  await io.complete(config.bucket, 'receipts/' + message.id, { state: 'sent', at: new Date().toISOString(), messageId: sent });\n  return { state: 'sent' };\n}\nexports.settings = settings; exports.envelope = envelope; exports.rawMessage = rawMessage;\nexports.forward = forward; exports.MAX_INPUT = MAX_INPUT;\nexports.handler = async event => {\n  const { S3Client, HeadObjectCommand, GetObjectCommand, PutObjectCommand } = await import('@aws-sdk/client-s3');\n  const { SESv2Client, SendEmailCommand } = await import('@aws-sdk/client-sesv2');\n  const s3 = new S3Client({ maxAttempts: 2 });\n  // A retried SendEmail could duplicate an accepted message after a lost response.\n  const ses = new SESv2Client({ maxAttempts: 1 });\n  const io = {\n    size: async (Bucket, Key) => (await s3.send(new HeadObjectCommand({ Bucket, Key }))).ContentLength,\n    read: async (Bucket, Key, limit) => {\n      const r = await s3.send(new GetObjectCommand({ Bucket, Key }));\n      if (r.ContentLength !== limit) { r.Body?.destroy(); fail('MAIL_OBJECT_CHANGED'); }\n      const chunks = []; let length = 0;\n      for await (const chunk of r.Body) {\n        length += chunk.length;\n        if (length > limit) { r.Body.destroy(); fail('MAIL_SIZE_LIMIT'); }\n        chunks.push(chunk);\n      }\n      return Buffer.concat(chunks, length);\n    },\n    claim: async (Bucket, Key, value) => {\n      try { await s3.send(new PutObjectCommand({ Bucket, Key, Body: JSON.stringify(value), ContentType: 'application/json', ServerSideEncryption: 'AES256', IfNoneMatch: '*' })); return true; }\n      catch (e) { if (e.$metadata?.httpStatusCode === 412) return false; throw e; }\n    },\n    receipt: async (Bucket, Key) => JSON.parse((await io.read(Bucket, Key, await io.size(Bucket, Key))).toString()),\n    complete: async (Bucket, Key, value) => s3.send(new PutObjectCommand({ Bucket, Key, Body: JSON.stringify(value), ContentType: 'application/json', ServerSideEncryption: 'AES256' })),\n    send: async (sender, destination, bytes) => (await ses.send(new SendEmailCommand({ FromEmailAddress: sender,\n      Destination: { ToAddresses: [destination] }, Content: { Raw: { Data: bytes } } })).catch(error => {\n        const denied = error.name === 'AccessDeniedException';\n        // Emit only fixed classifications; provider messages can contain private identities.\n        const code = denied ? (String(error.message).includes('identity/' + destination) ? 'MAIL_DESTINATION_IDENTITY_DENIED' : 'MAIL_SEND_ACCESS_DENIED')\n          : ['MessageRejected','BadRequestException','TooManyRequestsException','MailFromDomainNotVerifiedException'].includes(error.name) ? 'MAIL_PROVIDER_' + error.name.replace(/([a-z])([A-Z])/g, '$1_$2').toUpperCase() : 'MAIL_PROVIDER_FAILED';\n        console.error(code); throw Error('MAIL_SEND_RECONCILIATION_REQUIRED');\n      })).MessageId,\n  };\n  try { return await forward(event, process.env, io); }\n  catch (error) {\n    // Only a stable code reaches logs. Provider errors may contain addresses.\n    const code = /^MAIL_[A-Z_]+$/.test(error.message) ? error.message : 'MAIL_OPERATION_FAILED';\n    console.error(code); throw Error(code);\n  }\n};\n"
+        }
+      }
+    },
+    "Retry": {
+      "Type": "AWS::Lambda::EventInvokeConfig",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "Function"
+        },
+        "Qualifier": "$LATEST",
+        "MaximumEventAgeInSeconds": 3600,
+        "MaximumRetryAttempts": 0,
+        "DestinationConfig": {
+          "OnFailure": {
+            "Destination": {
+              "Fn::GetAtt": [
+                "Failures",
+                "Arn"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "Permission": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "Action": "lambda:InvokeFunction",
+        "FunctionName": {
+          "Ref": "Function"
+        },
+        "Principal": "ses.amazonaws.com",
+        "SourceAccount": {
+          "Ref": "AWS::AccountId"
+        },
+        "SourceArn": {
+          "Fn::Sub": "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:receipt-rule-set/${ActiveRuleSet}:receipt-rule/freedms-support"
+        }
+      }
+    },
+    "Rule": {
+      "Type": "AWS::SES::ReceiptRule",
+      "DependsOn": [
+        "MailBucketPolicy",
+        "Permission",
+        "Retry"
+      ],
+      "Properties": {
+        "RuleSetName": {
+          "Ref": "ActiveRuleSet"
+        },
+        "Rule": {
+          "Name": "freedms-support",
+          "Enabled": true,
+          "ScanEnabled": true,
+          "TlsPolicy": "Optional",
+          "Recipients": [
+            {
+              "Fn::Sub": "support@${Domain}"
+            }
+          ],
+          "Actions": [
+            {
+              "S3Action": {
+                "BucketName": {
+                  "Ref": "MailBucket"
+                },
+                "ObjectKeyPrefix": "raw/"
+              }
+            },
+            {
+              "LambdaAction": {
+                "FunctionArn": {
+                  "Fn::GetAtt": [
+                    "Function",
+                    "Arn"
+                  ]
+                },
+                "InvocationType": "Event"
+              }
+            },
+            {
+              "StopAction": {
+                "Scope": "RuleSet"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "Mx": {
+      "Type": "AWS::Route53::RecordSet",
+      "Condition": "PublishMx",
+      "DependsOn": [
+        "Rule"
+      ],
+      "Properties": {
+        "HostedZoneId": {
+          "Ref": "ZoneId"
+        },
+        "Name": {
+          "Ref": "Domain"
+        },
+        "Type": "MX",
+        "TTL": "300",
+        "ResourceRecords": [
+          {
+            "Fn::Sub": "10 inbound-smtp.${AWS::Region}.amazonaws.com"
+          }
+        ]
+      }
+    }
+  },
+  "Outputs": {
+    "Bucket": {
+      "Value": {
+        "Ref": "MailBucket"
+      }
+    },
+    "Function": {
+      "Value": {
+        "Ref": "Function"
+      }
+    },
+    "RuleSet": {
+      "Value": {
+        "Ref": "ActiveRuleSet"
+      }
+    },
+    "Failures": {
+      "Value": {
+        "Ref": "Failures"
+      }
+    }
+  }
+}
