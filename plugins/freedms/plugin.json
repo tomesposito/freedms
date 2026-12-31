@@ -1,5 +1,5 @@
 {
-  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "freedms",
   "version": "0.1.0",
   "description": "Access dealership inventory, sales leads, deals, service, parts, and reporting in your connected FreeDMS workspace.",

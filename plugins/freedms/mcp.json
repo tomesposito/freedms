@@ -1,5 +1,5 @@
 {
-  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json",
   "mcpServers": {
     "freedms": {
       "type": "streamable-http",
@@ -8,6 +8,8 @@
         "com.openai": {
           "auth": {
             "type": "oauth",
+            "authorizationUrl": "https://app.freedms.co/?mcp_oauth=1",
+            "tokenUrl": "https://app.freedms.co/api/mcp/oauth/token",
             "client": {"mode": "dcr"},
             "resource": "https://app.freedms.co/api/mcp",
             "registrationUrl": "https://app.freedms.co/api/mcp/register",
