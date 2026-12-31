@@ -1,0 +1,21 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "freedms": {
+      "type": "streamable-http",
+      "url": "https://app.freedms.co/api/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "client": {"mode": "dcr"},
+            "resource": "https://app.freedms.co/api/mcp",
+            "registrationUrl": "https://app.freedms.co/api/mcp/register",
+            "baseScopes": ["freedms/mcp.read"],
+            "defaultScopes": ["freedms/mcp.read", "freedms/mcp.write"]
+          }
+        }
+      }
+    }
+  }
+}
