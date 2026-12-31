@@ -1,5 +1,5 @@
 import type { Vehicle } from '@freedms/shared';
-import { ASSISTANT_SETTLEMENT_RESERVE_MS, expired, withinAssistantBudget } from './assistant.js';
+import { ASSISTANT_SETTLEMENT_RESERVE_MS, assistantToolCalls, expired, withinAssistantBudget } from './assistant.js';
 import { ANSWER_PRICE, AssistantBilling, zeroUsage, type AssistantMeter } from './assistant-billing.js';
 import type { AssistantMessage, AssistantProvider, AssistantToolSpec } from './assistant-provider.js';
 import { assistantFailure, assistantFinalText } from './assistant-provider.js';
@@ -887,7 +887,7 @@ export async function runSiteChat(args: {
       if (answer === expired) { captureRoundUsage(); throw assistantFailure(); }
       captureRoundUsage(roundUsage ?? provider.lastUsage);
       if (remainingWork() <= 0) throw assistantFailure();
-      const calls = answer.content?.flatMap(block => block.toolUse ? [block.toolUse] : []) ?? [];
+      const calls = assistantToolCalls(answer, siteChatToolSpecs);
       if (!calls.length) {
         // #372: the same final-response validation as the in-app assistant
         // (#257/#371): whitespace-only text, leaked tool-call markup and a

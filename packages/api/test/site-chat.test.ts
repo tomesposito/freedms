@@ -66,6 +66,18 @@ async function setup(provider: AssistantProvider = new FakeProvider()) {
   return {repositories, handler, newHandler, admin, add, enableChat, get, chat, pool, provider};
 }
 
+test('#380 store_info replays an empty argument object to Converse', async () => {
+  let replayed: unknown;
+  const {enableChat, chat} = await setup({configured: true, async converse(messages) {
+    if (messages.length === 1) return {role: 'assistant', content: [{toolUse: {toolUseId: 'store', name: 'store_info', input: {'': {}}}}]};
+    replayed = messages.at(-2)?.content?.[0].toolUse?.input;
+    return {role: 'assistant', content: [{text: 'Call 555-123-4567.'}]};
+  }});
+  await enableChat();
+  assert.equal((await chat({message: 'What is your phone number?'})).statusCode, 200);
+  assert.deepEqual(replayed, {});
+});
+
 test('toggle off by default: no chat markup, no chat endpoint, settings validate the toggle', async () => {
   const {add, get, chat, admin} = await setup();
   await add();

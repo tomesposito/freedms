@@ -355,6 +355,21 @@ for (const [extra, expected] of [[[], 0], [['search_vehicles'], 1], [['create_cu
     assert.equal(rows.reduce((sum, row) => sum + row.outputTokens, 0), 10);
   });
 }
+test('#380 both empty lot analytics inputs settle exactly one read credit', async () => {
+  const inputs: Record<string, Record<string, never>>[] = [{'': {}}, {}];
+  for (const input of inputs) {
+    const request = calls('get_lot_analytics');
+    request.content![0].toolUse!.input = input;
+    const s = await setup(new Fake([request, reply]));
+    await s.plan();
+    const result = await s.chat();
+    assert.equal(result.data.creditsUsed, 1);
+    const rows = await s.repo.assistantLedger('2026-01-01');
+    assert.deepEqual(rows.filter(row => row.credits).map(row => [row.action, row.actionClass, row.credits]),
+      [['get_lot_analytics', 'read', 1]]);
+  }
+});
+
 test('assistant billing debits read and write exactly; the answer after charged actions is free (D-16)', async () => {
   const s = await setup(new Fake([calls('search_vehicles', 'create_customer', 'search_vehicles'), reply])); await s.plan();
   const result = await s.chat(); assert.equal(result.status, 200); assert.equal(result.data.creditsUsed, 4);

@@ -19,6 +19,25 @@ export const assistantToolSpecs: AssistantToolSpec[] = tools.map(({name, descrip
 const readTools = new Set(tools.filter(tool => tool.method === 'GET').map(tool => tool.name));
 const readSpecs = assistantToolSpecs.filter(spec => readTools.has(spec.toolSpec!.name!));
 const helpSpecs = assistantToolSpecs.filter(spec => spec.toolSpec?.name === 'search_help');
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// #380: Converse rejects an empty property name when replaying history.
+// Repair only {"":{}} on no-argument reads, on the same blocks we dispatch.
+export function assistantToolCalls(answer: AssistantMessage, reads: AssistantToolSpec[]) {
+  const calls = answer.content?.flatMap(block => block.toolUse ? [block.toolUse] : []) ?? [];
+  for (const call of calls) {
+    const input = call.input;
+    if (!isObject(input) || Object.keys(input).length !== 1 || !Object.hasOwn(input, '')) continue;
+    const value = input[''];
+    if (!isObject(value) || Object.keys(value).length !== 0) continue;
+    const schema = reads.find(spec => spec.toolSpec?.name === call.name)?.toolSpec?.inputSchema?.json;
+    if (isObject(schema) && isObject(schema.properties) && Object.keys(schema.properties).length === 0) call.input = {};
+  }
+  return calls;
+}
+
 const noCoverage = 'No help article covers that yet. Would you like me to file a request for an article in Ideas?';
 
 // Fall back to the public section itself if a draft claims an action, drops
@@ -967,7 +986,7 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
         usage = provider.lastUsage ? {...provider.lastUsage} : usage;
       }
       if (remainingWork() <= 0) return finish(timeLimit);
-      const calls = answer.content?.flatMap(block => block.toolUse ? [block.toolUse] : []) ?? [];
+      const calls = assistantToolCalls(answer, readSpecs);
       if (!initialHelp) {
         for (const call of calls) options.onToolRequest?.(call.name ?? '', call.input);
       }

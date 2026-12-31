@@ -108,6 +108,44 @@ async function setup(provider: AssistantProvider = new UnconfiguredAssistantProv
   const chat = (body: unknown = {messages: [{role: 'user', text: 'Look up vehicles'}]}, auth: AuthClaims | undefined = claims) => handle({method: 'POST', path: '/assistant/chat', claims: auth, body: JSON.stringify(body)});
   return {repositories, handle, chat};
 }
+for (const input of [{'': {}}, {}]) {
+  test(`#380 lot analytics dispatch and Converse history agree for ${JSON.stringify(input)}`, async () => {
+    const provider = new ScriptedProvider([call('get_lot_analytics', input), reply()]);
+    const {handle} = await setup(provider);
+    const requests: unknown[] = [], observed: unknown[] = [];
+    const result = await runAssistant(user, provider, claims, request => {
+      requests.push([request.method, request.path, request.query]);
+      return handle(request);
+    }, undefined, {onToolRequest: (name, args) => observed.push([name, args])});
+    assert.deepEqual(requests, [['GET', '/reports/analytics', {}]]);
+    assert.deepEqual(observed, [['get_lot_analytics', {}]]);
+    assert.deepEqual(result.transcript, [{tool: 'get_lot_analytics', ok: true}]);
+    assert.deepEqual(provider.seen[1][1], call('get_lot_analytics', {}));
+    assert.equal(provider.seen[1][2].content?.[0].toolResult?.status, 'success');
+  });
+}
+
+test('#380 invalid arguments and writes still fail before endpoint dispatch', async () => {
+  for (const [name, input, error] of [
+    ['get_lot_analytics', {'': {x: 1}}, /Unexpected field/],
+    ['get_lot_analytics', {'': {}, extra: 1}, /Unexpected fields/],
+    ['get_lot_analytics', {'': []}, /Unexpected field/],
+    ['get_lot_analytics', {foo: 1}, /Unexpected field/],
+    ['search_vehicles', {'': {}}, /Unexpected field/],
+    ['get_vehicle', {}, /missing: id/],
+    ['create_customer', {extra: 1}, /Unexpected field/],
+    ['dispatch_webhooks', {'': {}}, /Unexpected field/],
+  ] as const) {
+    const provider = new ScriptedProvider([call(name, input), reply()]);
+    let dispatched = false;
+    await runAssistant(user, provider, claims, async () => { dispatched = true; throw Error('unexpected dispatch'); });
+    assert.equal(dispatched, false, name);
+    const result = provider.seen[1][2].content?.[0].toolResult;
+    assert.equal(result?.status, 'error', name);
+    assert.match(result.content?.[0].text ?? '', error);
+  }
+});
+
 test('per-task model split defaults both paths to the configured model and routes photo prep to its own setting', async () => {
   const seen: string[] = [];
   const transport = {send: async (command: {input: {modelId?: string}}) => { seen.push(command.input.modelId ?? ''); return {$metadata: {}, stopReason: 'end_turn', usage: {inputTokens: 1, outputTokens: 1, totalTokens: 2}, metrics: {latencyMs: 1}, output: {message: reply()}}; }};
