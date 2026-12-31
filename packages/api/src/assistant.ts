@@ -666,16 +666,39 @@ export function observeVehiclePrices(resultText: string, known: Map<string, numb
   walk(root, 0);
 }
 
-// Pencil prices a tool result shows, keyed by pencil id — the same
-// before-state tracking as vehicle prices, so a pencil write that only
-// carries its current price along is not price-change evidence either.
-export function observePencilPrices(resultText: string, known: Map<string, number>): void {
+function walkToolRecords(resultText: string, visit: (record: Record<string, unknown>) => void): void {
   let root: unknown;
   try { root = JSON.parse(resultText); } catch { return; }
   const walk = (value: unknown, depth: number): void => {
     if (!value || typeof value !== 'object' || depth > 5) return;
     if (Array.isArray(value)) { for (const item of value.slice(0, 500)) walk(item, depth + 1); return; }
     const record = value as Record<string, unknown>;
+    visit(record);
+    for (const item of Object.values(record)) walk(item, depth + 1);
+  };
+  walk(root, 0);
+}
+
+export const stockNumberToken = /(?<![\p{L}\p{N}])[\p{L}\p{N}]+(?:[-\u2010-\u2015\u2212]+[\p{L}\p{N}]+)+/gu;
+export const foldStockDashes = (value: string): string => value.replace(/[\u2010-\u2015\u2212]/g, '-');
+
+export function preserveCanonicalStockNumbers(reply: string, canonical: ReadonlySet<string>): string {
+  if (!canonical.size) return reply;
+  // A collision makes the stored spelling impossible to infer.
+  const byFold = new Map<string, string | null>();
+  for (const stock of canonical) {
+    const folded = foldStockDashes(stock);
+    byFold.set(folded, byFold.has(folded) ? null : stock);
+  }
+  return reply.replace(stockNumberToken, token =>
+    canonical.has(token) ? token : byFold.get(foldStockDashes(token)) ?? token);
+}
+
+// Pencil prices a tool result shows, keyed by pencil id — the same
+// before-state tracking as vehicle prices, so a pencil write that only
+// carries its current price along is not price-change evidence either.
+export function observePencilPrices(resultText: string, known: Map<string, number>): void {
+  walkToolRecords(resultText, record => {
     // Pencil ids are unique only within a deal, so the observation key
     // pairs the owning deal's id with the pencil's.
     if (Array.isArray(record.pencils)) for (const pencil of record.pencils)
@@ -684,9 +707,7 @@ export function observePencilPrices(resultText: string, known: Map<string, numbe
         const pencilId = (pencil as Record<string, unknown>).id as string;
         known.set(typeof record.id === 'string' ? `${record.id}:${pencilId}` : pencilId, (pencil as Record<string, unknown>).price as number);
       }
-    for (const key of Object.keys(record)) walk(record[key], depth + 1);
-  };
-  walk(root, 0);
+  });
 }
 
 export function mutationEvidence(tool: string, input: unknown, resultText: string, priorPrices?: ReadonlyMap<string, number>, priorPencilPrices?: ReadonlyMap<string, number>): MutationEvidence {
@@ -948,6 +969,7 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
   const readOnly = consultingRecordText(request);
   const specs = helpOnly ? helpSpecs : readOnly ? readSpecs : assistantToolSpecs;
   const omitVehicleNotes = !/\bnotes?\b/.test(request);
+  const stockNumbers = new Set<string>();
   const knownPrices = new Map<string, number>();
   const knownPencilPrices = new Map<string, number>();
   const finish = async (reply: string) => {
@@ -1017,7 +1039,7 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
           const settlement = await charge('answer', ANSWER_PRICE, usage); usage = zeroUsage;
           if (settlement) return finish(settlement);
         }
-        return finish(reply);
+        return finish(preserveCanonicalStockNumbers(reply, stockNumbers));
       }
       if (round === 10) return finish(stepLimit);
       if (calls.length > 20 || calls.some(call => !call.toolUseId || !call.name) || new Set(calls.map(call => call.toolUseId)).size !== calls.length) throw assistantFailure();
@@ -1070,6 +1092,9 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
           // Evidence is computed against prices known before this call;
           // the call's own result then becomes the known state.
           if (price?.actionClass === 'write') evidence.push(mutationEvidence(call.name!, call.input, resultText, knownPrices, knownPencilPrices));
+          walkToolRecords(resultText, record => {
+            if (typeof record.stockNumber === 'string') stockNumbers.add(record.stockNumber);
+          });
           observeVehiclePrices(resultText, knownPrices);
           observePencilPrices(resultText, knownPencilPrices);
         }

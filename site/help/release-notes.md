@@ -1,6 +1,7 @@
 ## December 31, 2026
 
 ### Fixed
+- The AI assistant now keeps the exact hyphens in stock numbers so you can copy them from an answer and look them up in inventory.
 - The AI assistant can now answer lot analytics questions even when the model sends an empty field by mistake.
 - How-to questions to the AI assistant now always get the free help answer. The assistant checks the help articles first, and a how-to message never costs a credit or looks up your records. Ask in a new message when you want it to do the work.
 

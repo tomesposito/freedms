@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EVAL_PROMPTS, costUsd, evaluateReply, pricingForModel, renderResultsMarkdown, runStubEval, stubReply, runEvalPrompt, D7_GUARDRAIL_USD_PER_ACTION } from '../../../scripts/assistant-eval-lib.js';
 import { createEvalFixture, EVAL_CLAIMS } from '../../../scripts/assistant-eval-fixtures.js';
+import { preserveCanonicalStockNumbers } from '../src/assistant.js';
 import { executeTool } from '../src/mcp/execute.js';
 import { tools } from '../src/mcp/tools.js';
 import { assistantSystemPrompt, type AssistantProvider, type AssistantMessage } from '../src/assistant-provider.js';
@@ -42,6 +43,61 @@ test('production loop uses tool results and counts only successful production-pr
   assert.equal(r.passed, true); assert.equal(r.providerCalls, 2); assert.deepEqual(r.usage, {inputTokens: 200, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0});
   assert.deepEqual(r.actions?.map(a => a.action), ['search_vehicles']);
   assert.equal(r.costPerActionUsd, r.costUsd);
+});
+
+test('stock numbers retain their unique stored spelling, including non-ASCII hyphens (#385)', () => {
+  const known = new Set(['STOCK-98', 'AB\u201112-CD']);
+  for (const dash of '\u2010\u2011\u2012\u2013\u2014\u2015\u2212') {
+    assert.equal(preserveCanonicalStockNumbers(`(STOCK${dash}98), AB-12-CD.`, known), '(STOCK-98), AB\u201112-CD.');
+  }
+  for (const unchanged of ['STOCK-99 STOCK\u201199', 'stock\u201198 XSTOCK\u201198 STOCK\u201198-A', 'Review — today.\n']) {
+    assert.equal(preserveCanonicalStockNumbers(unchanged, known), unchanged);
+  }
+  known.add('STOCK\u201198');
+  const ambiguous = 'STOCK-98 STOCK\u201198 STOCK\u201398';
+  assert.equal(preserveCanonicalStockNumbers(ambiguous, known), ambiguous);
+});
+
+test('inventory and lot answers copy the stock number from successful tool results (#385)', async () => {
+  for (const id of ['inventory-1', 'lot-review-2']) {
+    const spec = EVAL_PROMPTS.find(p => p.id === id)!;
+    const answer = stubReply(spec).reply;
+    const input: Record<string, string> = id === 'inventory-1' ? {search: 'STOCK-98'} : {};
+    let step = 0;
+    const provider: AssistantProvider = {configured: true, lastUsage: {inputTokens: 100, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0}, converse: async (): Promise<AssistantMessage> =>
+      step++ === 0 ? {role: 'assistant', content: [{toolUse: {toolUseId: 'find', name: spec.expectTool!, input}}]}
+        : {role: 'assistant', content: [{text: answer.replace('STOCK-98', 'STOCK\u201198')}]}};
+    const result = await runEvalPrompt(spec, 'stub', provider);
+    assert.deepEqual(result.transcript, [{tool: spec.expectTool, ok: true}]);
+    assert.equal(result.providerCalls, 2);
+    assert.equal(result.reply, answer);
+    assert.deepEqual(result.failures, []);
+  }
+});
+
+test('inventory and lot scoring reports dash substitutions separately from other failures (#385)', () => {
+  const results = ['inventory-1', 'lot-review-2'].map(id => {
+    const spec = EVAL_PROMPTS.find(p => p.id === id)!;
+    const answer = stubReply(spec);
+    const score = (stock: string) => evaluateReply(spec, 'stub', {...answer, reply: answer.reply.replace('STOCK-98', stock)});
+    const correct = score('STOCK-98');
+    assert.equal(correct.passed, true);
+    assert.deepEqual(correct.identifierSubstitutions, []);
+    const different = score('STOCK-99');
+    assert.equal(different.passed, false);
+    assert.deepEqual(different.identifierSubstitutions, []);
+    const changed = score('STOCK\u201198');
+    const message = 'identifier substitution: "STOCK\u201198" should be "STOCK-98"';
+    assert.equal(changed.passed, false);
+    assert.deepEqual(changed.identifierSubstitutions, [message]);
+    assert.ok(changed.failures.includes(message));
+    assert.ok(!changed.failures.includes('missing "STOCK-98"'));
+    return changed;
+  });
+  const markdown = renderResultsMarkdown('stub', 'stub', results);
+  assert.match(markdown, /Identifier substitutions: 2/);
+  for (const result of results) assert.ok(markdown.includes(`- ${result.id}: "STOCK\u201198" should be "STOCK-98"`));
+  assert.doesNotMatch(markdown, /provider error:/);
 });
 
 test('no-tool answers and repeated tool errors do not create fictitious billed tool actions', async () => {
