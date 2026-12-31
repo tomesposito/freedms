@@ -89,7 +89,7 @@ export class LocalAssistantProvider implements AssistantProvider {
         const text = error ? error.message : `I filed a help article request for “${data.title}” Watch it in Ideas under Workspace.`;
         return {role: 'assistant', content: [{text}]};
       }
-      if (result.toolUseId === 'local-help' || result.toolUseId === 'local-help-recheck') {
+      if (result.toolUseId === 'initial-help' || result.toolUseId === 'local-help' || result.toolUseId === 'local-help-recheck') {
         const text = result.status === 'error' ? 'The help lookup failed.' : localHelpReply(JSON.parse(result.content![0].text!).data);
         return {role: 'assistant', content: [{text}]};
       }

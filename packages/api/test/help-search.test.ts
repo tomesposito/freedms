@@ -70,6 +70,15 @@ test('offline help eval exercises the production loop for every published group 
   }
 });
 
+test('help evaluation checks real credit use and dealer lookups even with a valid article link (#378)', () => {
+  const spec = EVAL_PROMPTS.find(p => p.id === 'help-team')!;
+  const answer = stubReply(spec);
+  const score = (overrides: Partial<typeof answer>) => evaluateReply(spec, 'offline', {...answer, ...overrides});
+  assert.ok(score({reply: 'Read [this article](https://freedms.co/help/invite-your-team)'}).passed);
+  assert.ok(!score({toolCalls: ['search_help', 'list_users']}).passed);
+  assert.ok(!score({actions: [...answer.actions!, {action: 'answer', credits: 1, usage: zeroUsage}]}).passed);
+});
+
 test('packaged help exposes only explicit routes in search results', () => {
   for (const [slug, route] of [['reconditioning', '#/recon'], ['equity-mining', '#/equity'], ['deal-jacket', undefined]]) {
     const source = articles.find(a => a.slug === slug)!;

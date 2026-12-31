@@ -1686,6 +1686,62 @@ async function helpChat(s: Awaited<ReturnType<typeof setup>>, turns: string[], s
   return JSON.parse(result.body).data;
 }
 
+test('procedural questions search first, offer only public help and never pay for a direct answer (#378)', async () => {
+  const question = 'How do I invite a teammate?';
+  const provider: AssistantProvider = {
+    configured: true,
+    lastUsage: {inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0},
+    async converse(history, specs) {
+      assert.deepEqual(specs.map(spec => spec.toolSpec?.name), ['search_help']);
+      assert.equal(history.at(-2)?.content?.[0]?.toolUse?.name, 'search_help');
+      assert.deepEqual(history.at(-2)?.content?.[0]?.toolUse?.input, {query: question});
+      assert.match(history.at(-1)?.content?.[0]?.toolResult?.content?.[0]?.text ?? '', /invite-your-team/);
+      return {role: 'assistant', content: [{text: 'For the hosted pilot, ask your pilot operator to create the account.'}]};
+    },
+  };
+  const s = await setup(provider);
+  await s.plan();
+  const result = await helpChat(s, [question]);
+  assert.deepEqual(result.transcript, [{tool: 'search_help', ok: true}]);
+  assert.equal(result.creditsUsed, 0);
+  assert.match(result.reply, /https:\/\/freedms\.co\/help\/invite-your-team$/);
+  assert.equal(result.links[0].url, 'https://freedms.co/help/invite-your-team');
+  const rows = await s.repo.assistantLedger('2026-01-01');
+  assert.equal(rows.reduce((sum, row) => sum + row.inputTokens, 0), 10);
+  assert.equal(rows.reduce((sum, row) => sum + row.outputTokens, 0), 5);
+  assert.equal((await s.billing.pool(s.actor)).balanceCredits, 75);
+});
+
+test('a help-only turn rejects a mixed tool batch before any dealership work or charge (#378)', async () => {
+  const s = await setup(new Fake([calls('list_users', 'create_customer'), calls('create_customer'), reply]));
+  await s.plan();
+  const question = 'How can I invite a teammate?';
+  const result = await helpChat(s, [question]);
+  assert.deepEqual(result.transcript, [{tool: 'search_help', ok: true}, {tool: 'list_users', ok: false}, {tool: 'create_customer', ok: false}]);
+  assert.equal(result.creditsUsed, 0);
+  assert.equal((await s.billing.pool(s.actor)).balanceCredits, 75);
+  assert.ok(!(await s.repo.events()).some(e => e.type === 'customer.created'));
+  const work = await helpChat(s, [question, result.reply, 'Create a customer named Test.']);
+  assert.deepEqual(work.transcript, [{tool: 'create_customer', ok: true}]);
+  assert.equal(work.creditsUsed, 2);
+});
+
+test('help preserves pilot directions, replaces unsupported claims with real steps and ends with a source (#378)', async () => {
+  for (const [question, draft, expected] of [
+    ['How do I invite a teammate?', 'Create a local invitation.', /hosted pilot, ask your pilot operator/],
+    ['How do I open a repair order?', 'I updated the price to $19,000.', /Open walk-in repair order/],
+    ['How do I change my password?', 'https://freedms.co/help/account-security\nComplete the steps yourself.', /Complete the steps yourself/],
+  ] as const) {
+    const s = await setup(new Fake([{role: 'assistant', content: [{text: draft}]}]));
+    await s.plan();
+    const result = await helpChat(s, [question]);
+    assert.equal(result.creditsUsed, 0);
+    assert.match(result.reply, expected);
+    assert.doesNotMatch(result.reply, /19,000/);
+    assert.ok(result.reply.endsWith(result.links[0].url));
+  }
+});
+
 for (const extra of [false, true]) {
   test(`help filing with ${extra ? 'one' : 'no'} record write settles only record credits and retains usage`, async () => {
     const s = await setup(new Fake([searchGap, fileGap(), ...(extra ? [calls('create_customer')] : []), reply]));

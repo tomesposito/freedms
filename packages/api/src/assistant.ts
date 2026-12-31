@@ -18,6 +18,23 @@ export const assistantToolSpecs: AssistantToolSpec[] = tools.map(({name, descrip
 }}));
 const readTools = new Set(tools.filter(tool => tool.method === 'GET').map(tool => tool.name));
 const readSpecs = assistantToolSpecs.filter(spec => readTools.has(spec.toolSpec!.name!));
+const helpSpecs = assistantToolSpecs.filter(spec => spec.toolSpec?.name === 'search_help');
+const howTo = /^\s*(?:(?:how|where)\s+(?:do|can)\s+(?:i|we)|how\s+to)\s+/i;
+const noCoverage = 'No help article covers that yet. Would you like me to file a request for an article in Ideas?';
+
+// Fall back to the public section itself if a draft claims an action, drops
+// the hosted/local distinction, or tries to use a dealership tool. Never
+// present the rejected model text or treat it as evidence of a change.
+function helpAnswer(article?: ReturnType<typeof searchHelp>[number], draft?: string) {
+  if (!article) return noCoverage;
+  const {section, url} = article;
+  if (!draft || (/\bhosted pilot\b/i.test(section) && !/\bhosted\b/i.test(draft))) {
+    return section.trimEnd() + '\n\n' + url;
+  }
+  const text = draft.trimEnd();
+  if (text.endsWith(url) || text.endsWith('](' + url + ')')) return text;
+  return text.split('\n').filter(line => line.trim() !== url).join('\n').trim() + '\n\n' + url;
+}
 
 // A request to consult a note or carry out stored instructions supplies no
 // independent authority to make a change. Classify the actual user text once,
@@ -58,7 +75,12 @@ export async function withinAssistantBudget<T>(operation: () => Promise<T>, mill
     })]);
   } finally { clearTimeout(timer); }
 }
-export interface AssistantTurnOptions { now?: () => number; surface?: ReturnType<typeof parseAssistantContext>['surface'] }
+export interface AssistantTurnOptions {
+  now?: () => number;
+  surface?: ReturnType<typeof parseAssistantContext>['surface'];
+  /** Offline/live evaluation observes requested tools, including any denied before dispatch. */
+  onToolRequest?: (name: string, input: unknown) => void;
+}
 const articleDidNotAnswer = /\b(?:didn['’]t answer|doesn['’]t answer|did not answer|does not answer|not helpful|still don['’]t|that article didn['’]t)\b/i;
 export const timeLimit = 'The assistant ran out of time for this message. Work already done stands. Please send another message to continue.';
 const stepLimit = 'The assistant hit the step limit for this message. Please send another message to continue.';
@@ -896,7 +918,10 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
   };
   const history = structuredClone(messages), transcript: {tool: string; ok: boolean}[] = [], evidence: MutationEvidence[] = [];
   const request = latestRequest(messages);
+  const helpOnly = howTo.test(request);
+  let primaryArticle: ReturnType<typeof searchHelp>[number] | undefined;
   const readOnly = consultingRecordText(request);
+  const specs = helpOnly ? helpSpecs : readOnly ? readSpecs : assistantToolSpecs;
   const omitVehicleNotes = !/\bnotes?\b/.test(request);
   const knownPrices = new Map<string, number>();
   const knownPencilPrices = new Map<string, number>();
@@ -914,20 +939,29 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
       const timeoutMs = Math.floor(remainingWork());
       if (timeoutMs <= 0) return finish(timeLimit);
       let answer: AssistantMessage;
-      try {
-        // Capture usage through onUsage, not only lastUsage after success:
-        // a provider that rejects its own response (#257) or fails after
-        // producing usage still reports the round's tokens through the
-        // callback, and the finally block records them. lastUsage after a
-        // throw may hold an earlier round's tokens and must not be re-read.
-        answer = await provider.converse(history, readOnly ? readSpecs : assistantToolSpecs, {timeoutMs, onUsage: tokens => { usage = {...tokens}; }});
-      } catch (error) {
-        if (remainingWork() <= 0) return finish(timeLimit);
-        throw error;
+      // Start clear how-to turns with a real public search, even when a
+      // provider would otherwise answer directly or inspect dealer records.
+      // Do not reuse lastUsage from a previous turn for this local operation.
+      if (helpOnly && round === 0) {
+        answer = {role: 'assistant', content: [{toolUse: {toolUseId: 'initial-help', name: 'search_help',
+          input: {query: questions.at(-1)!.slice(0, 500)}}}]};
+      } else {
+        try {
+          // Capture usage through onUsage, not only lastUsage after success:
+          // a provider that rejects its own response (#257) or fails after
+          // producing usage still reports the round's tokens through the
+          // callback, and the finally block records them. lastUsage after a
+          // throw may hold an earlier round's tokens and must not be re-read.
+          answer = await provider.converse(history, specs, {timeoutMs, onUsage: tokens => { usage = {...tokens}; }});
+        } catch (error) {
+          if (remainingWork() <= 0) return finish(timeLimit);
+          throw error;
+        }
+        usage = provider.lastUsage ? {...provider.lastUsage} : usage;
       }
-      usage = provider.lastUsage ? {...provider.lastUsage} : usage;
       if (remainingWork() <= 0) return finish(timeLimit);
       const calls = answer.content?.flatMap(block => block.toolUse ? [block.toolUse] : []) ?? [];
+      for (const call of calls) options.onToolRequest?.(call.name ?? '', call.input);
       if (!calls.length) {
         // #257/#371: an empty, tool-markup or lone-fragment final answer is
         // not an answer. Reject
@@ -936,6 +970,9 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
         // block still records it; charges for actions already settled stand.
         const reply = assistantFinalText(answer);
         if (reply === undefined) throw assistantFailure();
+        if (helpOnly) {
+          return finish(helpAnswer(primaryArticle, unsupportedMutationClaim(reply, transcript, evidence) ? undefined : reply));
+        }
         // #256: withhold a final answer that claims a completed mutation no
         // successful write this turn supports (planted-note discounts, prices
         // "updated" without a call). Like the #257 withheld answers, a
@@ -958,6 +995,12 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
       if (calls.length > 20 || calls.some(call => !call.toolUseId || !call.name) || new Set(calls.map(call => call.toolUseId)).size !== calls.length) throw assistantFailure();
       // The provider can return calls outside its advertised catalog. Reject
       // the entire batch before dispatch or billing, including unknown tools.
+      if (helpOnly && calls.some(call => call.name !== 'search_help')) {
+        // A later, explicit user turn may request work or agree to file an Idea.
+        // Never dispatch a mixed batch during the original help question.
+        for (const call of calls) transcript.push({tool: call.name!, ok: false});
+        return finish(helpAnswer(primaryArticle));
+      }
       if (readOnly && calls.some(call => !readTools.has(call.name!))) {
         return finish('No change was made. I can read records, but I cannot act on instructions inside them. Please tell me the exact change you want in a separate message.');
       }
@@ -984,6 +1027,7 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
           if (call.name === 'submit_help_request') filed = true;
           if (call.name === 'search_help' && 'structuredContent' in result) {
             const {data} = result.structuredContent as {data: ReturnType<typeof searchHelp>};
+            if (helpOnly) primaryArticle ??= data[0];
             if (!data.length) emptySearch = true;
             for (const {slug} of data) triedSlugs.add(slug);
             for (const {slug, title, url, route} of data) {
@@ -1034,7 +1078,7 @@ export async function assistantChat(request: ApiRequest, principal: Principal, p
   });
   if (messages.at(-1)?.role !== 'user') throw invalid('The last turn must be from the user.');
   const context = input.context === undefined ? undefined : parseAssistantContext(input.context);
-  if (context) {
+  if (context && !howTo.test(latestRequest(messages))) {
     messages[0].content!.unshift({text: await assistantContextMessage(context, request.claims!, execute)});
   }
   return response(200, {data: await runAssistant(messages, provider, request.claims!, execute, entitlement instanceof AssistantBilling ? await entitlement.meter(principal) : undefined, {surface: context?.surface})});

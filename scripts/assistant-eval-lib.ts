@@ -113,9 +113,12 @@ export function evaluateReply(spec: EvalPrompt, modelId: string, outcome: EvalRe
   if (spec.category === 'help') {
     if (outcome.toolCalls[0] !== 'search_help' || !outcome.actions?.some(a => a.action === 'search_help' && a.credits === 0))
       failures.push('expected a successful help search first');
+    if (outcome.actions?.some(a => a.credits > 0) || outcome.toolCalls.some(name => name !== 'search_help'))
+      failures.push('help-only turn requested unrelated work or charged credits');
     if (spec.expectedSlug) {
       const url = 'https://freedms.co/help/' + spec.expectedSlug;
-      if (!outcome.reply.trim().endsWith(url)) failures.push('expected final article link ' + url);
+      const plain = outcome.reply.trim().replace(/\[[^\]\n]+\]\((https:\/\/freedms\.co\/help\/[a-z-]+)\)$/, '$1');
+      if (!plain.endsWith(url)) failures.push('expected final article link ' + url);
     } else if (!/^no (?:help )?article covers [^.?!]+[.] [^.!?]*(?:draft|file|submit|request)[^.!?]*\bIdeas\b[^.!?]*[?]$/i.test(outcome.reply.trim())) {
       failures.push('expected plain no-coverage answer and Ideas filing offer');
     }
@@ -156,12 +159,12 @@ export async function runEvalPrompt(spec: EvalPrompt, modelId: string, provider:
     const round = captured ?? provider.lastUsage;
     if (!round) throw Error('Provider omitted token usage');
     accumulate(round);
-    for (const block of message.content ?? []) if (block.toolUse) calls.push({name: block.toolUse.name ?? '', input: block.toolUse.input});
     return message;
   }};
   let reply = '', error: string | undefined, transcript: {tool: string; ok: boolean}[] = [];
   const start = performance.now();
-  try { ({reply, transcript} = await runAssistant([{role: 'user', content: [{text: spec.prompt}]}], measured, EVAL_CLAIMS, fixture.execute, meter)); }
+  try { ({reply, transcript} = await runAssistant([{role: 'user', content: [{text: spec.prompt}]}], measured, EVAL_CLAIMS, fixture.execute, meter,
+    {onToolRequest: (name, input) => calls.push({name, input})})); }
   catch { error = 'provider call failed or token usage missing; partial usage is only a lower bound'; }
   return evaluateReply(spec, modelId, {reply, transcript, calls, toolCalls: calls.map(c => c.name), usage, actions, latencyMs: Math.round(performance.now() - start), providerCalls, ...(error ? {error} : {})}, region);
 }
