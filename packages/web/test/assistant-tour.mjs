@@ -321,7 +321,7 @@ try {
   };
   const cost = 'How do I record a reconditioning expense?';
   await ask(cost, 0);
-  const read = page.locator('.assistant-links a[href="https://freedms.co/help/reconditioning"]');
+  const read = page.locator('.assistant-links a[href="https://freedms.co/help/reconditioning.html"]');
   const goRecon = page.getByRole('link', {name:'Open: Reconditioning'});
   assert.equal(await read.count(), 1);
   await shot('help-links'); await copyFile(`${out}/help-links.png`, 'docs/screenshots/ai-assistant.png');
@@ -334,7 +334,7 @@ try {
   await shot('help-on-screen');
   await goto(); await open();
   await ask('How do I draft outreach to a past customer?', 0);
-  assert.match(await page.locator('.assistant-reply').textContent(), /I can draft outreach.*freedms.co\/help\/equity-mining$/s);
+  assert.match(await page.locator('.assistant-reply').textContent(), /I can draft outreach.*freedms.co\/help\/equity-mining\.html$/s);
   await ask('Draft an outreach message for Morgan Demo.', 1);
   assert.match(await page.locator('.assistant-reply').last().textContent(), /Draft for Morgan Demo/);
   assert.equal((await call('/assistant/pool')).usedCredits, 1);

@@ -15,6 +15,7 @@ export interface ToolResult { isError: boolean; content: {type: string; text: st
 export async function executeTool(tool: typeof tools[number], arguments_: unknown, claims: AuthClaims,
   execute: (request: ApiRequest) => Promise<ApiResponse>, options: {
     signal?: AbortSignal;
+    preserveVehicleNotes?: boolean;
     helpRequest?: {questions: string[]; slugs: string[]; surface?: string};
   } = {}): Promise<ToolResult> {
   const dispatch = (request: ApiRequest) => {
@@ -26,7 +27,8 @@ export async function executeTool(tool: typeof tools[number], arguments_: unknow
     let args = object(arguments_ ?? {}); onlyKeys(args, Object.keys(tool.inputSchema.properties));
     // Name the missing arguments (#195): an agent can only self-correct when
     // the error says which arguments to supply.
-    const missingArgs = tool.inputSchema.required.filter(key => args[key] === undefined);
+    const preserveNotes = tool.name === 'update_vehicle' && options.preserveVehicleNotes;
+    const missingArgs = tool.inputSchema.required.filter(key => args[key] === undefined && !(preserveNotes && key === 'notes'));
     if (missingArgs.length) throw invalid(`Required tool arguments are missing: ${missingArgs.join(', ')}.`);
     // Public help is bundled with the API and needs no dealership dispatch.
     if (tool.name === 'search_help') {
@@ -51,6 +53,7 @@ export async function executeTool(tool: typeof tools[number], arguments_: unknow
       args = {title, description: description.join('\n'), surface: turn.surface};
     }
     const {id: entityId, taskId, documentId, pencilId, stepId, ...fields} = args;
+    if (preserveNotes) delete fields.notes;
     let path = tool.path.includes(':id') ? tool.path.replace(':id', namedId(entityId, 'id')) : tool.path;
     if ('taskId' in tool.inputSchema.properties) path = path.replace(':taskId', namedId(taskId, 'taskId'));
     if ('documentId' in tool.inputSchema.properties) path = path.replace(':documentId', namedId(documentId, 'documentId'));

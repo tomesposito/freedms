@@ -398,7 +398,7 @@ test('assistant never exposes an unpaid no-tool answer when the pool is exhauste
   assert.equal((await s.chat()).error.code, 'ASSISTANT_CREDITS_EXHAUSTED');
 });
 test('assistant rejects empty, tool-markup and fragment final answers before the answer charge, keeping usage telemetry (#257, #371)', async () => {
-  for (const text of ['  \n ', '\n  }\n</parameter>\n</function>\n</tool_call>', 'I']) {
+  for (const text of ['  \n ', '\n  }\n</parameter>\n</function>\n</tool_call>', 'I', ' I\n']) {
     const s = await setup(new Fake([{role: 'assistant', content: [{text}]}])); await s.plan();
     const result = await s.chat();
     assert.equal(result.status, 502); assert.equal(result.error.code, 'ASSISTANT_PROVIDER_FAILED');
@@ -411,6 +411,11 @@ test('assistant rejects empty, tool-markup and fragment final answers before the
     assert.equal(rows.reduce((sum, row) => sum + row.outputTokens, 0), 5);
     assert.equal((await s.billing.pool(s.actor)).balanceCredits, 75);
   }
+});
+test('a single numeric count remains a valid assistant answer (#371)', async () => {
+  const s = await setup(new Fake([{role: 'assistant', content: [{text: '0'}]}])); await s.plan();
+  assert.equal((await s.chat()).status, 200);
+  assert.equal((await s.billing.pool(s.actor)).balanceCredits, 74);
 });
 test('assistant provider-rejected final answers keep Bedrock usage telemetry and settle no answer charge (#257)', async () => {
   // The real Bedrock provider rejects these responses inside converse, after
@@ -1644,13 +1649,13 @@ test('help links follow article order across searches, deduplicate and stop at t
   const s = await setup(new Fake([recon, reply, recon, search('record a reconditioning cost'), search('equity mining'), search('scan VIN'), reply]));
   await s.plan();
   const pair = [
-    {kind: 'read', title: 'How to track reconditioning steps and costs before a car goes on sale', url: 'https://freedms.co/help/reconditioning'},
+    {kind: 'read', title: 'How to track reconditioning steps and costs before a car goes on sale', url: 'https://freedms.co/help/reconditioning.html'},
     {kind: 'open', route: '#/recon'},
-    {kind: 'read', title: 'How to check AI credits, review charges and join the waiting list', url: 'https://freedms.co/help/ai-credits'},
+    {kind: 'read', title: 'How to check AI credits, review charges and join the waiting list', url: 'https://freedms.co/help/ai-credits.html'},
   ];
   assert.deepEqual((await s.chat()).data.links, pair);
   assert.deepEqual((await s.chat()).data.links, [...pair,
-    {kind: 'read', title: 'How to find past customers who may be ready to trade', url: 'https://freedms.co/help/equity-mining'},
+    {kind: 'read', title: 'How to find past customers who may be ready to trade', url: 'https://freedms.co/help/equity-mining.html'},
     {kind: 'open', route: '#/equity'},
   ]);
 });
@@ -1681,15 +1686,71 @@ async function helpChat(s: Awaited<ReturnType<typeof setup>>, turns: string[], s
   return JSON.parse(result.body).data;
 }
 
-const inviteQuestion = 'How do I invite a teammate?';
+test('procedural questions search first, offer only public help and never pay for a direct answer (#378)', async () => {
+  const question = 'How do I invite a teammate?';
+  const provider: AssistantProvider = {
+    configured: true,
+    lastUsage: {inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0},
+    async converse(history, specs) {
+      assert.deepEqual(specs.map(spec => spec.toolSpec?.name), ['search_help']);
+      assert.equal(history.at(-2)?.content?.[0]?.toolUse?.name, 'search_help');
+      assert.deepEqual(history.at(-2)?.content?.[0]?.toolUse?.input, {query: question});
+      assert.match(history.at(-1)?.content?.[0]?.toolResult?.content?.[0]?.text ?? '', /invite-your-team/);
+      return {role: 'assistant', content: [{text: 'For the hosted pilot, ask your pilot operator to create the account.'}]};
+    },
+  };
+  const s = await setup(provider);
+  await s.plan();
+  const result = await helpChat(s, [question]);
+  assert.deepEqual(result.transcript, [{tool: 'search_help', ok: true}]);
+  assert.equal(result.creditsUsed, 0);
+  assert.match(result.reply, /https:\/\/freedms\.co\/help\/invite-your-team\.html$/);
+  assert.equal(result.links[0].url, 'https://freedms.co/help/invite-your-team.html');
+  const rows = await s.repo.assistantLedger('2026-01-01');
+  assert.equal(rows.reduce((sum, row) => sum + row.inputTokens, 0), 10);
+  assert.equal(rows.reduce((sum, row) => sum + row.outputTokens, 0), 5);
+  assert.equal((await s.billing.pool(s.actor)).balanceCredits, 75);
+});
+
+test('a help-only turn rejects a mixed tool batch before any dealership work or charge (#378)', async () => {
+  const s = await setup(new Fake([calls('list_users', 'create_customer'), calls('create_customer'), reply]));
+  await s.plan();
+  const question = 'How can I invite a teammate?';
+  const result = await helpChat(s, [question]);
+  assert.deepEqual(result.transcript, [{tool: 'search_help', ok: true}, {tool: 'list_users', ok: false}, {tool: 'create_customer', ok: false}]);
+  assert.equal(result.creditsUsed, 0);
+  assert.equal((await s.billing.pool(s.actor)).balanceCredits, 75);
+  assert.ok(!(await s.repo.events()).some(e => e.type === 'customer.created'));
+  const work = await helpChat(s, [question, result.reply, 'Create a customer named Test.']);
+  assert.deepEqual(work.transcript, [{tool: 'create_customer', ok: true}]);
+  assert.equal(work.creditsUsed, 2);
+});
+
+test('help preserves pilot directions, replaces unsupported claims with real steps and ends with a source (#378)', async () => {
+  for (const [question, draft, expected] of [
+    ['How do I invite a teammate?', 'Create a local invitation.', /hosted pilot, ask your pilot operator/],
+    ['How do I open a repair order?', 'I updated the price to $19,000.', /Open walk-in repair order/],
+    ['How do I change my password?', 'https://freedms.co/help/account-security.html\nComplete the steps yourself.', /Complete the steps yourself/],
+  ] as const) {
+    const s = await setup(new Fake([{role: 'assistant', content: [{text: draft}]}]));
+    await s.plan();
+    const result = await helpChat(s, [question]);
+    assert.equal(result.creditsUsed, 0);
+    assert.match(result.reply, expected);
+    assert.doesNotMatch(result.reply, /19,000/);
+    assert.ok(result.reply.endsWith(result.links[0].url));
+  }
+});
+
+const inviteQuestion = 'What are the steps to invite a teammate?';
 const directGuess: AssistantMessage = {role: 'assistant', content: [{text: 'Discard this guess.'}]};
-for (const [scenario, script, refused] of [
-  ['direct answer', [directGuess], []],
-  ['wrong tool first', [calls('list_users')], ['list_users']],
-  ['record tools after search', [helpCall('search_help', {query: inviteQuestion}), calls('list_users', 'create_customer')], ['list_users', 'create_customer']],
+for (const [scenario, script, searches, refused] of [
+  ['direct answer', [directGuess], 1, []],
+  ['wrong tool first', [calls('list_users')], 1, ['list_users']],
+  ['record tools after search', [helpCall('search_help', {query: inviteQuestion}), calls('list_users', 'create_customer')], 2, ['list_users', 'create_customer']],
 ] as const) {
   test(`how-to stays free with ${scenario}`, async () => {
-    const fake = new Fake([...script, reply]);
+    const fake = new Fake([...script]);
     const histories: AssistantMessage[][] = [];
     const s = await setup({configured: true, lastUsage: fake.lastUsage, converse: async messages => {
       histories.push(structuredClone(messages));
@@ -1701,20 +1762,28 @@ for (const [scenario, script, refused] of [
     const rows = await s.repo.assistantLedger('2026-01-01');
     assert.equal((await s.billing.pool(s.actor)).balanceCredits, before.balanceCredits);
     assert.equal(result.creditsUsed, 0);
-    assert.deepEqual(result.transcript, [{tool: 'search_help', ok: true}, ...refused.map(tool => ({tool, ok: false}))]);
-    assert.equal(result.reply, 'Done');
-    assert.equal(result.links[0].url, 'https://freedms.co/help/invite-your-team');
+    // The server searches before the first provider call. A second public
+    // search is allowed, but a record request ends the turn at the article.
+    assert.deepEqual(result.transcript, [
+      ...Array.from({length: searches}, () => ({tool: 'search_help', ok: true})),
+      ...refused.map(tool => ({tool, ok: false})),
+    ]);
+    assert.equal(histories.length, script.length);
+    assert.doesNotMatch(result.reply, /Discard this guess/);
+    assert.match(result.reply, /hosted pilot, ask your pilot operator/);
+    assert.ok(result.reply.endsWith('https://freedms.co/help/invite-your-team.html'));
+    assert.equal(result.links[0].url, 'https://freedms.co/help/invite-your-team.html');
     assert.deepEqual(result.links[1], {kind: 'open', route: '#/users'});
-    const history = histories.at(-1)!;
-    assert.doesNotMatch(JSON.stringify(history), /Discard this guess/);
-    const blocks = history.flatMap(message => message.content ?? []);
+    const blocks = histories[0].flatMap(message => message.content ?? []);
     assert.deepEqual(blocks.find(b => b.toolUse)?.toolUse?.input, {query: inviteQuestion});
     const results = blocks.flatMap(b => b.toolResult ? [b.toolResult] : []);
     assert.match(results[0].content![0].text!, /invite-your-team/);
-    assert.deepEqual(results.map(r => r.status), ['success', ...refused.map(() => 'error')]);
-    for (const error of results.slice(1)) assert.match(error.content![0].text!, /help only.*new message/i);
-    assert.deepEqual(rows.map(r => r.action), ['search_help', ...script.map(() => 'provider-usage')]);
-    assert.ok(rows.every(r => r.credits === 0 && r.inputTokens === 10 && r.outputTokens === 5));
+    assert.deepEqual(results.map(r => r.status), ['success']);
+    assert.deepEqual(rows.map(r => r.action), [...Array(searches).fill('search_help'), 'provider-usage']);
+    assert.ok(rows.every(r => r.credits === 0));
+    assert.equal(rows[0].inputTokens, 0);
+    assert.equal(rows[0].outputTokens, 0);
+    assert.ok(rows.slice(1).every(r => r.inputTokens === 10 && r.outputTokens === 5));
   });
 }
 
@@ -1759,7 +1828,7 @@ test('help filing requires a successful search this invocation and only the late
     assert.equal(ideas.length, Number(allowed));
     if (allowed) {
       assert.equal(ideas[0].surface, '');
-      assert.equal(ideas[0].description, question + '\n\nArticles tried: ' + result.links[0].url.split('/').at(-1));
+      assert.equal(ideas[0].description, question + '\n\nArticles tried: add-inventory');
     }
   }
 });
