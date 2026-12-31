@@ -5,8 +5,8 @@ import {fileURLToPath} from 'node:url';
 import {readHelpArticles} from '../../ops/releases/help.mjs';
 
 const root = fileURLToPath(new URL('../../site/help', import.meta.url));
-const articles = readHelpArticles(root).map(({slug, title, group, who, body, route}) => ({
-  slug, title, group, who, ...(route && {route}), url: `https://freedms.co/help/${slug}`,
+const articles = readHelpArticles(root).map(({slug, title, group, who, body, route, href}) => ({
+  slug, title, group, who, ...(route && {route}), url: `https://freedms.co${href}`,
   body: body.replace(/^ *!\[.*$/gm, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1'),
 }));
 export default articles;

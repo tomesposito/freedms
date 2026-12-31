@@ -1649,13 +1649,13 @@ test('help links follow article order across searches, deduplicate and stop at t
   const s = await setup(new Fake([recon, reply, recon, search('record a reconditioning cost'), search('equity mining'), search('scan VIN'), reply]));
   await s.plan();
   const pair = [
-    {kind: 'read', title: 'How to track reconditioning steps and costs before a car goes on sale', url: 'https://freedms.co/help/reconditioning'},
+    {kind: 'read', title: 'How to track reconditioning steps and costs before a car goes on sale', url: 'https://freedms.co/help/reconditioning.html'},
     {kind: 'open', route: '#/recon'},
-    {kind: 'read', title: 'How to check AI credits, review charges and join the waiting list', url: 'https://freedms.co/help/ai-credits'},
+    {kind: 'read', title: 'How to check AI credits, review charges and join the waiting list', url: 'https://freedms.co/help/ai-credits.html'},
   ];
   assert.deepEqual((await s.chat()).data.links, pair);
   assert.deepEqual((await s.chat()).data.links, [...pair,
-    {kind: 'read', title: 'How to find past customers who may be ready to trade', url: 'https://freedms.co/help/equity-mining'},
+    {kind: 'read', title: 'How to find past customers who may be ready to trade', url: 'https://freedms.co/help/equity-mining.html'},
     {kind: 'open', route: '#/equity'},
   ]);
 });
@@ -1704,8 +1704,8 @@ test('procedural questions search first, offer only public help and never pay fo
   const result = await helpChat(s, [question]);
   assert.deepEqual(result.transcript, [{tool: 'search_help', ok: true}]);
   assert.equal(result.creditsUsed, 0);
-  assert.match(result.reply, /https:\/\/freedms\.co\/help\/invite-your-team$/);
-  assert.equal(result.links[0].url, 'https://freedms.co/help/invite-your-team');
+  assert.match(result.reply, /https:\/\/freedms\.co\/help\/invite-your-team\.html$/);
+  assert.equal(result.links[0].url, 'https://freedms.co/help/invite-your-team.html');
   const rows = await s.repo.assistantLedger('2026-01-01');
   assert.equal(rows.reduce((sum, row) => sum + row.inputTokens, 0), 10);
   assert.equal(rows.reduce((sum, row) => sum + row.outputTokens, 0), 5);
@@ -1730,7 +1730,7 @@ test('help preserves pilot directions, replaces unsupported claims with real ste
   for (const [question, draft, expected] of [
     ['How do I invite a teammate?', 'Create a local invitation.', /hosted pilot, ask your pilot operator/],
     ['How do I open a repair order?', 'I updated the price to $19,000.', /Open walk-in repair order/],
-    ['How do I change my password?', 'https://freedms.co/help/account-security\nComplete the steps yourself.', /Complete the steps yourself/],
+    ['How do I change my password?', 'https://freedms.co/help/account-security.html\nComplete the steps yourself.', /Complete the steps yourself/],
   ] as const) {
     const s = await setup(new Fake([{role: 'assistant', content: [{text: draft}]}]));
     await s.plan();
@@ -1783,7 +1783,7 @@ test('help filing requires a successful search this invocation and only the late
     assert.equal(ideas.length, Number(allowed));
     if (allowed) {
       assert.equal(ideas[0].surface, '');
-      assert.equal(ideas[0].description, question + '\n\nArticles tried: ' + result.links[0].url.split('/').at(-1));
+      assert.equal(ideas[0].description, question + '\n\nArticles tried: add-inventory');
     }
   }
 });

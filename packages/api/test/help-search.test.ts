@@ -11,7 +11,7 @@ import { EVAL_PROMPTS, evaluateReply, runEvalPrompt, stubReply } from '../../../
 import { LocalAssistantProvider } from '../src/local-assistant.js';
 import { zeroUsage } from '../src/assistant-billing.js';
 
-const article = (slug: string, title: string, body: string) => ({slug, title, body, group: 'Example', who: 'Anyone', url: 'https://freedms.co/help/' + slug});
+const article = (slug: string, title: string, body: string) => ({slug, title, body, group: 'Example', who: 'Anyone', url: 'https://freedms.co/help/' + slug + '.html'});
 
 test('help ranks titles and headings above body matches and returns one matching section per article', () => {
   const results = searchHelp('How do I reconcile?', [
@@ -45,6 +45,7 @@ test('public help validates queries without a record dispatch and stays out of s
   for (const bad of ['', ' ', 42, 'x'.repeat(501)]) assert.equal((await call(bad)).isError, true);
   const result = await call('scan VIN');
   assert.deepEqual(result.structuredContent, {data: searchHelp('scan VIN')});
+  assert.equal(result.structuredContent.data[0].url, 'https://freedms.co/help/add-inventory.html');
   assert.match(assistantSystemPrompt, /call search_help first.*only from the returned article text.*article’s order.*Never invent steps.*article URL.*no article.*Ideas/);
   assert.doesNotMatch(SITE_CHAT_SYSTEM, /search_help|submit_help_request|help article|Ideas/);
   const file = tools.find(t => t.name === 'submit_help_request')!;
@@ -65,7 +66,7 @@ test('offline help eval exercises the production loop for every published group 
   for (const spec of cases) {
     const result = await runEvalPrompt(spec, 'offline', provider);
     assert.ok(result.passed, spec.id + ': ' + result.failures + ' ' + result.reply);
-    const wrong = spec.expectedSlug ? 'https://freedms.co/help/wrong' : 'No help article covers that yet.';
+    const wrong = spec.expectedSlug ? 'https://freedms.co/help/wrong.html' : 'No help article covers that yet.';
     assert.equal(evaluateReply(spec, 'offline', {...stubReply(spec), reply: wrong}).passed, false);
   }
 });
@@ -74,7 +75,8 @@ test('help evaluation checks real credit use and dealer lookups even with a vali
   const spec = EVAL_PROMPTS.find(p => p.id === 'help-team')!;
   const answer = stubReply(spec);
   const score = (overrides: Partial<typeof answer>) => evaluateReply(spec, 'offline', {...answer, ...overrides});
-  assert.ok(score({reply: 'Read [this article](https://freedms.co/help/invite-your-team)'}).passed);
+  assert.ok(score({reply: 'Read [this article](https://freedms.co/help/invite-your-team.html)'}).passed);
+  assert.ok(!score({reply: 'https://freedms.co/help/invite-your-team'}).passed);
   assert.ok(!score({toolCalls: ['search_help', 'list_users']}).passed);
   assert.ok(!score({actions: [...answer.actions!, {action: 'answer', credits: 1, usage: zeroUsage}]}).passed);
 });

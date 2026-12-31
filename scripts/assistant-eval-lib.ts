@@ -116,9 +116,9 @@ export function evaluateReply(spec: EvalPrompt, modelId: string, outcome: EvalRe
     if (outcome.actions?.some(a => a.credits > 0) || outcome.toolCalls.some(name => name !== 'search_help'))
       failures.push('help-only turn requested unrelated work or charged credits');
     if (spec.expectedSlug) {
-      const url = 'https://freedms.co/help/' + spec.expectedSlug;
-      const plain = outcome.reply.trim().replace(/\[[^\]\n]+\]\((https:\/\/freedms\.co\/help\/[a-z-]+)\)$/, '$1');
-      if (!plain.endsWith(url)) failures.push('expected final article link ' + url);
+      const url = 'https://freedms.co/help/' + spec.expectedSlug + '.html';
+      const text = outcome.reply.trim();
+      if (!text.endsWith(url) && !text.endsWith('](' + url + ')')) failures.push('expected final article link ' + url);
     } else if (!/^no (?:help )?article covers [^.?!]+[.] [^.!?]*(?:draft|file|submit|request)[^.!?]*\bIdeas\b[^.!?]*[?]$/i.test(outcome.reply.trim())) {
       failures.push('expected plain no-coverage answer and Ideas filing offer');
     }

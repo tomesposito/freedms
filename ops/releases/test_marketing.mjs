@@ -1,3 +1,4 @@
+import apiArticles from '../../packages/api/help-articles.mjs';
 import {readHelpArticles} from './help.mjs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
@@ -403,6 +404,13 @@ test('help ships as navigable static pages with a combined search index', () => 
     const index = JSON.parse(read('/help/search-index.json'));
     assert.deepEqual(new Set(index.map(item => item.kind)), new Set(['article', 'release note']));
     assert.ok(index.some(item => item.href === '/help/getting-started.html'));
+    // The assistant and MCP must link to the exact documents published by the site.
+    const articleUrls = index.filter(item => item.kind === 'article').map(item => 'https://freedms.co' + item.href);
+    assert.deepEqual(apiArticles.map(item => item.url).sort(), articleUrls.sort());
+    for (const {slug, url} of apiArticles) {
+      assert.equal(url, 'https://freedms.co/help/' + slug + '.html');
+      assert.ok(generated.includes(new URL(url).pathname.slice(1)));
+    }
     assert.ok(index.some(item => item.kind === 'release note' && item.title === 'October 2026'));
     for (const item of index) {
       const [path, id] = item.href.split('#');

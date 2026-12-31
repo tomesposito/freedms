@@ -101,12 +101,12 @@ test('skills show prices; proposals escape all record data and only fixes have u
 test('help anchors follow the reply and hide unknown and current screens while retaining Read', () => {
   const render = (hash: string) => trayHtml('ready', [{text: 'How?', result: {
     reply: 'Steps here', creditsUsed: 0, transcript: [], links: [
-      {kind: 'read', title: 'Costs & <fees>', url: 'https://freedms.co/help/reconditioning'},
+      {kind: 'read', title: 'Costs & <fees>', url: 'https://freedms.co/help/reconditioning.html'},
       {kind: 'open', route: '#/recon'}, {kind: 'open', route: '#/unknown'},
     ],
   }}], pool, false, '', [], '', hash);
   const elsewhere = render('#/equity');
-  assert.match(elsewhere, /Steps here.*<a href="https:\/\/freedms.co\/help\/reconditioning" target="_blank" rel="noopener">Read: Costs &amp; &lt;fees&gt;<\/a>.*<a href="#\/recon">Open: Reconditioning<\/a>.*assistant-receipt/);
+  assert.match(elsewhere, /Steps here.*<a href="https:\/\/freedms.co\/help\/reconditioning\.html" target="_blank" rel="noopener">Read: Costs &amp; &lt;fees&gt;<\/a>.*<a href="#\/recon">Open: Reconditioning<\/a>.*assistant-receipt/);
   assert.doesNotMatch(elsewhere, /unknown/);
   for (const path of ['#/recon', '#/recon/?vehicle=123']) {
     assert.match(render(path), /Read: Costs/);
