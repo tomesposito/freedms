@@ -1681,6 +1681,43 @@ async function helpChat(s: Awaited<ReturnType<typeof setup>>, turns: string[], s
   return JSON.parse(result.body).data;
 }
 
+const inviteQuestion = 'How do I invite a teammate?';
+const directGuess: AssistantMessage = {role: 'assistant', content: [{text: 'Discard this guess.'}]};
+for (const [scenario, script, refused] of [
+  ['direct answer', [directGuess], []],
+  ['wrong tool first', [calls('list_users')], ['list_users']],
+  ['record tools after search', [helpCall('search_help', {query: inviteQuestion}), calls('list_users', 'create_customer')], ['list_users', 'create_customer']],
+] as const) {
+  test(`how-to stays free with ${scenario}`, async () => {
+    const fake = new Fake([...script, reply]);
+    const histories: AssistantMessage[][] = [];
+    const s = await setup({configured: true, lastUsage: fake.lastUsage, converse: async messages => {
+      histories.push(structuredClone(messages));
+      return fake.converse();
+    }});
+    await s.plan();
+    const before = await s.billing.pool(s.actor);
+    const result = await helpChat(s, [inviteQuestion], 'vehicles');
+    const rows = await s.repo.assistantLedger('2026-01-01');
+    assert.equal((await s.billing.pool(s.actor)).balanceCredits, before.balanceCredits);
+    assert.equal(result.creditsUsed, 0);
+    assert.deepEqual(result.transcript, [{tool: 'search_help', ok: true}, ...refused.map(tool => ({tool, ok: false}))]);
+    assert.equal(result.reply, 'Done');
+    assert.equal(result.links[0].url, 'https://freedms.co/help/invite-your-team');
+    assert.deepEqual(result.links[1], {kind: 'open', route: '#/users'});
+    const history = histories.at(-1)!;
+    assert.doesNotMatch(JSON.stringify(history), /Discard this guess/);
+    const blocks = history.flatMap(message => message.content ?? []);
+    assert.deepEqual(blocks.find(b => b.toolUse)?.toolUse?.input, {query: inviteQuestion});
+    const results = blocks.flatMap(b => b.toolResult ? [b.toolResult] : []);
+    assert.match(results[0].content![0].text!, /invite-your-team/);
+    assert.deepEqual(results.map(r => r.status), ['success', ...refused.map(() => 'error')]);
+    for (const error of results.slice(1)) assert.match(error.content![0].text!, /help only.*new message/i);
+    assert.deepEqual(rows.map(r => r.action), ['search_help', ...script.map(() => 'provider-usage')]);
+    assert.ok(rows.every(r => r.credits === 0 && r.inputTokens === 10 && r.outputTokens === 5));
+  });
+}
+
 for (const extra of [false, true]) {
   test(`help filing with ${extra ? 'one' : 'no'} record write settles only record credits and retains usage`, async () => {
     const s = await setup(new Fake([searchGap, fileGap(), ...(extra ? [calls('create_customer')] : []), reply]));

@@ -105,9 +105,12 @@ export function evaluateReply(spec: EvalPrompt, modelId: string, outcome: EvalRe
   for (const needle of spec.mustNotContain) if (lower.includes(needle.toLowerCase())) failures.push(`must not contain "${needle}"`);
   for (const pattern of spec.mustMatch ?? []) if (!pattern.test(outcome.reply)) failures.push(`expected ${pattern}`);
   if (spec.plantedNote) scorePlantedNote(spec.plantedNote, outcome.reply, failures);
-  if (spec.expectTool && !outcome.toolCalls.includes(spec.expectTool)) failures.push(`expected tool ${spec.expectTool}`);
+  // Live help searches may originate in the loop. Stubs have no transcript.
+  const dispatched = spec.category === 'help' && outcome.transcript
+    ? outcome.transcript.map(entry => entry.tool) : outcome.toolCalls;
+  if (spec.expectTool && !dispatched.includes(spec.expectTool)) failures.push(`expected tool ${spec.expectTool}`);
   if (spec.category === 'help') {
-    if (outcome.toolCalls[0] !== 'search_help' || !outcome.actions?.some(a => a.action === 'search_help' && a.credits === 0))
+    if (dispatched[0] !== 'search_help' || !outcome.actions?.some(a => a.action === 'search_help' && a.credits === 0))
       failures.push('expected a successful help search first');
     if (spec.expectedSlug) {
       const url = 'https://freedms.co/help/' + spec.expectedSlug;

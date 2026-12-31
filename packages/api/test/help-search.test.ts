@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import articles from '#help-articles';
 import { HELP_ARTICLE_LIMIT, HELP_RESULT_LIMIT, HELP_SECTION_CHARS, HELP_RESPONSE_CHARS, searchHelp } from '../src/help-search.js';
+import { clearHelpQuestion } from '../src/assistant.js';
 import { assistantSystemPrompt } from '../src/assistant-provider.js';
 import { SITE_CHAT_SYSTEM, siteChatToolSpecs } from '../src/site-chat.js';
 import { executeTool } from '../src/mcp/execute.js';
@@ -52,6 +53,30 @@ test('public help validates queries without a record dispatch and stays out of s
   for (const instruction of [assistantSystemPrompt, file.description]) assert.match(instruction, /customer names, phone numbers, VINs, stock numbers/);
   assert.equal((await executeTool(file, {question: 'How?'}, EVAL_CLAIMS, async () => assert.fail('ungated filing'))).isError, true);
   assert.ok(!siteChatToolSpecs.some(t => t.toolSpec?.name === tool.name || t.toolSpec?.name === file.name));
+});
+
+test('clear procedural questions exclude record queries and requests for work', () => {
+  for (const text of ['How do I invite a teammate?', 'How can I scan a VIN?', 'How can we add a lead?',
+    '  how to print a jacket', 'Where do I change my password?', 'What are the steps to open a repair order?'])
+    assert.equal(clearHelpQuestion(text), true, text);
+  for (const text of ['How many cars do we have?', 'How much is the Civic?', 'Where is stock A123?',
+    'Can you invite a teammate?', 'Show me how many cars sold', 'Please do it now', 'How do I?', ''])
+    assert.equal(clearHelpQuestion(text), false, text);
+});
+
+test('help eval credits a loop search only with first dispatch and free settlement', async () => {
+  const spec = EVAL_PROMPTS.find(p => p.id === 'help-team')!;
+  const result = await runEvalPrompt(spec, 'offline', {
+    configured: true, lastUsage: zeroUsage,
+    converse: async () => ({role: 'assistant', content: [{text: stubReply(spec).reply}]}),
+  });
+  assert.deepEqual(result.toolCalls, []);
+  assert.equal(result.passed, true, result.failures.join(', '));
+  assert.equal(evaluateReply(spec, 'offline', {...result, actions: []}).passed, false);
+  assert.equal(evaluateReply(spec, 'offline', {...result, actions: [{action: 'search_help', credits: 1, usage: zeroUsage}]}).passed, false);
+  assert.equal(evaluateReply(spec, 'offline', {...stubReply(spec), transcript: [
+    {tool: 'list_users', ok: false}, {tool: 'search_help', ok: true},
+  ]}).passed, false);
 });
 
 test('offline help eval exercises the production loop for every published group and two gaps', async () => {

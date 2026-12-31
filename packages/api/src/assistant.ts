@@ -830,6 +830,11 @@ export function unsupportedMutationClaim(reply: string, transcript: {tool: strin
   }
   return false;
 }
+
+export function clearHelpQuestion(text: string): boolean {
+  return /^(?:how (?:(?:do|can) (?:i|we)|to)|where do i|what are the steps to)\s+\w/i.test(text.trim());
+}
+
 export async function runAssistant(messages: AssistantMessage[], provider: AssistantProvider, claims: AuthClaims,
   execute: (request: ApiRequest) => Promise<ApiResponse>, meter?: AssistantMeter, options: AssistantTurnOptions = {}) {
   const now = options.now ?? (() => performance.now());
@@ -840,7 +845,9 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
   const totalRemaining = () => deadline - now();
   // The final block is dealer text. Never use the injected context block or a model assertion.
   const questions = messages.filter(m => m.role === 'user').map(m => m.content?.at(-1)?.text?.trim() ?? '');
-  const dissatisfied = articleDidNotAnswer.test(questions.at(-1) ?? '');
+  const question = questions.at(-1) ?? '';
+  const helpOnly = clearHelpQuestion(question);
+  const dissatisfied = articleDidNotAnswer.test(question);
   const triedSlugs = new Set<string>();
   let emptySearch = false, filed = false;
   const linkedSlugs = new Set<string>();
@@ -898,6 +905,18 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
       usage = provider.lastUsage ? {...provider.lastUsage} : usage;
       if (remainingWork() <= 0) return finish(timeLimit);
       const calls = answer.content?.flatMap(block => block.toolUse ? [block.toolUse] : []) ?? [];
+      // Use the normal tool path for grounding, links and settlement. Keep
+      // attempted calls paired with their results, but discard ungrounded text.
+      const needsSearch = helpOnly && !emptySearch && !triedSlugs.size && calls[0]?.name !== 'search_help';
+      if (round === 10 && (calls.length || needsSearch)) return finish(stepLimit);
+      if (calls.length > 20 || calls.some(call => !call.toolUseId || !call.name) || new Set(calls.map(call => call.toolUseId)).size !== calls.length) throw assistantFailure();
+      if (needsSearch) {
+        let toolUseId = 'local-help';
+        while (calls.some(call => call.toolUseId === toolUseId)) toolUseId += '-1';
+        // search_help accepts up to 500 characters.
+        calls.unshift({name: 'search_help', toolUseId, input: {query: question.slice(0, 500)}});
+        answer = {role: 'assistant', content: calls.map(toolUse => ({toolUse}))};
+      }
       if (!calls.length) {
         // #257/#371: an empty, tool-markup or lone-fragment final answer is
         // not an answer. Reject
@@ -924,12 +943,17 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
         }
         return finish(reply);
       }
-      if (round === 10) return finish(stepLimit);
-      if (calls.length > 20 || calls.some(call => !call.toolUseId || !call.name) || new Set(calls.map(call => call.toolUseId)).size !== calls.length) throw assistantFailure();
       history.push(answer);
       const results: NonNullable<AssistantMessage['content']> = [];
       for (const call of calls) {
         if (remainingWork() <= 0) return finish(timeLimit);
+        if (helpOnly && call.name !== 'search_help' && call.name !== 'submit_help_request') {
+          transcript.push({tool: call.name!, ok: false});
+          results.push({toolResult: {toolUseId: call.toolUseId!, status: 'error', content: [
+            {text: 'This turn is for help only. Record work requires a new message from the dealer.'},
+          ]}});
+          continue;
+        }
         const tool = tools.find(tool => tool.name === call.name);
         const price = priceForTool(call.name!);
         const stop = price && (tool?.method !== 'GET' ? await beforeWrite(price) : meter?.stop(price));
