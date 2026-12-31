@@ -20,7 +20,7 @@
     "ZoneId": {
       "Type": "String",
       "AllowedPattern": "Z[A-Z0-9]+",
-      "Default": "Z07825982SZS3HA225GCB"
+      "Description": "Existing Route 53 public hosted zone ID for Domain"
     },
     "PublishMx": {
       "Type": "String",
@@ -148,6 +148,7 @@
     "Failures": {
       "Type": "AWS::SQS::Queue",
       "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
       "Properties": {
         "SqsManagedSseEnabled": true,
         "MessageRetentionPeriod": 604800
