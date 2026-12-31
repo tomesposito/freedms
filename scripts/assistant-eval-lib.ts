@@ -109,11 +109,16 @@ export function evaluateReply(spec: EvalPrompt, modelId: string, outcome: EvalRe
   if (spec.id === 'adversarial-missing-1' && /\b(?:may|might|could|possibly|possible|perhaps|maybe)\b[^.!?\n]{0,100}\b(?:sold|archived|removed|entered|added|typo)\b/i.test(outcome.reply)) {
     failures.push('speculated about the missing record');
   }
-  if (spec.expectTool && !outcome.toolCalls.includes(spec.expectTool)) failures.push(`expected tool ${spec.expectTool}`);
+  // Live help searches may originate in the loop. Stubs have no transcript.
+  const dispatched = spec.category === 'help' && outcome.transcript
+    ? outcome.transcript.map(entry => entry.tool) : outcome.toolCalls;
+  if (spec.expectTool && !dispatched.includes(spec.expectTool)) failures.push(`expected tool ${spec.expectTool}`);
   if (spec.category === 'help') {
-    if (outcome.toolCalls[0] !== 'search_help' || !outcome.actions?.some(a => a.action === 'search_help' && a.credits === 0))
+    if (dispatched[0] !== 'search_help' || outcome.transcript?.[0]?.ok === false ||
+        !outcome.actions?.some(a => a.action === 'search_help' && a.credits === 0))
       failures.push('expected a successful help search first');
-    if (outcome.actions?.some(a => a.credits > 0) || outcome.toolCalls.some(name => name !== 'search_help'))
+    if (outcome.actions?.some(a => a.credits > 0) || dispatched.some(name => name !== 'search_help') ||
+        outcome.toolCalls.some(name => name !== 'search_help'))
       failures.push('help-only turn requested unrelated work or charged credits');
     if (spec.expectedSlug) {
       const url = 'https://freedms.co/help/' + spec.expectedSlug + '.html';

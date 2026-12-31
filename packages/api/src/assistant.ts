@@ -19,7 +19,6 @@ export const assistantToolSpecs: AssistantToolSpec[] = tools.map(({name, descrip
 const readTools = new Set(tools.filter(tool => tool.method === 'GET').map(tool => tool.name));
 const readSpecs = assistantToolSpecs.filter(spec => readTools.has(spec.toolSpec!.name!));
 const helpSpecs = assistantToolSpecs.filter(spec => spec.toolSpec?.name === 'search_help');
-const howTo = /^\s*(?:(?:how|where)\s+(?:do|can)\s+(?:i|we)|how\s+to)\s+/i;
 const noCoverage = 'No help article covers that yet. Would you like me to file a request for an article in Ideas?';
 
 // Fall back to the public section itself if a draft claims an action, drops
@@ -78,7 +77,7 @@ export async function withinAssistantBudget<T>(operation: () => Promise<T>, mill
 export interface AssistantTurnOptions {
   now?: () => number;
   surface?: ReturnType<typeof parseAssistantContext>['surface'];
-  /** Offline/live evaluation observes requested tools, including any denied before dispatch. */
+  /** Offline/live evaluation observes model requests, including those denied before dispatch. */
   onToolRequest?: (name: string, input: unknown) => void;
 }
 const articleDidNotAnswer = /\b(?:didn['’]t answer|doesn['’]t answer|did not answer|does not answer|not helpful|still don['’]t|that article didn['’]t)\b/i;
@@ -879,6 +878,12 @@ export function unsupportedMutationClaim(reply: string, transcript: {tool: strin
   }
   return false;
 }
+
+export function clearHelpQuestion(text: string): boolean {
+  const request = text.normalize('NFKC').trim().replace(/\s+/g, ' ');
+  return /^(?:(?:how|where) (?:do|can) (?:i|we)|how to|what are the steps to) \w/i.test(request);
+}
+
 export async function runAssistant(messages: AssistantMessage[], provider: AssistantProvider, claims: AuthClaims,
   execute: (request: ApiRequest) => Promise<ApiResponse>, meter?: AssistantMeter, options: AssistantTurnOptions = {}) {
   const now = options.now ?? (() => performance.now());
@@ -889,7 +894,9 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
   const totalRemaining = () => deadline - now();
   // The final block is dealer text. Never use the injected context block or a model assertion.
   const questions = messages.filter(m => m.role === 'user').map(m => m.content?.at(-1)?.text?.trim() ?? '');
-  const dissatisfied = articleDidNotAnswer.test(questions.at(-1) ?? '');
+  const question = questions.at(-1) ?? '';
+  const helpOnly = clearHelpQuestion(question);
+  const dissatisfied = articleDidNotAnswer.test(question);
   const triedSlugs = new Set<string>();
   let emptySearch = false, filed = false;
   const linkedSlugs = new Set<string>();
@@ -918,7 +925,6 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
   };
   const history = structuredClone(messages), transcript: {tool: string; ok: boolean}[] = [], evidence: MutationEvidence[] = [];
   const request = latestRequest(messages);
-  const helpOnly = howTo.test(request);
   let primaryArticle: ReturnType<typeof searchHelp>[number] | undefined;
   const readOnly = consultingRecordText(request);
   const specs = helpOnly ? helpSpecs : readOnly ? readSpecs : assistantToolSpecs;
@@ -942,9 +948,10 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
       // Start clear how-to turns with a real public search, even when a
       // provider would otherwise answer directly or inspect dealer records.
       // Do not reuse lastUsage from a previous turn for this local operation.
-      if (helpOnly && round === 0) {
+      const initialHelp = helpOnly && round === 0;
+      if (initialHelp) {
         answer = {role: 'assistant', content: [{toolUse: {toolUseId: 'initial-help', name: 'search_help',
-          input: {query: questions.at(-1)!.slice(0, 500)}}}]};
+          input: {query: question.slice(0, 500)}}}]};
       } else {
         try {
           // Capture usage through onUsage, not only lastUsage after success:
@@ -961,7 +968,9 @@ export async function runAssistant(messages: AssistantMessage[], provider: Assis
       }
       if (remainingWork() <= 0) return finish(timeLimit);
       const calls = answer.content?.flatMap(block => block.toolUse ? [block.toolUse] : []) ?? [];
-      for (const call of calls) options.onToolRequest?.(call.name ?? '', call.input);
+      if (!initialHelp) {
+        for (const call of calls) options.onToolRequest?.(call.name ?? '', call.input);
+      }
       if (!calls.length) {
         // #257/#371: an empty, tool-markup or lone-fragment final answer is
         // not an answer. Reject
@@ -1078,7 +1087,7 @@ export async function assistantChat(request: ApiRequest, principal: Principal, p
   });
   if (messages.at(-1)?.role !== 'user') throw invalid('The last turn must be from the user.');
   const context = input.context === undefined ? undefined : parseAssistantContext(input.context);
-  if (context && !howTo.test(latestRequest(messages))) {
+  if (context && !clearHelpQuestion(latestRequest(messages))) {
     messages[0].content!.unshift({text: await assistantContextMessage(context, request.claims!, execute)});
   }
   return response(200, {data: await runAssistant(messages, provider, request.claims!, execute, entitlement instanceof AssistantBilling ? await entitlement.meter(principal) : undefined, {surface: context?.surface})});

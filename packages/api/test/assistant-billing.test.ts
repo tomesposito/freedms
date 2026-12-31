@@ -1742,6 +1742,51 @@ test('help preserves pilot directions, replaces unsupported claims with real ste
   }
 });
 
+const inviteQuestion = 'What are the steps to invite a teammate?';
+const directGuess: AssistantMessage = {role: 'assistant', content: [{text: 'Discard this guess.'}]};
+for (const [scenario, script, searches, refused] of [
+  ['direct answer', [directGuess], 1, []],
+  ['wrong tool first', [calls('list_users')], 1, ['list_users']],
+  ['record tools after search', [helpCall('search_help', {query: inviteQuestion}), calls('list_users', 'create_customer')], 2, ['list_users', 'create_customer']],
+] as const) {
+  test(`how-to stays free with ${scenario}`, async () => {
+    const fake = new Fake([...script]);
+    const histories: AssistantMessage[][] = [];
+    const s = await setup({configured: true, lastUsage: fake.lastUsage, converse: async messages => {
+      histories.push(structuredClone(messages));
+      return fake.converse();
+    }});
+    await s.plan();
+    const before = await s.billing.pool(s.actor);
+    const result = await helpChat(s, [inviteQuestion], 'vehicles');
+    const rows = await s.repo.assistantLedger('2026-01-01');
+    assert.equal((await s.billing.pool(s.actor)).balanceCredits, before.balanceCredits);
+    assert.equal(result.creditsUsed, 0);
+    // The server searches before the first provider call. A second public
+    // search is allowed, but a record request ends the turn at the article.
+    assert.deepEqual(result.transcript, [
+      ...Array.from({length: searches}, () => ({tool: 'search_help', ok: true})),
+      ...refused.map(tool => ({tool, ok: false})),
+    ]);
+    assert.equal(histories.length, script.length);
+    assert.doesNotMatch(result.reply, /Discard this guess/);
+    assert.match(result.reply, /hosted pilot, ask your pilot operator/);
+    assert.ok(result.reply.endsWith('https://freedms.co/help/invite-your-team.html'));
+    assert.equal(result.links[0].url, 'https://freedms.co/help/invite-your-team.html');
+    assert.deepEqual(result.links[1], {kind: 'open', route: '#/users'});
+    const blocks = histories[0].flatMap(message => message.content ?? []);
+    assert.deepEqual(blocks.find(b => b.toolUse)?.toolUse?.input, {query: inviteQuestion});
+    const results = blocks.flatMap(b => b.toolResult ? [b.toolResult] : []);
+    assert.match(results[0].content![0].text!, /invite-your-team/);
+    assert.deepEqual(results.map(r => r.status), ['success']);
+    assert.deepEqual(rows.map(r => r.action), [...Array(searches).fill('search_help'), 'provider-usage']);
+    assert.ok(rows.every(r => r.credits === 0));
+    assert.equal(rows[0].inputTokens, 0);
+    assert.equal(rows[0].outputTokens, 0);
+    assert.ok(rows.slice(1).every(r => r.inputTokens === 10 && r.outputTokens === 5));
+  });
+}
+
 for (const extra of [false, true]) {
   test(`help filing with ${extra ? 'one' : 'no'} record write settles only record credits and retains usage`, async () => {
     const s = await setup(new Fake([searchGap, fileGap(), ...(extra ? [calls('create_customer')] : []), reply]));
