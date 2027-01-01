@@ -214,9 +214,16 @@ stub testing.
 ## Access-request CAPTCHA
 
 Create a Cloudflare Turnstile widget in Tom's Cloudflare account for `freedms.co`.
-Set its public site key as `TURNSTILE_SITE_KEY` in the environment of the marketing
-release build (for example, `TURNSTILE_SITE_KEY=your-public-site-key node ops/releases/package.mjs`
-with the usual release environment). Set the matching secret in the stack parameter
+Set its public site key as the `TURNSTILE_SITE_KEY` Actions repository variable
+and pass it to the packaging step in `.github/workflows/ci.yml` (build job env:
+`TURNSTILE_SITE_KEY: ${{ vars.TURNSTILE_SITE_KEY }}` — that one workflow line is
+an operator step, since the automation token cannot publish workflow files).
+A local packaging run can instead set it in the environment, for example
+`TURNSTILE_SITE_KEY=your-public-site-key node ops/releases/package.mjs` with the
+usual release environment. The site key is part of the release configuration
+digest, so enabling, rotating, or removing it changes the digest and needs
+operator review at release approval; a release built without a key keeps the
+digest it has today. Set the matching secret in the stack parameter
 `TurnstileSecret`, which supplies `TURNSTILE_SECRET` to the API. The secret is
 `NoEcho` and must never go in the site build.
 

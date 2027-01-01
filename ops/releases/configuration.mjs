@@ -10,5 +10,13 @@ export function releaseConfiguration(env) {
     config.userPoolId = env.VITE_COGNITO_USER_POOL_ID;
     config.authFlow = env.VITE_AUTH_FLOW || 'inapp';
   } else if (env.VITE_AUTH_FLOW === 'inapp') throw Error('In-app sign-in requires a Cognito user pool ID');
+  const turnstileSiteKey = env.TURNSTILE_SITE_KEY?.trim();
+  if (turnstileSiteKey) {
+    // Public site key, bound to the release identity like the Cognito settings:
+    // enabling, rotating or removing it changes the configuration digest and
+    // so needs operator review. Absent keeps the legacy digest unchanged.
+    if (!/^[A-Za-z0-9_-]+$/.test(turnstileSiteKey)) throw Error('Invalid Turnstile site key');
+    config.turnstileSiteKey = turnstileSiteKey;
+  }
   return config;
 }
